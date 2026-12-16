@@ -2601,6 +2601,27 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             camera.focusDistance=glm::distance(camera.position,target);
             camera.focalLengthMm=35.f;
         }
+        // Opt-in smooth Kino 2.39:1 cinema dolly camera override (CYBR_KINO_SHOT="x0,y0,z0,x1,y1,z1,tx0,ty0,tz0,tx1,ty1,tz1,mm,fStart,fCount")
+        if (static const char* kinoEnv = std::getenv("CYBR_KINO_SHOT"); kinoEnv && kinoEnv[0] != '\0') {
+            float v[15]{};
+            if (std::sscanf(kinoEnv, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f",
+                            &v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7],&v[8],&v[9],&v[10],&v[11],&v[12],&v[13],&v[14]) == 15) {
+                const float fStart = v[13], fCount = std::max(1.f, v[14]);
+                const float u = std::clamp((static_cast<float>(interactiveFramesRendered) - fStart) / fCount, 0.f, 1.f);
+                const float s = u * u * (3.f - 2.f * u);
+                const glm::vec3 eye0(v[0], v[1], v[2]), eye1(v[3], v[4], v[5]);
+                const glm::vec3 aim0(v[6], v[7], v[8]), aim1(v[9], v[10], v[11]);
+                camera.position = glm::mix(eye0, eye1, s);
+                const glm::vec3 target = glm::mix(aim0, aim1, s);
+                const glm::vec3 view = glm::normalize(target - camera.position);
+                camera.yawDeg = glm::degrees(std::atan2(view.z, view.x));
+                camera.pitchDeg = glm::degrees(std::asin(std::clamp(view.y, -0.999f, 0.999f)));
+                camera.rollDeg = 0.f;
+                camera.focusDistance = glm::distance(camera.position, target);
+                camera.focalLengthMm = v[12];
+                camera.sensorHeightMm = 15.06f; // 36mm horizontal gate at 2.39:1
+            }
+        }
         camera.updateBasis(renderer.width(), renderer.height());
 
         // Use DLSS reconstruction to reduce the street's interaction cost.

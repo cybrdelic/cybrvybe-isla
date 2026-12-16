@@ -2355,89 +2355,36 @@ void upgradeExistingMaterialsAndBakeAO(Scene& scene, const PbrLibrary& lib) {
             const bool flooring=name=="Ash deck" || name=="6570 runner";
             finish(lib.oak,flooring?17u:0u,1.08f,flooring?.58f:.49f);continue;
         }
-        // Bind Simulature GPU physics 2K PBR maps across ALL exterior & architectural material families
-        // (removed broken width <= 512u skip that left 90% of roofs, stucco, fences & roads on blurry synthetic noise!).
-        if ((name == "6570 asphalt" || name == "Chip seal" || name == "Court tar" ||
-             name == "6570 repair" || name == "Cold patch") && lib.asphalt.albedo >= 0) {
-            entry.gpu.albedoTex = lib.asphalt.albedo;
-            entry.gpu.normalTex = lib.asphalt.normal;
-            entry.gpu.mrTex     = lib.asphalt.mr;
-            entry.gpu.normalStrength = 1.65f;
-            entry.gpu.roughness = 0.88f;
-            ++upgradedMats;
-            continue;
-        }
-        if ((name == "6570 broom" || name == "6570 rolled" || name == "Walk" || name == "Concrete" ||
-             name == "Kerb" || name == "Drain pan" ||
-             (name.size() == 6 && name.starts_with("Cast ") && name[5] >= '0' && name[5] <= '3')) && lib.concrete.albedo >= 0) {
-            entry.gpu.albedoTex = lib.concrete.albedo;
-            entry.gpu.normalTex = lib.concrete.normal;
-            entry.gpu.mrTex     = lib.concrete.mr;
-            entry.gpu.normalStrength = 1.55f;
-            entry.gpu.roughness = 0.92f;
-            ++upgradedMats;
-            continue;
-        }
-        if ((name == "Weathered" || name == "Cypress" || name == "Drift" || name == "Ash deck") && lib.woodFence.albedo >= 0) {
-            entry.gpu.albedoTex = lib.woodFence.albedo;
-            entry.gpu.normalTex = lib.woodFence.normal;
-            entry.gpu.mrTex     = lib.woodFence.mr;
-            entry.gpu.baseColor = glm::vec4(0.96f, 0.95f, 0.93f, 1.0f);
-            entry.gpu.normalStrength = 1.50f;
-            entry.gpu.roughness = 0.88f;
-            ++upgradedMats;
-            continue;
-        }
-        if ((name == "Bark" || name == "Plane bark") && lib.coastalBark.albedo >= 0) {
-            entry.gpu.albedoTex = lib.coastalBark.albedo;
-            entry.gpu.normalTex = lib.coastalBark.normal;
-            entry.gpu.mrTex     = lib.coastalBark.mr;
-            entry.gpu.baseColor = glm::vec4(0.92f, 0.90f, 0.88f, 1.0f);
-            entry.gpu.normalStrength = 1.70f;
-            entry.gpu.roughness = 0.92f;
-            ++upgradedMats;
-            continue;
-        }
+        // Upgrade ONLY low-res (<=512px) recycled exterior textures; NEVER overwrite authored 6570 asphalt, broom concrete, stucco, or fences!
         if ((name == "Edge" || name == "Umber" || name == "Iron") && lib.castIron.albedo >= 0) {
             entry.gpu.albedoTex = lib.castIron.albedo;
             entry.gpu.normalTex = lib.castIron.normal;
             entry.gpu.mrTex     = lib.castIron.mr;
-            entry.gpu.baseColor = glm::vec4(0.95f, 0.95f, 0.95f, 1.0f);
-            entry.gpu.metallic  = 0.86f;
-            entry.gpu.roughness = 0.85f;
-            entry.gpu.normalStrength = 1.55f;
+            entry.gpu.baseColor = glm::vec4(0.32f, 0.31f, 0.30f, 0.0f);
+            entry.gpu.metallic  = 0.76f;
+            entry.gpu.roughness = 0.52f;
+            entry.gpu.normalStrength = 1.45f;
             entry.gpu.gltfAuthored = (entry.gpu.gltfAuthored & 0xFFFF00FFu) | (15u << 8u);
             ++upgradedMats;
             continue;
         }
-        if ((name == "Sand" || name == "Damp") && lib.coastalSand.albedo >= 0) {
-            entry.gpu.albedoTex = lib.coastalSand.albedo;
-            entry.gpu.normalTex = lib.coastalSand.normal;
-            entry.gpu.mrTex     = lib.coastalSand.mr;
-            entry.gpu.baseColor = (name == "Damp") ? glm::vec4(0.58f, 0.56f, 0.54f, 1.0f) : glm::vec4(0.96f, 0.95f, 0.92f, 1.0f);
-            entry.gpu.roughness = (name == "Damp") ? 0.34f : 0.90f;
-            entry.gpu.normalStrength = 1.45f;
-            ++upgradedMats;
-            continue;
-        }
+        if (!isLowResNormal) continue;
         if ((name.substr(0, 9) == "Render / " || name == "White render" || name == "Rear white" ||
-             name == "Lime" || name == "Pumice" || name == "Bungalow" ||
-             name == "6570 ochre" || name == "IV70 shell" || name == "IV70 return") && lib.stucco.normal >= 0) {
+             name == "Lime" || name == "Pumice" || name == "Bungalow") && lib.stucco.normal >= 0) {
             entry.gpu.normalTex = lib.stucco.normal;
             entry.gpu.mrTex = lib.stucco.mr;
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.45f);
             ++upgradedMats;
-        } else if ((name == "Shingle" || name == "Shake" || name.substr(0, 10) == "6570 cedar") && lib.cedar.normal >= 0) {
-            if (name == "Shingle" || name == "Shake") entry.gpu.albedoTex = lib.cedar.albedo;
+        } else if ((name == "Shingle" || name == "Shake") && lib.cedar.normal >= 0) {
             entry.gpu.normalTex = lib.cedar.normal;
             entry.gpu.mrTex = lib.cedar.mr;
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.65f);
             ++upgradedMats;
         } else if (name.substr(0, 5) == "Roof " && lib.roofGravel.normal >= 0) {
-            entry.gpu.albedoTex = lib.roofGravel.albedo;
+            // Flat/membrane coastal roofs get seamless mineral-gravel normal/roughness & Tag 21 (NOT cedar shingles!)
             entry.gpu.normalTex = lib.roofGravel.normal;
             entry.gpu.mrTex = lib.roofGravel.mr;
-            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.45f);
+            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.35f);
             entry.gpu.gltfAuthored = (entry.gpu.gltfAuthored & 0xFFFF00FFu) | (21u << 8u);
             ++upgradedMats;
         } else if ((name == "Tile IV" || name == "Travertine") && lib.tile.normal >= 0) {

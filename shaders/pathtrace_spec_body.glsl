@@ -125,23 +125,24 @@ void main() {
                 float porousWet, rivMask;
                 if(cachedFloor){
                     standingWaterDepthM=primarySample.w==-3. ? 0. : -primarySample.w;
-                    standingWaterFilm=smoothstep(.00006,.00320,standingWaterDepthM);
+                    standingWaterFilm=smoothstep(.0008,.0038,standingWaterDepthM);
                     standingWaterN=primarySample.xyz;
-                    standingCoatRough=mix(.20,.024,smoothstep(.00035,.00400,standingWaterDepthM));
+                    standingCoatRough=mix(.21,.085,smoothstep(.0008,.0038,standingWaterDepthM));
                 }else evalStandingWaterField(hitPos, ggnd.xyz, skyExp, 0.38,
                                        standingWaterDepthM, standingWaterFilm, porousWet,
                                        standingCoatRough, standingWaterN, rivMask);
-                if (standingWaterFilm > 0.14) {
+                if (standingWaterFilm > 0.28) {
                     needsSpecularRay = true;
-                    // Smooth transition from damp wet-asphalt clearcoat sheen -> full rippled standing puddle
-                    if (standingWaterDepthM <= 0.0022 || standingWaterFilm <= 0.48) {
+                    // Thin damp films (<2.2 mm) use the fast wet clearcoat Fresnel lobe instead of
+                    // tracing a full dual-layer refraction + bed shadow + caustics bundle per pixel.
+                    if (standingWaterDepthM <= 0.0022 || standingWaterFilm <= 0.45) {
                         isWaterCoat = true;
-                        matClearcoat = max(matClearcoat, smoothstep(0.14, 0.48, standingWaterFilm) * 0.85);
+                        matClearcoat = max(matClearcoat, standingWaterFilm * 0.88);
                         matClearcoatRoughness = min(matClearcoatRoughness, standingCoatRough);
                         waterCoatN = standingWaterN;
                     }
                 }
-            } else if (roughness < 0.94) {
+            } else if (roughness < 0.78) {
                 float dynPuddle, dynWetCoat, dynCoatRough, capHalo, rivMask;
                 vec3 dynWaterN; vec2 menGrad;
                 if(cachedWall){

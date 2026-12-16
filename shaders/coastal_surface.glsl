@@ -142,19 +142,20 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         float streakFine = valueNoise3D(vec3(wp.x * 4.2, wp.y * 0.28, wp.z * 4.2) + vec3(6.2, 0.9, 3.4));
         float streakWide = valueNoise3D(vec3(wp.x * 1.6, wp.y * 0.18, wp.z * 1.6) + vec3(13.4, 2.7, 8.1));
         float isWall = coastalFadeOut(0.20, 0.55, abs(hit.geomN.y));
-        // Concentrated bottom-35cm coastal wall dampness / planter splash + subtle darker/smoother damp skirt
         float dampBase = isWall * coastalFadeOut(-0.30, 0.14, wp.y);
-        float baseSplash = isWall * coastalFadeOut(-0.18, 0.58, wp.y) * 0.21 + dampBase * 0.11;
-        // Rain-drip & salt-runoff streaks strongest right below 1F/2F window sills (Y~0.85, 3.95) & balcony eaves (Y~2.75, 5.65)!
+        float baseSplash = min(0.12, isWall * coastalFadeOut(-0.18, 0.58, wp.y) * 0.10 + dampBase * 0.06);
         float dripZone = max(max(coastalFadeOut(0.0, 0.42, abs(wp.y - 0.62)), coastalFadeOut(0.0, 0.45, abs(wp.y - 3.72))),
                              max(coastalFadeOut(0.0, 0.50, abs(wp.y - 2.48)), coastalFadeOut(0.0, 0.55, abs(wp.y - 5.38))));
-        float streakDark = isWall * smoothstep(0.50, 0.88, streakFine * 0.65 + streakWide * 0.35) * (0.09 + 0.12 * dripZone);
-        float saltEfflor = isWall * smoothstep(0.76, 0.94, streakFine) * dampBase * 0.09;
-        float cav = 1.0 - clamp(normDev * 0.58 * distFade, 0.0, 0.28);
-        vec3 plasterTint = mix(vec3(0.94, 0.96, 1.04), vec3(1.05, 0.99, 0.93), mottle);
-        surf.albedo = surf.albedo * (0.85 + 0.26 * mottle - baseSplash - streakDark) * plasterTint * cav
+        float streakDark = min(0.065, isWall * smoothstep(0.50, 0.88, streakFine * 0.65 + streakWide * 0.35) * (0.04 + 0.04 * dripZone));
+        float saltEfflor = min(0.035, isWall * smoothstep(0.76, 0.94, streakFine) * dampBase * 0.045);
+        float cav = 1.0 - clamp(normDev * 0.48 * distFade, 0.0, 0.24);
+        // Astra LOOKDEV_SPEC Directive #5: Restrain 6570 plaster chroma by 18% + chalky coastal tint
+        float stLum = luminance(surf.albedo);
+        vec3 restrainedStucco = mix(surf.albedo, vec3(stLum), 0.18) * vec3(0.97, 1.00, 1.025);
+        float mottleMod = 0.96 + 0.08 * mottle;
+        surf.albedo = restrainedStucco * (mottleMod - baseSplash - streakDark) * cav
                     + vec3(0.09, 0.09, 0.085) * saltEfflor;
-        surf.roughness = clamp(surf.roughness + (0.5 - mottle) * 0.18 - dampBase * 0.14, 0.50, 0.97);
+        surf.roughness = clamp(0.81 + (0.5 - mottle) * 0.08 - dampBase * 0.06, 0.72, 0.90);
         if (distFade > 0.10) {
             float sX = valueNoise3D(wp * 22.0 + vec3(0.18, 0.0, 0.0)) - valueNoise3D(wp * 22.0 - vec3(0.18, 0.0, 0.0));
             float sY = valueNoise3D(wp * 22.0 + vec3(0.0, 0.18, 0.0)) - valueNoise3D(wp * 22.0 - vec3(0.0, 0.18, 0.0));
@@ -217,13 +218,12 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         float gutterDark = gutterDamp * (0.20 + 0.14 * (1.0 - macroWear));
         float cav = 1.0 - clamp(normDev * 0.62 * distFade, 0.0, 0.28);
         vec3 stoneTint = mix(vec3(0.94, 0.95, 1.00), vec3(1.03, 1.01, 0.97), aggCoarse);
-        float val = (0.74 + 0.52 * agg) * (0.88 + 0.22 * macroWear) * (1.0 - 0.11 * tireTrack) * (1.0 - gutterDark) * cav;
-        surf.albedo = surf.albedo * stoneTint * val + vec3(0.032, 0.033, 0.035) * quartzSparkle;
-        surf.albedo = mix(surf.albedo, surf.albedo * vec3(1.10, 1.04, 0.94) + vec3(0.012, 0.010, 0.008), sandDust);
-        surf.albedo = mix(surf.albedo, surf.albedo * 0.40 + vec3(0.008, 0.008, 0.010), tarMask);
-        // Keep roughness >= 0.39 so asphalt & tar cracks catch crisp sun GGX glints with ZERO extra PathTrace_Spec_RT rays!
-        float rough = clamp(surf.roughness + (agg - 0.5) * 0.26 + (0.5 - macroWear) * 0.14 - tireTrack * 0.10 - quartzSparkle * 0.22, 0.40, 0.95);
-        surf.roughness = mix(rough, 0.39, tarMask);
+        float val = (0.84 + 0.32 * agg) * (0.90 + 0.18 * macroWear) * (1.0 - 0.07 * tireTrack) * (1.0 - gutterDark) * cav;
+        surf.albedo = surf.albedo * stoneTint * val + vec3(0.012, 0.013, 0.014) * quartzSparkle;
+        surf.albedo = mix(surf.albedo, surf.albedo * vec3(1.06, 1.02, 0.95) + vec3(0.008, 0.007, 0.006), sandDust);
+        surf.albedo = mix(surf.albedo, surf.albedo * 0.45 + vec3(0.008, 0.008, 0.010), tarMask);
+        float rough = clamp(0.72 + (agg - 0.5) * 0.14 + (0.5 - macroWear) * 0.08 - tireTrack * 0.06, 0.60, 0.84);
+        surf.roughness = mix(rough, 0.52, tarMask);
         if (distFade > 0.04) {
             float mX = (valueNoise2D(p * 68.0 + vec2(0.28, 0.0)) - valueNoise2D(p * 68.0 - vec2(0.28, 0.0))) * 0.65
                      + (valueNoise2D(p * 156.0 + vec2(0.32, 0.0)) - valueNoise2D(p * 156.0 - vec2(0.32, 0.0))) * 0.35;
@@ -275,13 +275,11 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
                   + valueNoise3D(hit.pos * 3.80 + vec3(1.9, 6.4, 3.2)) * 0.35;
         vec3 sunD = safeNormalize(uSettings.sunDirIntensity.xyz, vec3(0.25, 0.78, 0.56));
         float backView = pow(clamp(dot(-V, sunD) * 0.5 + 0.5, 0.0, 1.0), 3.0);
-        float underLift = coastalFadeOut(-0.55, 0.25, surf.normal.y) * 0.14;
-        vec3 leafShift = mix(vec3(0.84, 0.94, 0.82), vec3(1.16, 1.12, 0.80), bio);
-        surf.albedo *= leafShift * (0.86 + 0.30 * bio + underLift);
-        float sunPow = clamp(uSettings.sunDirIntensity.w * 0.00001, 0.0, 1.5);
-        // Real physical backlit leaf translucency now fires via bsdf.glsl islaLeaf(); keep subtle sunlit accent only!
-        surf.emissive += surf.albedo * vec3(0.82, 1.15, 0.34) * (backView * (0.35 + 0.65 * bio) * 28.0 * sunPow);
-        surf.roughness = clamp(surf.roughness + (0.5 - bio) * 0.16, 0.39, 0.76);
+        float underLift = coastalFadeOut(-0.55, 0.25, surf.normal.y) * 0.08;
+        vec3 leafShift = mix(vec3(0.88, 0.94, 0.85), vec3(1.06, 1.04, 0.84), bio);
+        surf.albedo *= leafShift * (0.90 + 0.22 * bio + underLift);
+        // Astra LOOKDEV_SPEC Directive #5: Remove additive green foliage emission; rely purely on physical BSDF leaf transmission!
+        surf.roughness = clamp(surf.roughness + (0.5 - bio) * 0.14, 0.51, 0.74);
     } else if (tag == 8u) {
         // 8: Avatar Marschner/Kajiya-Kay dual-lobe warm chestnut hair sheen + sunlit translucent grazing rim strands!
         vec2 u = hit.uv;

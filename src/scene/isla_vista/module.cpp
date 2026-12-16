@@ -136,7 +136,7 @@ void load(Scene& scene) {
             // Oxidized cast-iron manholes (Edge/Iron/Umber), galvanized flashing, window tracks & weathered coastal metal (Tag 15)
             const bool isCast = (name == "Iron" || name == "Edge" || name == "Umber");
             if (isCast) {
-                entry.gpu.baseColor = glm::vec4(0.18f, 0.17f, 0.165f, 1.0f);
+                entry.gpu.baseColor = glm::vec4(0.18f, 0.17f, 0.165f, 0.0f);
                 entry.gpu.metallic = 0.72f;
                 entry.gpu.roughness = 0.44f;
             } else {
@@ -271,7 +271,7 @@ void load(Scene& scene) {
             entry.gpu.metallic = 0.0f;
             entry.gpu.ior = 1.333f;
             entry.gpu.roughness = 0.052f;
-            entry.gpu.baseColor = glm::vec4(0.018f, 0.062f, 0.082f, 1.0f);
+            entry.gpu.baseColor = glm::vec4(0.018f, 0.062f, 0.082f, 0.0f);
             setDetailTag(entry.gpu, 25u);
         } else if(name=="Sea glass.001"){
             entry.gpu.transmission=.94f;
@@ -378,23 +378,27 @@ void load(Scene& scene) {
     const char* baseline = std::getenv("CYBR_ISLA_BASELINE_SKY");
     if ((!baseline || std::string_view(baseline) != "1") && fs::is_regular_file(lut)) {
         env.envMapPath = lut.string();
-        env.envMapIntensity = 15200.f;
-        env.sunDir = glm::normalize(glm::vec3(.32f, .76f, .56f));
-        env.sunIntensity = 154000.f;
-        env.sunColor = glm::vec3(1.f, .995f, .98f);
-        env.cloudCover = 0.16f;
-        env.defaultExpComp = 1.62f;
-        env.skyExposure = .22f; // subtle zenith polarization matching coastal photography
-        env.defaultColorContrast = 1.03f;
-        env.defaultColorSaturation = 1.01f;
+        env.envMapIntensity = 14600.f;
+        // Astra LOOKDEV_SPEC Directive #1: 18-deg late-afternoon westward coastal sun raking 6570 facade
+        env.sunDir = glm::normalize(glm::vec3(-.865f, .309f, .395f));
+        env.sunIntensity = 102000.f;
+        env.sunColor = glm::vec3(1.000f, .842f, .682f);
+        env.cloudCover = 0.0f;
+        env.defaultExpComp = 1.50f;
+        env.skyExposure = .28f;
+        env.fogDensity = 0.00085f;
+        env.godRayStrength = 0.055f;
+        env.defaultBloomStrength = 0.004f;
+        env.defaultPuddleCoverage = 0.26f;
+        env.defaultColorContrast = 1.00f;
+        env.defaultColorSaturation = 1.00f;
         env.interactiveRenderScale = 1.f;
         if(weatherEnabled()){
             bindBreeze(scene);
-            // Natural light coastal fair-weather wisps (replaces sterile zero-cloud plastic blue sky!)
-            env.cloudCover = 0.16f;
-            env.cloudOpacity = .62f;
+            env.cloudCover = 0.0f;
+            env.cloudOpacity = .86f;
             env.cloudOffset = 2.375f;
-            env.defaultExpComp = 1.62f;
+            env.defaultExpComp = 1.50f;
         }
     }
     // Del Playa set dressing uses the same metre-scale GLBs as the asset library.
