@@ -1,0 +1,35 @@
+# Del Playa light and wind
+
+The shared desktop shortcut still opens the growth scene at 6570. The folder `renders/6570/weather` holds a frozen export for the experiments. Run the Python scripts from the project root, with the paths below relative to `src/scene/isla_vista`.
+
+## What the model should do
+
+A ray should lose the same fraction of direct sunlight through the cloud deck whether it ends on a directly visible surface or on a surface seen by another bounce. The old constant of 0.45 attenuated even an unobstructed beam. The new factor is exp(−optical depth). The clear-sky limit is one. A ray below the horizon skips the deck. A denser column reduces transmission monotonically. The canopy, grass and hedge should drift with the same gusts as the aerosol field, settle when wind drops to zero and retain their attachments.
+
+The layer extends from 390 to 570 m. It is a procedural density field with vertical shear and a prescribed humidity field. The sky source approximates single scattering and diffuse skylight. Neither moisture transport nor cloud formation is solved from weather observations. The humidity estimate affects scattering on the segment between the camera and each surface. Cloud shadows use the actual receiver location. The diffuse estimator can spend a second sample on dark nonmetal surfaces. Averaging those samples reduces variance. It is the corrected transmission along bounce paths that supplies more light. Exposure compensation was adjusted once for the stronger daylight in the full scene and remains fixed for the comparisons.
+
+The first calculation sampled nine depths at every elevation. Its grid corners could disagree after floating point contraction and shallow rays visibly repeated the same silhouette. Precise corner arithmetic removed the hard discontinuities in the test image. The final method integrates at approximately 14 m intervals, capped at 80 steps near the horizon. It rotates noise octaves and fades detail that the ray cannot resolve. Very distant layers, thin features and the approximate cloud source remain limitations. More samples cost shader time, especially on rays looking nearly level. No additional volume texture is required.
+
+Wind uses quadratic drag and a critically damped bending mode per frond. The analytic update assumes constant forcing over one frame. Leaves and ribs share a pivot, while grass and hedges use shear anchored at the planting plane. This preserves every input triangle and supplies previous and current transforms to the ray tracer. Wind does not change collision geometry. Unknown palm layouts stay fixed. The control is Sea breeze in Studio. 
+
+## Reproduce
+
+* `weather_check.py` compares the midpoint integral over 1,200 simulated seconds against 192 steps and compares tip deflection against a separate 6 kHz integration of the differential equation. Mean transmission error must stay under 0.02, with 95% under 0.08 to bound visible shadow variation. The 30 Hz tip tolerance of 10 mm is about half a pixel for a two-metre frond spanning 100 pixels. Results are in checks.json. These are CPU numerical checks. They do not measure the GPU directly.
+* `weather_pair.py` uses the installed headless renderer with private shader copies and the archived first cloud shader. Three street shots warm the renderer. Three alternating pairs then measure the porch on an RTX 4060 Laptop at 960 × 720 with DLSS RR at 1× and 24 frames per shot. The comparison branches in the test folder use the daylight command to select the original cloud sampling, the previous bounce scale at the same incident light, or the current version. The clock is fixed. The direct beam, camera, exposure, weather, and mesh pack are identical for both porch settings. No comparison branch ships in the Studio shaders.
+* `weather_report.py` generates final/compare.html, cloud.jpg, bounce.jpg and results.json. Each porch panel is an average of three renders in display space. The values are display luma in 8-bit codes, not physical luminance. Wall time includes the screenshot. A shared machine can distort these timings.
+* `publish_studio.py --check-shaders` checks a private snapshot. `publish_studio.py --shaders` installs it under the shared lock and asks the existing renderer to reload without changing cameras or replacing the running program. Compilation can pause rendering. The shader receipt is in build-fast/live-shaders.json. Native host changes still require a host transition. Use `--keep-window` to prevent that transition during a full build.
+* `weather_live.py` runs only when Studio is idle. It checks the shared executable with its hidden test session, captures three presented views, changes a private copy of the tone mapper, requests two reloads and checks the camera and pipeline counts. The first request should rebuild the changed pipeline and the second should reuse all pipelines.
+
+## Observed results
+
+The final porch captures took 594, 624 and 599 ms with the old bounce estimator and 688, 832 and 657 ms with the new one. This is 24 frames per capture, including output. On this shared machine the median rose by about 15%. The canopy underside rose from 42.4 to 57.2 display levels. The sunlit control rose from 178.0 to 179.0. The two repeat differences averaged 0.42 and 0.41 levels per channel. Neither image clipped white. The stepped cloud boundaries disappeared, but the clouds still look vertically smeared. Reducing that softness calls for better vertical density and light transport rather than simply increasing the sample count.
+
+The CPU sunlight test gave mean transmission error 0.00036, 95th percentile 0.00196, peak 0.00617. The wind reference found 1.53, 0.76 and 0.37 mm maximum tip error at 30, 60 and 120 Hz. The frozen export has 101 fronds with 1,412,888 triangles across leaves and ribs. No triangle crossed a frond boundary.
+
+The same hidden Studio process captured three positions at (88.94, 2.17, 31.61). A private comment change in the tone mapper rebuilt 1 of 19 pipelines in 228.3 ms and an unchanged reload rebuilt none in 67.7 ms. A cold build of all 19 pipelines for the paired shader experiment took 240 seconds, so the single-pipeline timing should not be extrapolated. The hidden window logged 320 interactive frames at 17.5 FPS, about 57 ms per frame, on a busy shared system. No isolated interactive baseline was taken. Mean absolute differences between the first and last displayed frames were 40.06 in the palm region versus 1.06 in the stucco control. The live shortcut was also captured at 1280 × 960. See studio/verified.json, presented.log and actual.jpg under the weather experiment.
+
+## Closed-book exercise
+
+Follow sunlight through a gap in the cloud deck, off a sunlit paving slab and onto the underside of the balcony. Explain why the underside should brighten even though the exposure and sun stay fixed. Predict how wind, changing ray elevation and setting cloud opacity to zero affect the result. Finally, describe how two agents can submit a shader update and a camera capture to one running Studio and how to prove a reload kept the same camera.
+
+Check your reasoning in WEATHER_KEY.md.

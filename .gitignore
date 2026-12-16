@@ -1,0 +1,34 @@
+# Build outputs & logs
+build/
+build-fast/
+scripts/__pycache__/
+**/__pycache__/
+*.pyc
+*.log
+imgui.ini
+.vs/
+out/
+
+# Downloaded Intel & Codex showcase glTF/USD scene binaries & 4K texture packs (fetch separately)
+assets/intel_sponza/
+assets/intel_jungle_ruins/
+assets/sponza/
+assets/codex_kino/
+assets/isla_vista/
+assets/isla_props/
+assets/firearms/
+output/
+docs/*-key.md
+docs/*-answers.md
+
+# Raw captures, videos, and intermediate diagnostic renders
+renders/*
+!renders/all4_vs_cycles.png
+!renders/motion_before_after.png
+!renders/realtime_gameplay_showcase.png
+renders/videos/
+*.raw
+*.mp4
+*.aether
+*.hdr
+shaders/.cache/

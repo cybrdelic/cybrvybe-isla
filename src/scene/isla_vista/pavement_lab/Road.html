@@ -1,0 +1,60 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Del Playa · Asphalt laboratory</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111718;color:#eceddf;font:15px/1.45 system-ui}main{max-width:1480px;margin:0 auto;padding:2vw}header,nav,.line,footer{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}h1{font-weight:540;letter-spacing:-.04em;margin:4px 0;font-size:clamp(24px,3vw,42px)}small,a{color:#efbf7b}small{letter-spacing:.13em}button,select{background:#222c2c;border:1px solid #415253;color:inherit;font:inherit;padding:.47em .73em;border-radius:4px;cursor:pointer}button:hover{border-color:#ffca87}button[aria-pressed=true]{background:#ffca87;color:#141717}section{display:grid;grid-template-columns:minmax(260px,24%) 1fr;align-items:start;gap:24px;margin-top:22px}aside{padding:14px;background:#172122}label{display:grid;grid-template-columns:1fr 46px;align-items:center;gap:4px;margin:12px 0}label button{padding:2px 0;border:none;text-align:left;background:none}label button:hover{color:#ffca87}output{text-align:right;font-variant-numeric:tabular-nums;color:#ffca87}input{grid-column:span 2;width:100%;accent-color:#ffca87}nav{justify-content:start}h2{font-weight:550;font-size:20px;margin:.5em 0}p{color:#b5c2c0;margin:.5em 0}figure{margin:0}figure img,canvas{display:block;width:100%;max-height:67vh;object-fit:contain;background:#0c1112}[hidden]{display:none!important}footer{margin-top:16px;justify-content:start;gap:22px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#202e2f;color:#efe0c5;padding:12px}details{margin-top:15px}summary{cursor:pointer}#tag{font-weight:600;color:#ffca87}.line{margin:10px 0}@media(max-width:790px){main{padding:14px}section{grid-template-columns:1fr;gap:10px}figure{grid-row:1}button,select{font-size:14px}label{margin:9px 0}figure img,canvas{max-height:45vh}}
+</style>
+<main><header><div><small>6570 DEL PLAYA &nbsp; / &nbsp; ISLA VISTA</small><h1>Asphalt damage</h1></div><nav id="presets"></nav></header>
+<section><aside><h2>Added damage</h2><p>Click a name to isolate it. Drag the sliders to combine effects on the height map.</p>
+<div id="controls"></div><div class="line"><span>Pattern</span><select id="seed"><option value="6570">A · 6570</option><option value="6598">B · 6598</option></select></div><p>Zero keeps the road as built, including its existing cracks.</p></aside>
+<figure><nav id="views"></nav>
+<div class="line"><b id="title"></b><span id="tag"></span></div>
+<a id="full" target="_blank"><img id="photo" alt="Cycles road render"></a>
+<canvas id="map" width="740" height="540" hidden></canvas><p id="desc"></p>
+<details><summary>Render these settings in Cycles</summary><p>From the cybrvybe-isla folder in PowerShell. Output stays in renders/6570/growth/road-modes.</p><pre id="cmd"></pre></details>
+<footer><a href="Types.jpg">All types</a><a href="Progression.jpg">More damage</a><a href="Edge.jpg">Gutter detail</a><a href="Notes.md">Method and checks</a></footer></figure></section>
+<script>const grids={}</script><script src="grid-6570.js"></script><script src="grid-6598.js"></script>
+<script>
+const $=s=>document.getElementById(s),models=['joint','settle','heave','ravel','rut','transverse','fatigue','potholes'],names=['Gutter joint','Edge settlement','Local uplift','Raveling','Wheel ruts','Transverse split','Fatigue cracks','Potholes']
+const descriptions=['The asphalt breaks away locally along the concrete joint.','Loss of support lowers a band of asphalt. The concrete stays fixed.','An imposed displacement lifts the road locally. No root or soil survey is implied.','Individual stones and binder wear away in patches.','Repeated wheel passes lower the tracks and push the shoulders up slightly.','A split runs across the lane and branches along weaker material.','Short fractures connect under the wheels while much of the top stays in place.','Weak spots erode at different rates. The previous hole is preserved.']
+const presets={original:'Original',light:'Light',mixed:'Moderate',heavy:'Severe',other:'Severe B'}
+const cache={},sliders=[],viewButtons={},menu={},ctx=$('map').getContext('2d')
+let key='heavy',view='',job=0,frame,anim
+function btn(parent,text,cb){const b=document.createElement('button');b.textContent=text;b.onclick=cb;parent.append(b);return b}
+for(const [k,v] of Object.entries(presets))menu[k]=btn($('presets'),v,()=>show(k,''))
+models.forEach((k,i)=>{let l=document.createElement('div');l.style.display='grid';l.style.gridTemplateColumns='1fr 46px';l.style.gap='4px';l.style.margin='10px 0'
+let b=btn(l,names[i],()=>show(k,[0,1,2,3].includes(i)?'-edge':i==5?'':'-lane'));b.style.textAlign='left';b.style.padding='2px 7px'
+let n=document.createElement('output'),s=document.createElement('input');s.type='range';s.setAttribute('aria-label',names[i]);s.oninput=()=>{n.value=s.value+'%';key='custom';view='map';request()};l.append(n,s);$('controls').append(l);sliders.push([s,n]);menu[k]=b})
+const views={'':'Overview','-edge':'Gutter','-lane':'Wheel path','-reverse':'Reverse','-relief':'Clay · edge','-clay':'Clay · road','map':'Height change'}
+for(const [v,t] of Object.entries(views))viewButtons[v]=btn($('views'),t,()=>{view=v;draw()})
+function show(k,v){key=k;view=v;let t=({original:0,light:.34,mixed:.67,heavy:1,other:1})[k];$('seed').value=k=='other'?6598:6570
+sliders.forEach(([s,n],i)=>{s.value=Math.round(100*(t==null?Number(k==models[i]):[1,.76,0,.89,.62,.75,1,1][i]*t));n.value=s.value+'%'});draw()}
+$('seed').onchange=()=>{key='custom';view='map';draw()}
+function request(){cancelAnimationFrame(anim);anim=requestAnimationFrame(draw)}
+function draw(){
+const id=++job,idx=models.indexOf(key),seed=$('seed').value,levels=sliders.map(([s])=>+s.value/100)
+if(key!='custom'&&key in presets){const t=({original:0,light:.34,mixed:.67,heavy:1,other:1})[key];[1,.76,0,.89,.62,.75,1,1].forEach((x,i)=>levels[i]=+(t*x).toFixed(4))}
+for(const [k,b] of Object.entries(menu))b.setAttribute('aria-pressed',key==k)
+for(const [v,b] of Object.entries(viewButtons)){
+ b.hidden=v!='map'&&(key=='custom'||(v=='-edge'&&idx>=4)||(v=='-lane'&&!['original','heavy','other','rut','potholes','fatigue'].includes(key))||(v=='-reverse'&&!['original','heavy','heave'].includes(key))||(['-clay','-relief'].includes(v)&&!['heavy','heave'].includes(key)))
+ b.setAttribute('aria-pressed',view==v)}
+$('title').textContent=presets[key]||names[idx]||'Custom mix'
+$('cmd').textContent='python src/scene/isla_vista/pavement_lab/distress_modes.py --seed '+seed+' --levels '+models.map((n,i)=>n+'='+levels[i]).join(' ')+'\nif ($LASTEXITCODE -eq 0) { python src/scene/isla_vista/pavement_lab/modes_render.py custom }'
+$('map').hidden=view!='map';$('full').hidden=view=='map'
+if(view!='map'){$('photo').src=$('full').href='mode-'+key+view+'.jpg';$('tag').textContent='Cycles   /   24 samples';$('desc').textContent=descriptions[idx]|| (key=='original'?'Original street mesh and material.':'Added damage on the same street. The mixed presets leave uplift off.');return}
+$('tag').textContent='5 mm grid   /   gutter at top';$('desc').textContent='Diagnostic estimate of change from the existing road. Orange marks loss or settlement. Blue marks uplift. Sampled values can miss narrow splits.'
+plot(id,seed,levels).catch(e=>{$('tag').textContent=e.message})}
+async function plot(id,seed,L){
+if(!cache[seed]){const stream=new Blob([Uint8Array.from(atob(grids[seed]),c=>c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('deflate'));cache[seed]=new Int16Array(await new Response(stream).arrayBuffer())}
+if(id!=job)return
+const a=cache[seed],img=ctx.createImageData(740,540),q=img.data
+function r(t){t=Math.min(1,Math.max(0,t));return t*t*(3-2*t)}
+let lo=0,hi=0
+for(let j=0,i=0;j<q.length;j+=4,i+=13){
+ let h=0,g=a[i+8]*.001
+ for(let k=0;k<7;k++){let m=k==0||k==3||k==5||k==6?r((L[k]-.31*g)/.69):L[k];h+=(k==2?Math.min(0,a[i+k]):a[i+k])*.01*m}
+ if(L[7]){let age=L[7]-a[i+7]*.001;h=Math.min(h,-(12+24*r(age/.72)+6*g)*r(age/(.05+.00038*a[i+10]))*.001*a[i+9])}
+ h=(h+Math.max(0,a[i+2])*.01*L[2])*a[i+11]*.001;lo=Math.min(lo,h);hi=Math.max(hi,h)
+ let dark=Math.max(11,57+Math.max(-32,Math.min(25,a[i+12]*.025))),t=Math.sqrt(Math.min(1,Math.abs(h)/36));q[j]=dark+t*(h<0?211:22);q[j+1]=dark+5+t*(h<0?90:138);q[j+2]=dark+8+t*(h<0?6:197);q[j+3]=255}
+ ctx.putImageData(img,0,0);$('tag').textContent=lo.toFixed(1)+' to +'+hi.toFixed(1)+' mm   /   gutter at top'}
+show('heavy','')
+</script></html>

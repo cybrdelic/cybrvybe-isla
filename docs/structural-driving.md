@@ -1,0 +1,17 @@
+# Structural damage and driving
+
+Use the backup at out/checkpoints/before-structure-20261215-015449/restore.zip with its sha256.json manifest to recover the prior state. Extract into a separate folder first. Compare before restoring any files to protect later work.
+
+## Invariants and scope
+
+1. Each accepted cut partitions the actual indexed mesh in world metres. Interpolate attributes across clipped edges, then map the remaining triangles back to the original model frame. Keep the original unmodified for reset. An off-surface hit should leave both mesh and collider unchanged.
+2. Use eight profiles for opening depth, edge shape, density and contact response. Skin and core use vertex tints under the source material. A shallow impact on pavement leaves a recessed floor. A through opening in a thin wall has a reveal and no back cap.
+3. Detached faces go to a pool of 96 moving meshes of 640 triangles each. Estimate mass from volume with an area floor for thin sheets. Test world contacts using the extremal vertex along the hit normal. Project pairs onto both local frames and their cross products. These projections approximate a convex contact. Separated concave shapes can produce false positives. Reuse sleeping pieces preferentially when full.
+4. Weld vertices on a 0.5 mm grid and retain the bottom-connected components. Local unsupported islands can fall. Removed bearing faces trigger upward samples, then downward checks under other small members. A surviving support should prevent that member from falling. Check at most 24 samples per step and buffer 192. This is a local approximation, with no structural engineering or whole-block load model.
+5. Embed front and rear crush meshes and front doors in sparse 16 cm spring grids. Integrate strain and plastic displacement at vehicle substeps. Update normals by inverse transpose of the deformation gradient. Limit node travel to 32 cm. The vehicle chassis and driving contacts retain the existing rigid body model.
+6. Record ordered cuts with stable mesh, material and position keys in the street layout. Replay without spawning debris. Ambiguous keys are skipped. Individual debris poses and car deformation are session state. Save format allows 4,096 records total. Keep the world-space cut data when evicting distant pages beyond 65 m and restore nearby pages inside 50 m as capacity permits. A distant surface can appear intact while evicted.
+7. One asynchronous job clips an immutable snapshot. Commit on the main thread, with no background scene writes. The live queue accepts 64 events. Refit GPU acceleration structures using fixed index buffers and an inactive degenerate tail. Bump the CPU collision revision and restrict the BVH to live triangles. Page capacities are 24 × 768, 8 × 3,072 and 2 × 12,288 triangles. If no suitable page is available retain the previous collision and geometry. Large combined meshes, terrain foundations, animated objects and moving doors are excluded. GPU work is the renderer's upload and refit. The cutting solver runs on CPU.
+
+## Closed-book exercise
+
+Trace two separated impacts on one wall, the loss of support above a cut, a save, a reset and a reload. Which operations can happen on the worker? What prevents old triangles blocking the second opening? Explain the expected outcomes if the remaining mesh cannot fit. Then trace an assisted drift through initiation, throttle hold, countersteer and recovery. How would you distinguish a successful angle test from good control feel?

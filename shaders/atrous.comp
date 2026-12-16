@@ -1,0 +1,302 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform AtrousPC {
+    int stepSize;
+    int passIndex;
+} pc;
+
+layout(set = 1, binding = 1, rgba16f)  uniform readonly image2D uAlbedo;
+layout(set = 1, binding = 2, rgba32f)  uniform readonly image2D uNormalDepth;
+layout(set = 1, binding = 3, rgba32f)  uniform readonly image2D uMotionId;
+layout(set = 1, binding = 6, rgba16f)  uniform image2D uDenoisePing;
+layout(set = 1, binding = 7, rgba16f)  uniform image2D uDenoisePong;
+layout(set = 1, binding = 8, rgba32f)  uniform readonly image2D uCurrMoments;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
+layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
+layout(set = 1, binding = 19, rgba16f) uniform image2D uSpecPing;
+layout(set = 1, binding = 20, rgba16f) uniform image2D uSpecPong;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+
+    // 4-pass schedule (passIndex 0..3): starts reading TemporalSVGF output in Pong and finishes in Pong
+    bool readPong = (pc.passIndex % 2) == 0;
+    vec4 cDiff = readPong ? imageLoad(uDenoisePong, px) : imageLoad(uDenoisePing, px);
+    vec4 cSpec = readPong ? imageLoad(uSpecPong, px)    : imageLoad(uSpecPing, px);
+
+    vec4 cm = imageLoad(uCurrMoments, px);
+    float normHitT = clamp(cm.x, 0.08, 1.0);
+    float pixHistLen = max(1.0, cm.w);
+
+    uint totalSamples = uSettings.accumFrameCount * max(1u, uSettings.spp);
+    bool bypass = ((uSettings.flags & RF_DENOISER) == 0u) || (totalSamples >= 256u) || (totalSamples >= 64u && pc.stepSize > 4);
+
+    vec4 centerND = imageLoad(uNormalDepth, px);
+    if (bypass || centerND.w > 900.0) {
+        if (readPong) {
+            imageStore(uDenoisePing, px, cDiff);
+            imageStore(uSpecPing,    px, cSpec);
+        } else {
+            imageStore(uDenoisePong, px, cDiff);
+            imageStore(uSpecPong,    px, cSpec);
+        }
+        return;
+    }
+
+    vec4 centerGPos  = imageLoad(uGPosDepth, px);
+    vec4 centerGGeom = imageLoad(uGGeomNormal, px);
+    vec3 cGeomN      = centerGGeom.xyz;
+    float centerRough = centerGGeom.w;
+    bool useGeomGuides = ((uSettings.flags & RF_RESTIR_DI) != 0u) && (centerGPos.w > 0.0);
+    uint centerMatId = floatBitsToUint(imageLoad(uMotionId, px).w) & 0x7FFFFFFFu;
+    bool isCloth = useGeomGuides && (materials[centerMatId].sheen > 0.05);
+    bool isFoliage = useGeomGuides && (materials[centerMatId].flags > 0.15);
+
+    // Denoise/Spec Ping & Pong are pre-exposed by 1/Lmax into RGBA16F (white = 1.0)
+    float lMax = 1.0;
+    float sampleTaper = (uSettings.accumFrameCount > 1u)
+        ? clamp(1.0 - float(max(0, int(totalSamples) - 6)) / 96.0, 0.35, 1.0)
+        : clamp(1.0 - (pixHistLen - 4.0) / 48.0, 0.82, 1.0);
+    float hitScale = (uSettings.accumFrameCount > 1u)
+        ? mix(0.75, 1.05, normHitT)
+        : mix(0.80, 1.20, normHitT);
+    float passTaper = exp(-0.08 * float(min(pc.passIndex, 3)));
+
+    // ReBLUR-style hit-distance & sample-count adaptive spatial footprint (tight contact crevices, wide far GI)
+    float accumStepScale = (uSettings.accumFrameCount > 1u)
+        ? mix(1.0, 0.45, clamp(float(max(0, int(totalSamples) - 4)) / 36.0, 0.0, 1.0))
+        : 1.0;
+    float hitStepScale = useGeomGuides ? clamp(normHitT * 1.50, 0.25, 1.0) : 1.0;
+    int effStepDiff = (pc.stepSize > 2 && useGeomGuides)
+        ? max(1, int(round(float(pc.stepSize) * hitStepScale * accumStepScale)))
+        : pc.stepSize;
+    if (isFoliage && effStepDiff > 4) effStepDiff = 4;
+
+    // Specular ReBLUR-style roughness x hit-distance lobe footprint + Pass-0 3x3 outlier/edge-preserving clean
+    bool isMirrorLike = (centerRough < 0.05) && useGeomGuides;
+    bool runSpecMirrorPass0 = isMirrorLike && (pc.passIndex == 0) && (totalSamples < 64u);
+    bool filterSpec = (centerRough >= 0.05) && useGeomGuides;
+    bool anySpecFilter = filterSpec || runSpecMirrorPass0;
+    float specHitT = clamp(cSpec.w, 0.1, 25.0);
+    float specFootprintScale = clamp(centerRough * 1.50, 0.12, 1.0) * clamp(specHitT * 0.45, 0.18, 1.0);
+    bool runSpecPass = (pc.passIndex < 4)
+                    && ((filterSpec && (centerRough >= 0.25 || pc.stepSize <= max(1, int(ceil(12.0 * specFootprintScale)))))
+                     || runSpecMirrorPass0);
+
+    // Pass 0 (stepSize == 1): SVGF 3x3 geometry-guided variance filter + 2nd-order firefly / black-confetti suppression
+    // uDenoisePing/Pong.w stores pre-exposed stddev (sqrt(var)/Lmax) so dark pixels never underflow FP16!
+    float cSd = max(0.0, cDiff.w);
+    float var = max(1e-10, cSd * cSd);
+    float nbSpecMeanEst = fireflyMetric(cSpec.rgb);
+    if (pc.passIndex == 0) {
+        float nbVarSum = var;
+        float nbDiffSum = 0.0;
+        float nbDiffMax1 = 0.0;
+        float nbDiffMax2 = 0.0;
+        float nbDiffW = 0.0;
+
+        float nbSpecSum = 0.0;
+        vec3  nbSpecColSum = vec3(0.0);
+        float nbSpecMax1 = 0.0;
+        float nbSpecMax2 = 0.0;
+        float nbSpecMin1 = 1e30;
+        float nbSpecMin2 = 1e30;
+        float nbSpecW = 0.0;
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 q = px + ivec2(dx, dy);
+                if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+
+                float wg = 1.0;
+                vec4 qGGeom = vec4(cGeomN, centerRough);
+                if (useGeomGuides) {
+                    vec4 qGPos = imageLoad(uGPosDepth, q);
+                    qGGeom = imageLoad(uGGeomNormal, q);
+                    bool curvedRough = isCloth;
+                    float nMin = curvedRough ? 0.35 : 0.45;
+                    if (qGPos.w <= 0.0 || dot(cGeomN, qGGeom.xyz) < nMin) wg = 0.0;
+                    else {
+                        float pScale = max(curvedRough ? 0.08 : 0.05, centerGPos.w * (curvedRough ? 0.035 : 0.025));
+                        wg = exp(-abs(dot(qGPos.xyz - centerGPos.xyz, cGeomN)) / pScale);
+                    }
+                } else {
+                    vec4 qND = imageLoad(uNormalDepth, q);
+                    wg = pow(max(0.0, dot(centerND.xyz, qND.xyz)), 14.0) * exp(-abs(centerND.w - qND.w) / max(0.025, centerND.w * 0.035));
+                }
+                if (wg > 0.08) {
+                    vec4 qD = imageLoad(uDenoisePong, q);
+                    float ql = fireflyMetric(qD.rgb);
+                    float qSd0 = max(0.0, qD.w);
+                    nbVarSum += (qSd0 * qSd0) * wg;
+                    nbDiffSum += ql * wg;
+                    if (ql > nbDiffMax1) { nbDiffMax2 = nbDiffMax1; nbDiffMax1 = ql; }
+                    else if (ql > nbDiffMax2) { nbDiffMax2 = ql; }
+                    nbDiffW += wg;
+                    if (anySpecFilter) {
+                        bool specNbOk = !isMirrorLike || (dot(cGeomN, qGGeom.xyz) >= 0.78 && abs(centerRough - qGGeom.w) < 0.025);
+                        if (specNbOk) {
+                            vec3 qs = imageLoad(uSpecPong, q).rgb;
+                            float qsl = fireflyMetric(qs);
+                            nbSpecSum += qsl * wg;
+                            nbSpecColSum += qs * wg;
+                            nbSpecW += wg;
+                            if (qsl > nbSpecMax1) { nbSpecMax2 = nbSpecMax1; nbSpecMax1 = qsl; }
+                            else if (qsl > nbSpecMax2) { nbSpecMax2 = qsl; }
+                            if (qsl < nbSpecMin1) { nbSpecMin2 = nbSpecMin1; nbSpecMin1 = qsl; }
+                            else if (qsl < nbSpecMin2) { nbSpecMin2 = qsl; }
+                        }
+                    }
+                }
+            }
+        }
+        var = max(var, nbVarSum / (1.0 + nbDiffW));
+        if (nbDiffW > 1.8) {
+            float nbMean = nbDiffSum / nbDiffW;
+            float dMax2Ref = (nbDiffW > 2.5) ? nbDiffMax2 : nbDiffMax1;
+            float cLum = fireflyMetric(cDiff.rgb);
+            float accumBoost = (uSettings.accumFrameCount > 4u) ? 1.35 : 1.0;
+            float fireflyThresh = isFoliage
+                ? max(nbMean * (4.5 * accumBoost) + lMax * 0.08, dMax2Ref * (2.2 * accumBoost) + lMax * 0.05)
+                : max(nbMean * (2.5 * accumBoost) + lMax * 0.03, dMax2Ref * (1.50 * accumBoost) + lMax * 0.02);
+            if (cLum > fireflyThresh) {
+                cDiff.rgb *= (fireflyThresh / cLum);
+            }
+        }
+        if (anySpecFilter && nbSpecW > 1.8) {
+            float nbSpecMean = nbSpecSum / nbSpecW;
+            nbSpecMeanEst = nbSpecMean;
+            float csLum = fireflyMetric(cSpec.rgb);
+            float max2Ref = (nbSpecW > 2.5) ? nbSpecMax2 : nbSpecMax1;
+            float min2Ref = (nbSpecW > 2.5) ? nbSpecMin2 : nbSpecMin1;
+            float sThresh = isMirrorLike
+                ? max(nbSpecMean * 1.85 + lMax * 0.008, max2Ref * 1.25 + lMax * 0.006)
+                : (isFoliage
+                    ? max(nbSpecMean * 4.0 + lMax * 0.05, max2Ref * 2.0 + lMax * 0.03)
+                    : (isCloth
+                        ? max(nbSpecMean * 1.85 + lMax * 0.015, max2Ref * 1.25 + lMax * 0.010)
+                        : max(nbSpecMean * 2.2 + lMax * 0.02, max2Ref * 1.38 + lMax * 0.012)));
+            if (csLum > sThresh) {
+                cSpec.rgb *= (sThresh / csLum);
+            } else if (nbSpecW >= 3.2 && csLum < min2Ref * 0.48 && nbSpecMean > lMax * 0.003) {
+                // Lift isolated 1-px dead-dark salt-and-pepper confetti dots while preserving step edges (which have >=2 dark neighbors)
+                cSpec.rgb = mix(cSpec.rgb, nbSpecColSum / nbSpecW, 0.72);
+            }
+        }
+    }
+
+    float centerLum = fireflyMetric(cDiff.rgb);
+    float cSpecLum  = fireflyMetric(cSpec.rgb);
+    float specRefLum = max(cSpecLum, min(nbSpecMeanEst * 1.35, max(cSpecLum, lMax * 0.02) * 2.5));
+    float relDiffFloor = isCloth ? ((uSettings.accumFrameCount > 1u) ? 0.13 : 0.19)
+                                 : (isFoliage ? 0.12 : ((uSettings.accumFrameCount > 1u) ? 0.15 : 0.21));
+    float disoccBoost = (uSettings.accumFrameCount <= 1u) ? mix(1.45, 1.0, clamp((pixHistLen - 1.0) / 2.5, 0.0, 1.0)) : 1.0;
+    float phiDiff   = (3.20 * sqrt(var) + max(lMax * 0.005, centerLum * relDiffFloor)) * sampleTaper * hitScale * disoccBoost;
+    float phiSpec   = max(lMax * 0.006, specRefLum * (0.46 + centerRough * 0.85)) * sampleTaper * passTaper;
+
+    const float kernel[2] = float[2](1.0, 0.5);
+
+    vec3 sumDiff = cDiff.rgb;
+    float sumVar = var;
+    float sumW   = 1.0;
+
+    vec3 sumSpec = cSpec.rgb;
+    float sumSpecW = 1.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = px + ivec2(dx, dy) * effStepDiff;
+            if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+
+            vec4 qDiff = readPong ? imageLoad(uDenoisePong, q) : imageLoad(uDenoisePing, q);
+            vec4 qND = imageLoad(uNormalDepth, q);
+            float wKernel = kernel[abs(dx)] * kernel[abs(dy)];
+
+            float wGeom = 1.0;
+            float wPlane = 1.0;
+            float qRough = centerRough;
+            if (useGeomGuides) {
+                vec4 qGPos = imageLoad(uGPosDepth, q);
+                vec4 qGGeom = imageLoad(uGGeomNormal, q);
+                qRough = qGGeom.w;
+                if (qGPos.w <= 0.0) {
+                    wGeom = 0.0;
+                } else {
+                    float gDot = dot(cGeomN, qGGeom.xyz);
+                    float sDot = max(0.0, dot(centerND.xyz, qND.xyz));
+                    float planeDist = abs(dot(qGPos.xyz - centerGPos.xyz, cGeomN));
+                    float stepPlaneScale = 1.0 + 0.25 * float(max(0, effStepDiff - 1));
+                    float detailBoost = (uSettings.accumFrameCount > 4u) ? 1.35 : 1.0;
+                    if (isCloth) {
+                        float depthDiff = abs(centerGPos.w - qGPos.w);
+                        float sExp = ((pc.passIndex == 0) ? 8.0 : (pc.passIndex == 1 ? 5.0 : 2.5)) * detailBoost;
+                        wGeom = (gDot > 0.38) ? (pow(max(0.0, gDot), 2.5) * pow(sDot, sExp)) : 0.0;
+                        wPlane = exp(-planeDist / (max(0.065, centerGPos.w * 0.028) * stepPlaneScale))
+                               * exp(-depthDiff / max(0.070, centerGPos.w * 0.030));
+                    } else if (isFoliage) {
+                        float depthDiff = abs(centerGPos.w - qGPos.w);
+                        wGeom = (gDot > 0.78) ? pow(max(0.0, gDot), 10.0) : 0.0;
+                        wPlane = exp(-planeDist / max(0.012, centerGPos.w * 0.007))
+                               * exp(-depthDiff / max(0.045, centerGPos.w * 0.020));
+                    } else {
+                        float depthDiff = abs(centerGPos.w - qGPos.w);
+                        float sExp = ((pc.passIndex == 0) ? 14.0 : (pc.passIndex == 1 ? 10.0 : 5.0)) * detailBoost;
+                        wGeom = (gDot > 0.56) ? (pow(max(0.0, gDot), 4.5) * pow(sDot, sExp)) : 0.0;
+                        wPlane = exp(-planeDist / (max(0.032, centerGPos.w * 0.016) * stepPlaneScale))
+                               * exp(-depthDiff / max(0.060, centerGPos.w * 0.026));
+                    }
+                }
+            } else {
+                float normalExp = mix(48.0, 14.0, clamp(centerRough, 0.0, 1.0));
+                wGeom = pow(max(0.0, dot(centerND.xyz, qND.xyz)), normalExp);
+                wPlane = exp(-abs(centerND.w - qND.w) / max(0.02, centerND.w * 0.03));
+            }
+
+            float wColor = exp(-abs(centerLum - fireflyMetric(qDiff.rgb)) / phiDiff);
+            float w = wKernel * wGeom * wPlane * wColor;
+
+            sumDiff += qDiff.rgb * w;
+            float qSd = max(0.0, qDiff.w);
+            sumVar  += (qSd * qSd) * (w * w);
+            sumW    += w;
+
+            if (runSpecPass) {
+                vec4 qSpec = readPong ? imageLoad(uSpecPong, q) : imageLoad(uSpecPing, q);
+                float sDotSpec = max(0.0, dot(centerND.xyz, qND.xyz));
+                float smoothSpecN = pow(sDotSpec, 18.0);
+                float roughSpecN = pow(sDotSpec, mix(10.0, 3.0, clamp(centerRough, 0.0, 1.0)));
+                float wSpecN = isMirrorLike ? (smoothSpecN * (wGeom > 0.25 ? 1.0 : 0.0)) : (wGeom * roughSpecN);
+                float wRough = isMirrorLike ? ((abs(centerRough - qRough) < 0.025) ? 1.0 : 0.0)
+                                            : exp(-abs(centerRough - qRough) * (isCloth ? 7.0 : 3.0));
+                float usePhiSpec = isMirrorLike ? (max(lMax * 0.02, specRefLum * 0.42) * sampleTaper) : phiSpec;
+                float wSpecC = exp(-abs(cSpecLum - fireflyMetric(qSpec.rgb)) / usePhiSpec);
+                float wHitSpec = (centerRough < 0.45)
+                    ? exp(-abs(cSpec.w - qSpec.w) / max(0.35, cSpec.w * 0.65))
+                    : 1.0;
+                float ws = wKernel * wPlane * wSpecN * wRough * wSpecC * wHitSpec;
+                sumSpec  += qSpec.rgb * ws;
+                sumSpecW += ws;
+            }
+        }
+    }
+
+    vec3 outDiff = sumDiff / max(1e-5, sumW);
+    float outVar = max(sumVar / max(1e-5, sumW * sumW), var * 0.60);
+    float outSd  = clamp(sqrt(max(0.0, outVar)), 0.0, 60000.0);
+    vec3 outSpec = sumSpec / max(1e-5, sumSpecW);
+
+    if (readPong) {
+        imageStore(uDenoisePing, px, vec4(outDiff, outSd));
+        imageStore(uSpecPing,    px, vec4(outSpec, cSpec.w));
+    } else {
+        imageStore(uDenoisePong, px, vec4(outDiff, outSd));
+        imageStore(uSpecPong,    px, vec4(outSpec, cSpec.w));
+    }
+}

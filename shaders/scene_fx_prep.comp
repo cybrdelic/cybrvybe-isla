@@ -1,0 +1,382 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FxPrepPC {
+    int passIdx;
+} pc;
+
+layout(set = 1, binding = 3,  rgba32f) uniform readonly image2D uMotionId;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
+layout(set = 1, binding = 15) uniform sampler2D uDenoisePongSampler;
+layout(set = 1, binding = 16) uniform sampler2D uAlbedoSampler;
+layout(set = 1, binding = 17, rgba32f) uniform readonly image2D uSpecRaw;
+layout(set = 1, binding = 21) uniform sampler2D uSpecPongSampler;
+layout(set = 1, binding = 30) uniform sampler2D uDlssOutputSampler;
+layout(set = 1, binding = 34) uniform sampler3D uVolFroxelAccumSampler;
+layout(set = 1, binding = 35, rgba16f) uniform writeonly image2D uFxHDRWrite;
+layout(set = 1, binding = 44, rgba16f) uniform readonly image2D uPyroVolRadTrans;
+layout(set = 1, binding = 46) uniform sampler2D uPyroVolMotionDepthSampler;
+
+const uint MAX_TILE_PARTICLES = 256u;
+shared uint sTileCount;
+shared uint sTileIdx[MAX_TILE_PARTICLES];
+
+vec3 fxHash33(vec3 p3) {
+    p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + 33.33);
+    return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+vec3 sampleBasePreHDR(vec2 uv) {
+    if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
+        return max(vec3(0.0), texture(uDlssOutputSampler, uv).rgb);
+    }
+    ivec2 iSize = ivec2(int(uSettings.width), int(uSettings.height));
+    vec2 fpos = uv * vec2(iSize) - 0.5;
+    ivec2 ip00 = clamp(ivec2(floor(fpos)), ivec2(0), iSize - 1);
+    ivec2 ip11 = clamp(ip00 + ivec2(1, 1), ivec2(0), iSize - 1);
+    vec2 f = clamp(fpos - floor(fpos), vec2(0.0), vec2(1.0));
+    vec3 c00 = texelFetch(uDenoisePongSampler, ip00, 0).rgb * texelFetch(uAlbedoSampler, ip00, 0).rgb + texelFetch(uSpecPongSampler, ip00, 0).rgb;
+    vec3 c10 = texelFetch(uDenoisePongSampler, ivec2(ip11.x, ip00.y), 0).rgb * texelFetch(uAlbedoSampler, ivec2(ip11.x, ip00.y), 0).rgb + texelFetch(uSpecPongSampler, ivec2(ip11.x, ip00.y), 0).rgb;
+    vec3 c01 = texelFetch(uDenoisePongSampler, ivec2(ip00.x, ip11.y), 0).rgb * texelFetch(uAlbedoSampler, ivec2(ip00.x, ip11.y), 0).rgb + texelFetch(uSpecPongSampler, ivec2(ip00.x, ip11.y), 0).rgb;
+    vec3 c11 = texelFetch(uDenoisePongSampler, ip11, 0).rgb * texelFetch(uAlbedoSampler, ip11, 0).rgb + texelFetch(uSpecPongSampler, ip11, 0).rgb;
+    vec3 baseC = max(vec3(0.0), mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y));
+
+    if ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+        vec4 v00 = imageLoad(uPyroVolRadTrans, ip00);
+        vec4 v10 = imageLoad(uPyroVolRadTrans, ivec2(ip11.x, ip00.y));
+        vec4 v01 = imageLoad(uPyroVolRadTrans, ivec2(ip00.x, ip11.y));
+        vec4 v11 = imageLoad(uPyroVolRadTrans, ip11);
+        vec4 vMix = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+        vec3 vRad = max(vec3(0.0), vMix.rgb);
+        float vT  = clamp(vMix.a, 0.0, 1.0);
+        float sootC = clamp((vRad.r - vRad.g * 1.15) / max(1e-4, vRad.r), 0.0, 1.0) * smoothstep(0.01, 0.18, luminance(vRad));
+        vec3 specVT = mix(vec3(vT), pow(vec3(max(1e-4, vT)), vec3(0.74, 1.32, 1.95)), sootC);
+        baseC = baseC * specVT + vRad;
+    }
+    return baseC;
+}
+
+// Resolve optical ray-through depth so 3mm 3D falling raindrops (IOR ~ 1.333) never punch black holes through volumetric fog behind them!
+void evalGbufOpticalDepths(ivec2 ip, out float outFogDepth, out float outDofDepth) {
+    vec4 gpos = imageLoad(uGPosDepth, ip);
+    float rawD = gpos.w;
+    float d = (rawD <= 0.0) ? 500.0 : rawD;
+    // Camera optical-axis planar depth (sensor plane is perpendicular to uCam.forward, matching thin-lens optics & Cycles focus_distance!)
+    float planarD = (rawD <= 0.0) ? 500.0 : max(0.05, dot(gpos.xyz - uCam.position.xyz, uCam.forward.xyz));
+    outFogDepth = d;
+    outDofDepth = planarD;
+    if (rawD > 0.0 && rawD < 30.0) {
+        uint matId = floatBitsToUint(imageLoad(uMotionId, ip).w) & 0x7FFFFFFFu;
+        MaterialGPU mat = materials[matId];
+        if (mat.transmission > 0.5) {
+            float specT = clamp(imageLoad(uSpecRaw, ip).w, 0.0, 400.0);
+            if (mat.ior < 1.38 && mat.absorptionSigma.w < 0.012) {
+                // Free-falling sub-aperture water droplet / splash sheet: integrate full air column behind the drop (even on grazing TIR rim rays)!
+                float bgD = d + specT;
+                if (rawD < 18.0) {
+                    ivec2 gLim = ivec2(int(uSettings.width), int(uSettings.height)) - 1;
+                    const ivec2 rOff[4] = ivec2[4](ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3));
+                    for (int rk = 0; rk < 4; ++rk) {
+                        float nd = imageLoad(uGPosDepth, clamp(ip + rOff[rk], ivec2(0), gLim)).w;
+                        bgD = max(bgD, (nd <= 0.0) ? 500.0 : nd);
+                    }
+                }
+                outFogDepth = min(500.0, bgD);
+                float cosAxis = clamp(planarD / max(0.05, rawD), 0.25, 1.0);
+                outDofDepth = min(500.0, outFogDepth * cosAxis);
+            }
+        }
+    }
+}
+
+float computeSignedCoCPx(float sceneDepth, float outH) {
+    if ((uSettings.flags & RF_POST_DOF_HDR) == 0u) return 0.0;
+    float fM = max(0.012, uCam.position.w * 0.001);
+    float fStop = clamp(uCam.forward.w, 1.0, 22.0);
+    if (fStop >= 20.0) return 0.0;
+    float focusDist = max(0.35, uCam.right.w);
+    float sensorH = max(0.012, uCam.up.w * 0.001);
+    float d = max(0.25, sceneDepth);
+
+    float denom = max(0.02, fStop * max(0.05, focusDist - fM));
+    // Thin-lens CoC diameter on sensor is (f^2 / (N * (S_focus - f))) * ((d - S_focus) / d);
+    // dof_bokeh.comp gathers across [-R .. +R] (diameter = 2*R), so return true physical CoC RADIUS = 0.5 * diameter!
+    float cocRadiusSensor = 0.5 * (fM * fM / denom) * ((d - focusDist) / d);
+    float cocPx = (cocRadiusSensor / sensorH) * outH;
+    return clamp(cocPx, -28.0, 28.0);
+}
+
+void main() {
+    ivec2 outSize = imageSize(uFxHDRWrite);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uint tid = gl_LocalInvocationIndex;
+
+    if (tid == 0u) sTileCount = 0u;
+    barrier();
+
+    if (uSettings.particleEmitterCount > 0u && (uSettings.flags & RF_NO_SPARKS) == 0u) {
+        vec2 tileMin = vec2(gl_WorkGroupID.xy * 16u);
+        vec2 tileMax = tileMin + vec2(16.0);
+        for (uint i = tid; i < FIRE_SPARK_COUNT; i += 256u) {
+            vec4 sr = projParticles[i].screenRect;
+            if (sr.w <= 0.0) continue;
+            // Fire embers (type < 1.5) are rendered as true 3D ray-traced uTLAS + EmissiveTriGPU mesh shards (R-F5); keep only type == 2 neon electric sparks
+            float pType = projParticles[i].velType.z;
+            if (pType < 1.5 || pType >= 2.5) continue;
+            vec2 streak = projParticles[i].velType.xy;
+            vec2 pMin = min(sr.xy, sr.xy - streak) - vec2(sr.z);
+            vec2 pMax = max(sr.xy, sr.xy - streak) + vec2(sr.z);
+            if (pMax.x >= tileMin.x && pMin.x <= tileMax.x && pMax.y >= tileMin.y && pMin.y <= tileMax.y) {
+                uint slot = atomicAdd(sTileCount, 1u);
+                if (slot < MAX_TILE_PARTICLES) {
+                    sTileIdx[slot] = i;
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (px.x >= outSize.x || px.y >= outSize.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(outSize);
+    vec3 cPre = sampleBasePreHDR(uv);
+
+    ivec2 gSize = ivec2(int(uSettings.width), int(uSettings.height));
+    // Un-jitter low-res G-Buffer coordinates so depth silhouettes match DLSS-RR's unjittered full-res output 1:1 across all 32 Halton phases!
+    bool hasGbufJit = (uSettings.accumFrameCount <= 1u) && ((uSettings.flags & (RF_DENOISER | RF_DLSS_ACTIVE)) != 0u);
+    vec2 gJit = hasGbufJit ? cameraJitter(uSettings.frameIndex) : vec2(0.5);
+    vec2 gf = uv * vec2(gSize) - gJit;
+    ivec2 gp00 = clamp(ivec2(floor(gf)), ivec2(0), gSize - 1);
+    ivec2 gp11 = clamp(gp00 + ivec2(1, 1), ivec2(0), gSize - 1);
+    vec2 gFrac = clamp(gf - floor(gf), vec2(0.0), vec2(1.0));
+
+    float fd00, dd00, fd10, dd10, fd01, dd01, fd11, dd11;
+    evalGbufOpticalDepths(gp00, fd00, dd00);
+    evalGbufOpticalDepths(ivec2(gp11.x, gp00.y), fd10, dd10);
+    evalGbufOpticalDepths(ivec2(gp00.x, gp11.y), fd01, dd01);
+    evalGbufOpticalDepths(gp11, fd11, dd11);
+
+    float sceneDepth = mix(mix(fd00, fd10, gFrac.x), mix(fd01, fd11, gFrac.x), gFrac.y);
+    float effectiveDepth = sceneDepth;
+    float fgFogDepth = sceneDepth;
+    float bgFogDepth = sceneDepth;
+    float fogFgBlend = 1.0;
+    float outH = float(outSize.y);
+    float coc00 = computeSignedCoCPx(dd00, outH);
+    float coc10 = computeSignedCoCPx(dd10, outH);
+    float coc01 = computeSignedCoCPx(dd01, outH);
+    float coc11 = computeSignedCoCPx(dd11, outH);
+    float baseSignedCoC = mix(mix(coc00, coc10, gFrac.x), mix(coc01, coc11, gFrac.x), gFrac.y);
+
+    // Full-resolution (1920x1080) sub-pixel anti-aliased depth-silhouette resolver:
+    // Combines unjittered bilinear G-Buffer foreground coverage with DLSS-RR full-res perceptual sub-pixel color projection
+    // across a Halton-phase-invariant 3x3 integer G-Buffer neighborhood — preserving sub-pixel DLSS-RR anti-aliasing with
+    // zero 0.75x G-Buffer stair-steps, zero split-threshold fog/CoC mismatches, and zero dark foreground bleed into bokeh!
+    ivec2 gpCenter = clamp(ivec2(floor(uv * vec2(gSize))), ivec2(0), gSize - 1);
+    float dMin9 = 1e6, dMax9 = 0.0;
+    float dd9[9];
+    float fd9[9];
+    ivec2 gp9[9];
+    int k9 = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 gp = clamp(gpCenter + ivec2(dx, dy), ivec2(0), gSize - 1);
+            float fdk, ddk;
+            evalGbufOpticalDepths(gp, fdk, ddk);
+            gp9[k9] = gp;
+            fd9[k9] = fdk;
+            dd9[k9] = ddk;
+            dMin9 = min(dMin9, ddk);
+            dMax9 = max(dMax9, ddk);
+            k9++;
+        }
+    }
+
+    if ((dMax9 - dMin9) > max(0.025, dMin9 * 0.035)) {
+        vec2 invG = 1.0 / vec2(gSize);
+        vec2 gSizeF = vec2(gSize);
+        vec3 logC = log2(vec3(1.0) + max(vec3(0.0), cPre) * 6.0);
+        float dSplit = 0.5 * (dMin9 + dMax9);
+
+        float b00 = (dd00 <= dSplit) ? 1.0 : 0.0;
+        float b10 = (dd10 <= dSplit) ? 1.0 : 0.0;
+        float b01 = (dd01 <= dSplit) ? 1.0 : 0.0;
+        float b11 = (dd11 <= dSplit) ? 1.0 : 0.0;
+        float fgBilin = mix(mix(b00, b10, gFrac.x), mix(b01, b11, gFrac.x), gFrac.y);
+
+        float fgSpatW = 0.0, bgSpatW = 0.0;
+        float fgCocSum = 0.0, bgCocSum = 0.0;
+        float fgFdSum  = 0.0, bgFdSum  = 0.0;
+        vec3  fgLogSum = vec3(0.0), bgLogSum = vec3(0.0);
+
+        for (int k = 0; k < 9; ++k) {
+            vec2 unjitCenterUv = (vec2(gp9[k]) + 0.5) * invG;
+            vec2 dPxG = (unjitCenterUv - uv) * gSizeF;
+            float wSpat = exp(-dot(dPxG, dPxG) * 0.55);
+            vec2 tapUv = clamp((vec2(gp9[k]) + gJit) * invG, vec2(0.001), vec2(0.999));
+            vec3 tapCol = sampleBasePreHDR(tapUv);
+            vec3 logTap = log2(vec3(1.0) + max(vec3(0.0), tapCol) * 6.0);
+            float cock = computeSignedCoCPx(dd9[k], outH);
+            if (dd9[k] <= dSplit) {
+                fgSpatW  += wSpat;
+                fgCocSum += cock * wSpat;
+                fgFdSum  += fd9[k] * wSpat;
+                fgLogSum += logTap * wSpat;
+            } else {
+                bgSpatW  += wSpat;
+                bgCocSum += cock * wSpat;
+                bgFdSum  += fd9[k] * wSpat;
+                bgLogSum += logTap * wSpat;
+            }
+        }
+
+        float fgCocMean = (fgSpatW > 1e-6) ? (fgCocSum / fgSpatW) : computeSignedCoCPx(dMin9, outH);
+        float bgCocMean = (bgSpatW > 1e-6) ? (bgCocSum / bgSpatW) : computeSignedCoCPx(dMax9, outH);
+        float fgFdMean  = (fgSpatW > 1e-6) ? (fgFdSum  / fgSpatW) : dMin9;
+        float bgFdMean  = (bgSpatW > 1e-6) ? (bgFdSum  / bgSpatW) : dMax9;
+        vec3  fgLogMean = (fgSpatW > 1e-6) ? (fgLogSum / fgSpatW) : logC;
+        vec3  bgLogMean = (bgSpatW > 1e-6) ? (bgLogSum / bgSpatW) : logC;
+
+        vec3  dFB = fgLogMean - bgLogMean;
+        float fbLen2 = dot(dFB, dFB);
+        float alphaColor = (fbLen2 > 1e-4) ? clamp(dot(logC - bgLogMean, dFB) / fbLen2, 0.0, 1.0) : fgBilin;
+        float colorTrust = smoothstep(0.012, 0.14, fbLen2);
+        float alphaFg = (fgSpatW > 1e-6 && bgSpatW > 1e-6)
+                      ? mix(fgBilin, alphaColor, colorTrust)
+                      : ((fgSpatW >= bgSpatW) ? 1.0 : 0.0);
+
+        fgFogDepth = fgFdMean;
+        bgFogDepth = bgFdMean;
+        fogFgBlend = smoothstep(0.04, 0.92, alphaFg);
+        effectiveDepth = (alphaFg >= 0.35) ? fgFdMean : bgFdMean;
+        sceneDepth = effectiveDepth;
+
+        if (bgCocMean > 1.05 && fgCocMean >= -0.45 && fgCocMean < bgCocMean * 0.72) {
+            float edgeKeep = smoothstep(0.05, 0.38, alphaFg);
+            float rimCoc   = min(bgCocMean, max(fgCocMean, 1.30));
+            float midCoc   = mix(rimCoc, fgCocMean, smoothstep(0.32, 0.78, alphaFg));
+            baseSignedCoC  = mix(bgCocMean, midCoc, edgeKeep);
+        } else {
+            baseSignedCoC = mix(bgCocMean, fgCocMean, smoothstep(0.18, 0.82, alphaFg));
+        }
+    }
+    bool pyroDepthOverridden = false;
+
+    if ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+        vec2 allocSz = vec2(max(ivec2(1), textureSize(uPyroVolMotionDepthSampler, 0)));
+        vec2 subSz = vec2(gSize);
+        vec2 texel = vec2(1.0) / allocSz;
+        vec2 minUv = vec2(0.5) / allocSz;
+        vec2 maxUv = (subSz - 0.5) / allocSz;
+        vec2 suv = clamp(uv * (subSz / allocSz), minUv, maxUv);
+        vec4 vMD0 = textureLod(uPyroVolMotionDepthSampler, suv, 0.0);
+
+        // 3D Gladstone-Dale Thermal Schlieren Refraction (encoded via vMD0.w < 0.0 on optically-thin flames & rising invisible hot exhaust plumes):
+        if (vMD0.w < -0.002 && sceneDepth > vMD0.z + 0.10) {
+            vec2 schOff = clamp(vMD0.xy * 0.001, vec2(-0.0026), vec2(0.0026));
+            vec2 refrUv = clamp(uv + schOff, vec2(0.001), vec2(0.999));
+            ivec2 refrGpx = clamp(ivec2(refrUv * vec2(gSize)), ivec2(0), gSize - 1);
+            float rawDRefr = imageLoad(uGPosDepth, refrGpx).w;
+            float refrDepth = (rawDRefr <= 0.0) ? 500.0 : rawDRefr;
+            if (refrDepth > vMD0.z + 0.08) {
+                vec3 cRefr = sampleBasePreHDR(refrUv);
+                float dispEvS   = ((uSettings.flags & RF_AUTO_EXPOSURE) != 0u) ? uExposure.adaptedEV100 : uSettings.exposureEV100;
+                float dispGainS = (preExposureLMax() / max(1e-4, 1.2 * exp2(dispEvS))) * clamp(exp2(uSettings.exposureCompensation), 0.25, 8.0);
+                // Keep incandescent filament spines tack-sharp while shimmering background surfaces behind & above the flame:
+                float bgRefrW   = mix(1.0, 0.22, smoothstep(1.2, 5.5, luminance(cPre) * dispGainS));
+                cPre = mix(cPre, cRefr, bgRefrW);
+            }
+        }
+
+        vec4 vMD1 = textureLod(uPyroVolMotionDepthSampler, clamp(suv + vec2( texel.x,  texel.y), minUv, maxUv), 0.0);
+        vec4 vMD2 = textureLod(uPyroVolMotionDepthSampler, clamp(suv + vec2(-texel.x,  texel.y), minUv, maxUv), 0.0);
+        vec4 vMD3 = textureLod(uPyroVolMotionDepthSampler, clamp(suv + vec2( texel.x, -texel.y), minUv, maxUv), 0.0);
+        vec4 vMD4 = textureLod(uPyroVolMotionDepthSampler, clamp(suv + vec2(-texel.x, -texel.y), minUv, maxUv), 0.0);
+        float w0 = max(0.0, vMD0.w);
+        float w1 = max(0.0, vMD1.w);
+        float w2 = max(0.0, vMD2.w);
+        float w3 = max(0.0, vMD3.w);
+        float w4 = max(0.0, vMD4.w);
+        float wSmooth = 0.40 * w0 + 0.15 * (w1 + w2 + w3 + w4);
+        float zNum = vMD0.z * max(1e-3, w0) * 0.40
+                   + (vMD1.z * max(1e-3, w1) + vMD2.z * max(1e-3, w2)
+                    + vMD3.z * max(1e-3, w3) + vMD4.z * max(1e-3, w4)) * 0.15;
+        float zDen = max(1e-3, w0) * 0.40
+                   + (max(1e-3, w1) + max(1e-3, w2) + max(1e-3, w3) + max(1e-3, w4)) * 0.15;
+        float zSmooth = zNum / max(1e-4, zDen);
+        if (wSmooth > 0.22 && zSmooth < effectiveDepth) {
+            effectiveDepth = mix(effectiveDepth, zSmooth, smoothstep(0.22, 0.60, wSmooth));
+            pyroDepthOverridden = true;
+        }
+    }
+
+    float ign = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+
+    // Apply 3D Froxel Volumetric Atmospheric Air (god-rays & spotlight cones)
+    // Deterministic -0.5 slice front-bias keeps trilinear lookup C1-smooth (zero post-DLSS IGN checkerboard stipple!),
+    // and sub-pixel silhouette blending mixes FG/BG air columns smoothly across DLSS-RR anti-aliased edges.
+    if ((uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
+        vec4 vol;
+        float evalDepth = effectiveDepth;
+        if (!pyroDepthOverridden && fogFgBlend > 0.005 && fogFgBlend < 0.995 && abs(bgFogDepth - fgFogDepth) > 0.05) {
+            vec4 volFg = texture(uVolFroxelAccumSampler, vec3(uv, volDepthToTexW(fgFogDepth, -0.5)));
+            vec4 volBg = texture(uVolFroxelAccumSampler, vec3(uv, volDepthToTexW(bgFogDepth, -0.5)));
+            vol = mix(volBg, volFg, fogFgBlend);
+            evalDepth = mix(bgFogDepth, fgFogDepth, fogFgBlend);
+        } else {
+            float dUse = pyroDepthOverridden ? effectiveDepth : ((fogFgBlend >= 0.5) ? fgFogDepth : bgFogDepth);
+            vol = texture(uVolFroxelAccumSampler, vec3(uv, volDepthToTexW(dUse, -0.5)));
+            evalDepth = dUse;
+        }
+        vec3 inscatter = isFiniteVec3(vol.rgb) ? max(vec3(0.0), vol.rgb) : vec3(0.0);
+        float trans = (!isnan(vol.a) && !isinf(vol.a)) ? clamp(vol.a, 0.0, 1.0) : 1.0;
+
+        if (evalDepth > VOL_FAR_DIST && evalDepth < 400.0 && uSettings.skyExposure > 0.05) {
+            float farD = clamp(evalDepth - VOL_FAR_DIST, 0.0, 120.0);
+            float farT = exp(-farD * uSettings.fogParams.x * 0.35);
+            inscatter += vec3(0.06, 0.085, 0.115) * ((1.0 - farT) * uSettings.fogParams.z * trans);
+            trans *= farT;
+        }
+        cPre = cPre * trans + inscatter;
+    }
+
+    // Subtle 3D Fluid-Advected Glowing Micro-Embers & Neon Sparks (zero 2D rain, splash, or floor-mist billboards!)
+    uint tileCount = min(sTileCount, MAX_TILE_PARTICLES);
+    vec2 fpx = vec2(px) + 0.5;
+    for (uint ti = 0u; ti < tileCount; ++ti) {
+        ProjectedParticleGPU pp = projParticles[sTileIdx[ti]];
+        float pDepth = pp.screenRect.w;
+        float softDepthVis = smoothstep(pDepth - 0.08, pDepth + 0.12, effectiveDepth);
+        if (softDepthVis <= 0.002) continue;
+
+        vec2 pCenter = pp.screenRect.xy;
+        float pRad = pp.screenRect.z;
+        if (pp.velType.z >= 2.5) continue;
+
+        vec2 seg = -pp.velType.xy;
+        vec2 pa = fpx - pCenter;
+        float segLen2 = dot(seg, seg);
+        float projT = (segLen2 > 0.15) ? clamp(dot(pa, seg) / segLen2, 0.0, 1.0) : 0.0;
+        vec2 closest = pa - seg * projT;
+        float d2 = dot(closest, closest) / max(0.45, pRad * pRad);
+        if (d2 >= 2.0) continue;
+
+        float core = exp(-d2 * 9.0);
+        float halo = exp(-d2 * 2.4) * 0.15;
+        float tailFade = mix(1.0, 0.25, projT);
+        float w = (core + halo) * tailFade * pp.colorAlpha.w * softDepthVis;
+        cPre += pp.colorAlpha.rgb * w;
+    }
+
+    float signedCoC = pyroDepthOverridden ? computeSignedCoCPx(effectiveDepth, outH) : baseSignedCoC;
+    if (!isFiniteVec3(cPre)) cPre = vec3(0.0);
+    imageStore(uFxHDRWrite, px, vec4(max(vec3(0.0), cPre), signedCoC));
+}

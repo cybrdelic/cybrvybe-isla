@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Del Playa / In-game road study</title>
+<style>
+:root{color-scheme:dark;--gold:#ffcb85;--muted:#a7b7b7}*{box-sizing:border-box}body{margin:0;background:#0c1315;color:#faf6eb;font:15px/1.4 system-ui}main{width:min(97%,1540px);margin:1.4vw auto}small,a{color:var(--gold)}small{letter-spacing:.16em}h1{font-size:clamp(26px,3.6vw,46px);font-weight:550;letter-spacing:-.05em;line-height:1.1;margin:6px 0}h2{font-weight:550;margin:3px 0;font-size:23px}p{margin:3px 0 11px;color:var(--muted)}header,nav,footer,.line{display:flex;align-items:center;justify-content:space-between;gap:.45rem;flex-wrap:wrap}button{font:inherit;cursor:pointer;background:#1e292d;color:inherit;padding:8px 13px;border:1px solid #334448;border-radius:5px}button[aria-pressed=true],button:hover{background:var(--gold);color:#0d1719}section{display:grid;grid-template-columns:255px 1fr;gap:18px;align-items:start;margin:13px auto}aside{display:grid;gap:5px;max-height:75vh;overflow:auto;padding-right:6px;scrollbar-width:thin}aside button{text-align:left;display:flex;align-items:center;justify-content:space-between;padding:10px}aside span{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}aside button:is(:hover,[aria-pressed=true]) span{color:#1a3439}
+figure{margin:0;min-width:0}#scene{position:relative;aspect-ratio:1.5;width:min(100%,94vh);margin:0 auto;background:#080e11;overflow:hidden}#scene img{width:100%;height:100%;position:absolute;inset:0;object-fit:contain}#base{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}#divider{position:absolute;left:var(--cut);top:0;bottom:0;border-left:2px solid #ffcb85;pointer-events:none}#scene b{position:absolute;bottom:12px;left:12px;background:#0c1417c9;letter-spacing:.05em;font-size:12px;padding:6px 9px}#scene b:last-child{left:auto;right:12px}input{accent-color:var(--gold);width:100%;margin:13px 0;cursor:ew-resize}#rail{position:relative;height:52px;margin:7px 5px 15px;background:linear-gradient(transparent 49%,#526367 49% 54%,transparent 54%)}#rail button{position:absolute;transform:translateX(-50%);top:19px;width:15px;height:15px;padding:0;background:#879ca1;border:2px solid #0c1315;border-radius:50%}#rail button[aria-pressed=true]{background:var(--gold);outline:2px solid var(--gold);z-index:3}#rail span{position:absolute;top:36px;left:0;color:var(--muted);font-size:12px}#rail span+span{left:auto;right:0}footer{margin:10px 0 18px;padding:12px 0;border-top:1px solid #334448;justify-content:start;gap:17px}#warn{color:var(--gold)}[hidden]{display:none!important}
+@media(max-width:800px){main{width:94%}section{grid-template-columns:1fr}aside{display:flex;overflow-x:auto}aside button{flex-shrink:0;gap:7px}button{font-size:13px;padding:8px}header{gap:12px}#rail{margin-top:2px}figure{grid-row:1}footer{gap:10px}#rail button{width:11px;height:11px;top:21px}}
+</style>
+<main><header><div><small>ISLA VISTA &nbsp; / &nbsp; CYBRVYBE ENGINE</small><h1>Del Playa Drive</h1></div><nav id="nav"></nav></header>
+<div id="rail"><span>West &nbsp; 0 m</span><span>347 m &nbsp; East</span></div>
+<section><aside id="list"></aside>
+<figure><div class="line"><h2 id="title"></h2><div><button id="compare">Compare</button> <button id="prev" aria-label="Previous view">←</button> <button id="next" aria-label="Next view">→</button></div></div>
+<p id="description"></p>
+<div id="scene"><img id="latest" alt="Varied pavement in Cybrvybe"><img id="base" alt="Original pavement"><div id="divider"></div><b id="old">ORIGINAL</b><b id="new">VARIED</b></div>
+<input id="slider" type="range" value="50" aria-label="Reveal original road">
+<div class="line"><span id="count"></span><a id="open" target="_blank">Open full frame</a></div><p id="warn"></p>
+</figure></section>
+<footer><a href="Drive.jpg">West to east</a><a href="Damage.jpg">Eight damage types</a><a href="Extent.jpg">Height change</a><a href="Compare.jpg">Before and after</a><a href="Sections.jpg">Cross-sections</a><a href="Relief.jpg">Untextured</a><a href="Notes.md">Measurements</a></footer></main>
+<script>
+const frames=@@FRAMES@@,all=Object.keys(frames),$=id=>document.getElementById(id)
+const groups={'Street tour':all.filter(k=>!frames[k].type).sort((a,b)=>frames[a].m-frames[b].m),'Damage types':all.filter(k=>frames[k].type),'Before / after':all.filter(k=>frames[k].pair)}
+let current='Block',group='Street tour',pair=false,keys=[]
+function button(parent,text,fn){const b=document.createElement('button');b.textContent=text;b.onclick=fn;parent.append(b);return b}
+for(let t of Object.keys(groups))button($('nav'),t,()=>select(t,groups[t][0]))
+function select(t,k){
+ group=t;keys=groups[t];current=k;pair=group=='Before / after'
+ $('list').replaceChildren();$('rail').querySelectorAll('button').forEach(b=>b.remove())
+ for(const n of keys){let f=frames[n],b=button($('list'),f.name,()=>show(n));b.append(Object.assign(document.createElement('span'),{textContent:f.m+' m'}));b.dataset.key=n
+ let dot=button($('rail'),'',()=>show(n));dot.setAttribute('aria-label',f.name+' at '+f.m+' m');dot.title=f.name+' · '+f.m+' m';dot.style.left=(100*f.m/347)+'%';dot.dataset.key=n;if(n=='Return')dot.style.top='1px';if(n=='Above')dot.style.top='38px'}
+ for(const b of $('nav').children)b.setAttribute('aria-pressed',b.textContent==group)
+ show(k)
+}
+function show(k){
+ const f=frames[k];current=k;pair=pair&&f.pair
+ for(const b of document.querySelectorAll('[data-key]'))b.setAttribute('aria-pressed',b.dataset.key==k)
+ $('title').textContent=f.name+'   /   '+f.m+' m';$('description').textContent=f.detail
+ $('count').textContent=(keys.indexOf(k)+1)+' of '+keys.length+'   ·   Vulkan   /   1344 × 896'
+ $('warn').textContent='';$('open').href=$('latest').src='after/'+k+'.jpg'
+ $('compare').hidden=!f.pair;$('compare').setAttribute('aria-pressed',pair)
+ if(f.pair)$('base').src='before/'+k+'.jpg'
+ for(const id of ['base','divider','old','new','slider'])$(id).hidden=!pair
+ $('scene').style.setProperty('--cut',$('slider').value+'%')
+ const active=$('list').querySelector('[aria-pressed=true]')
+ if(innerWidth>800)$('list').scrollTop=active.offsetTop-$('list').firstChild.offsetTop-140
+ else $('list').scrollLeft=active.offsetLeft-40
+}
+$('latest').onerror=()=>$('warn').textContent='Extract the complete folder to see the game frames.'
+$('compare').onclick=()=>{pair=!pair;show(current)}
+$('slider').oninput=()=>$('scene').style.setProperty('--cut',$('slider').value+'%')
+function step(dir){show(keys[(keys.indexOf(current)+dir+keys.length)%keys.length])}
+$('next').onclick=()=>step(1);$('prev').onclick=()=>step(-1)
+document.addEventListener('keydown',e=>{if(e.target.tagName!='INPUT'&&['ArrowRight','ArrowLeft'].includes(e.key))step(e.key=='ArrowRight'?1:-1)})
+select(group,current)
+</script></html>
+
+

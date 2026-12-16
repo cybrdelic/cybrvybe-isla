@@ -1,0 +1,851 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define AETHER_BIND_MARINE_LUT
+#include "common.glsl"
+#include "isla_marine.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, rgba32f) uniform readonly image2D uRawRadiance;
+layout(set = 1, binding = 2, rgba32f) uniform readonly image2D uNormalDepth;
+layout(set = 1, binding = 3, rgba32f) uniform readonly image2D uMotionId;
+layout(set = 1, binding = 8, rgba32f) uniform readonly image2D uCurrMoments;
+layout(set = 1, binding = 9, rgba16f) uniform writeonly image2D uOutputLDR;
+layout(set = 1, binding = 10) uniform sampler2D uBloomTex;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
+layout(set = 1, binding = 15) uniform sampler2D uDenoisePongSampler;
+layout(set = 1, binding = 16) uniform sampler2D uAlbedoSampler;
+layout(set = 1, binding = 17, rgba32f) uniform readonly image2D uSpecRaw;
+layout(set = 1, binding = 21) uniform sampler2D uSpecPongSampler;
+layout(set = 1, binding = 24) uniform sampler2D uTaaHistory;
+layout(set = 1, binding = 25, rgba16f) uniform writeonly image2D uTaaOut;
+layout(set = 1, binding = 30) uniform sampler2D uDlssOutputSampler;
+layout(set = 1, binding = 34) uniform sampler3D uVolFroxelAccumSampler;
+layout(set = 1, binding = 36) uniform sampler2D uFxHDRSampler;
+layout(set = 1, binding = 38) uniform sampler2D uDofHDRSampler;
+
+vec3 rgbToYCoCg(vec3 c) {
+    float y  = 0.25 * c.r + 0.50 * c.g + 0.25 * c.b;
+    float co = 0.50 * c.r - 0.50 * c.b;
+    float cg = -0.25 * c.r + 0.50 * c.g - 0.25 * c.b;
+    return vec3(y, co, cg);
+}
+
+vec3 ycocgToRgb(vec3 ycc) {
+    float tmp = ycc.x - ycc.z;
+    return vec3(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y);
+}
+
+vec3 clipToYCoCgAABB(vec3 h, vec3 mu, vec3 sigma) {
+    vec3 lo = mu - sigma;
+    vec3 hi = mu + sigma;
+    vec3 c = clamp(mu, lo, hi);
+    vec3 d = h - c;
+    vec3 ext = max(abs(hi - c), vec3(1e-5));
+    float maxT = max(abs(d.x) / ext.x, max(abs(d.y) / ext.y, abs(d.z) / ext.z));
+    return (maxT > 1.0) ? (c + d / maxT) : h;
+}
+
+// 5-tap Jimenez/Karis Catmull-Rom bicubic filter (prevents bilinear blur during TAAU)
+vec3 sampleCatmullRom(sampler2D tex, vec2 uv, vec2 texSize) {
+    vec2 pos = uv * texSize;
+    vec2 center = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - center;
+    vec2 f2 = f * f;
+    vec2 f3 = f * f2;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 s0 = w0;
+    vec2 s1 = w1 + w2;
+    vec2 s3 = w3;
+
+    vec2 tc0 = (center - 1.0) / texSize;
+    vec2 tc1 = (center + w2 / max(s1, vec2(1e-5))) / texSize;
+    vec2 tc3 = (center + 2.0) / texSize;
+
+    vec3 c = vec3(0.0);
+    c += texture(tex, vec2(tc1.x, tc0.y)).rgb * (s1.x * s0.y);
+    c += texture(tex, vec2(tc0.x, tc1.y)).rgb * (s0.x * s1.y);
+    c += texture(tex, vec2(tc1.x, tc1.y)).rgb * (s1.x * s1.y);
+    c += texture(tex, vec2(tc3.x, tc1.y)).rgb * (s3.x * s1.y);
+    c += texture(tex, vec2(tc1.x, tc3.y)).rgb * (s1.x * s3.y);
+    float wSum = s1.x * s0.y + s0.x * s1.y + s1.x * s1.y + s3.x * s1.y + s1.x * s3.y;
+    return max(vec3(0.0), c / max(1e-5, wSum));
+}
+
+#include "display_curves.glsl"
+
+vec3 srgbToLinear(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, greaterThan(c, vec3(0.04045)));
+}
+
+// Smooth HDR display roll-off preserving peak specular highlights above paper-white, shaped per Tone Mapper mode
+vec3 toneMapHDR(vec3 x, float peakOverWhite, uint toneMapperMode) {
+    x = max(x, vec3(0.0));
+    float peak = max(1.5, peakOverWhite);
+    if (toneMapperMode == 0u) {
+        // AgX-inspired HDR curve: gentle mid-contrast & desaturating bright highlight roll-off
+        float l = luminance(x);
+        float hiDesat = clamp(l / max(1.5, peak * 0.65), 0.0, 0.35);
+        x = mix(x, vec3(l), hiDesat);
+        x = pow(x, vec3(1.03));
+    } else if (toneMapperMode == 1u) {
+        // ACES-inspired HDR look: richer shadow toe & punchy contrast before peak knee
+        x *= 1.08;
+        x = x * (x + 0.012) / max(vec3(1e-4), x + 0.025);
+        float l = luminance(x);
+        x = max(vec3(0.0), mix(vec3(l), x, 1.08));
+    }
+    float m = max(x.r, max(x.g, x.b));
+    if (m <= 1e-5) return vec3(0.0);
+    float shoulder = (m <= 1.0) ? m : (1.0 + (peak - 1.0) * ((m - 1.0) / ((m - 1.0) + (peak - 1.0))));
+    vec3 res = x * (shoulder / m);
+    float lum = luminance(res);
+    return max(vec3(0.0), mix(vec3(lum), res, (toneMapperMode == 2u) ? 1.0 : 1.04));
+}
+
+// Rec.709 / sRGB linear -> Rec.2020 linear -> ST.2084 PQ OETF (0..1 -> 0..10000 nits)
+vec3 linearNitsToPQ(vec3 rec709Linear, float paperWhiteNits) {
+    const mat3 rec709To2020 = mat3(
+        0.6274040, 0.0690970, 0.0163916,
+        0.3292820, 0.9195400, 0.0880132,
+        0.0433136, 0.0113612, 0.8955950
+    );
+    vec3 rec2020Nits = max(vec3(0.0), rec709To2020 * max(rec709Linear, vec3(0.0))) * paperWhiteNits;
+    vec3 L = clamp(rec2020Nits / 10000.0, 0.0, 1.0);
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = (2523.0 / 4096.0) * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = (2413.0 / 4096.0) * 32.0;
+    const float c3 = (2392.0 / 4096.0) * 32.0;
+    vec3 Lm1 = pow(L, vec3(m1));
+    return pow((c1 + c2 * Lm1) / (1.0 + c3 * Lm1), vec3(m2));
+}
+
+float resolveTonemapFogDepth(ivec2 ip) {
+    float rawD = imageLoad(uGPosDepth, ip).w;
+    float d = (rawD <= 0.0) ? 500.0 : rawD;
+    if (rawD > 0.0 && rawD < 30.0) {
+        uint matId = floatBitsToUint(imageLoad(uMotionId, ip).w) & 0x7FFFFFFFu;
+        MaterialGPU mat = materials[matId];
+        if (mat.transmission > 0.5 && mat.ior < 1.38 && mat.absorptionSigma.w < 0.012) {
+            float specT = clamp(imageLoad(uSpecRaw, ip).w, 0.0, 400.0);
+            float bgD = d + specT;
+            if (rawD < 18.0) {
+                ivec2 gLim = ivec2(int(uSettings.width), int(uSettings.height)) - 1;
+                const ivec2 rOff[4] = ivec2[4](ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3));
+                for (int rk = 0; rk < 4; ++rk) {
+                    float nd = imageLoad(uGPosDepth, clamp(ip + rOff[rk], ivec2(0), gLim)).w;
+                    bgD = max(bgD, (nd <= 0.0) ? 500.0 : nd);
+                }
+            }
+            d = min(500.0, bgD);
+        }
+    }
+    return d;
+}
+
+vec3 applyFroxelVolumetrics(vec3 cPre, vec2 sampleUv, bool doDither) {
+    if ((uSettings.flags & RF_RESTIR_DI) == 0u || (uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 0.004) {
+        return cPre;
+    }
+    ivec2 gSize = ivec2(int(uSettings.width), int(uSettings.height));
+    bool hasGbufJit = (uSettings.accumFrameCount <= 1u) && ((uSettings.flags & (RF_DENOISER | RF_DLSS_ACTIVE)) != 0u);
+    vec2 gJit = hasGbufJit ? cameraJitter(uSettings.frameIndex) : vec2(0.5);
+    vec2 gf = sampleUv * vec2(gSize) - gJit;
+    ivec2 gp00 = clamp(ivec2(floor(gf)), ivec2(0), gSize - 1);
+    ivec2 gp11 = clamp(gp00 + ivec2(1, 1), ivec2(0), gSize - 1);
+    vec2 gFrac = clamp(gf - floor(gf), vec2(0.0), vec2(1.0));
+    float d00 = resolveTonemapFogDepth(gp00);
+    float d10 = resolveTonemapFogDepth(ivec2(gp11.x, gp00.y));
+    float d01 = resolveTonemapFogDepth(ivec2(gp00.x, gp11.y));
+    float d11 = resolveTonemapFogDepth(gp11);
+    float dMin4 = min(min(d00, d10), min(d01, d11));
+    float dMax4 = max(max(d00, d10), max(d01, d11));
+    float sceneDepth = ((dMax4 - dMin4) > max(0.05, dMin4 * 0.04))
+                     ? dMin4
+                     : mix(mix(d00, d10, gFrac.x), mix(d01, d11, gFrac.x), gFrac.y);
+
+    // Deterministic -0.5 slice front-bias keeps trilinear lookup C1-smooth (zero post-DLSS IGN checkerboard stipple!) while preventing backlit fog bleed across silhouettes.
+    float sliceBias = doDither ? -0.5 : -0.25;
+    float texW = volDepthToTexW(sceneDepth, sliceBias);
+    vec4 vol = texture(uVolFroxelAccumSampler, vec3(sampleUv, texW));
+    vec3 inscatter = isFiniteVec3(vol.rgb) ? max(vec3(0.0), vol.rgb) : vec3(0.0);
+    float trans = (!isnan(vol.a) && !isinf(vol.a)) ? clamp(vol.a, 0.0, 1.0) : 1.0;
+
+    if (sceneDepth > VOL_FAR_DIST && sceneDepth < 400.0 && uSettings.skyExposure > 0.05) {
+        float farD = clamp(sceneDepth - VOL_FAR_DIST, 0.0, 120.0);
+        float farT = exp(-farD * uSettings.fogParams.x * 0.35);
+        inscatter += vec3(0.06, 0.085, 0.115) * ((1.0 - farT) * uSettings.fogParams.z * trans);
+        trans *= farT;
+    }
+    return cPre * trans + inscatter;
+}
+
+vec3 fetchModHDR(ivec2 ip) {
+    return texelFetch(uDenoisePongSampler, ip, 0).rgb * texelFetch(uAlbedoSampler, ip, 0).rgb
+         + texelFetch(uSpecPongSampler, ip, 0).rgb;
+}
+
+vec3 sampleDlssCrisp(vec2 sampleUv, bool applyCas) {
+    ivec2 sz = textureSize(uDlssOutputSampler, 0);
+    if (!applyCas || sz.x <= 2 || sz.y <= 2) {
+        return max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb);
+    }
+    float casStr = max(uSettings.postFxB.y, (uSettings.renderScale < 0.99) ? 0.42 : 0.18);
+    if (casStr <= 0.001) {
+        return max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb);
+    }
+    ivec2 p = clamp(ivec2(sampleUv * vec2(sz)), ivec2(0), sz - 1);
+    vec3 c = max(vec3(0.0), texelFetch(uDlssOutputSampler, p, 0).rgb);
+    vec3 n = max(vec3(0.0), texelFetch(uDlssOutputSampler, ivec2(p.x, max(0, p.y - 1)), 0).rgb);
+    vec3 s = max(vec3(0.0), texelFetch(uDlssOutputSampler, ivec2(p.x, min(sz.y - 1, p.y + 1)), 0).rgb);
+    vec3 w = max(vec3(0.0), texelFetch(uDlssOutputSampler, ivec2(max(0, p.x - 1), p.y), 0).rgb);
+    vec3 e = max(vec3(0.0), texelFetch(uDlssOutputSampler, ivec2(min(sz.x - 1, p.x + 1), p.y), 0).rgb);
+    vec3 sc = sqrt(c), sn = sqrt(n), ss = sqrt(s), sw = sqrt(w), se = sqrt(e);
+    vec3 mn = min(sc, min(min(sn, ss), min(sw, se)));
+    vec3 mx = max(sc, max(max(sn, ss), max(sw, se)));
+    vec3 amp = sqrt(clamp(min(mn, max(vec3(0.0), 1.0 - mx)) / max(mx, vec3(1e-4)), 0.0, 1.0));
+    vec3 normAmp = sqrt(clamp(mn / max(mx, vec3(1e-4)), 0.0, 1.0));
+    // Do not amplify low-contrast sampling variance on smooth finishes.
+    vec3 detail = smoothstep(vec3(.03), vec3(.16), (mx-mn)/max(mx,vec3(.003)));
+    vec3 wCas = -detail * min(amp, normAmp) * (casStr * 0.19);
+    vec3 sharp = (sc + wCas * (sn + ss + sw + se)) / max(vec3(0.25), 1.0 + 4.0 * wCas);
+    sharp = clamp(sharp, mn, mx);
+    return sharp * sharp;
+}
+
+vec3 sampleBaseHDR(vec2 sampleUv, bool isCenter) {
+    float preLMax = preExposureLMax();
+    if ((uSettings.flags & (RF_POST_FX_HDR | RF_POST_DOF_HDR)) != 0u) {
+        return max(vec3(0.0), texture(uFxHDRSampler, sampleUv).rgb) * preLMax;
+    }
+    if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
+        vec3 c = sampleDlssCrisp(sampleUv, isCenter);
+        return c * preLMax;
+    }
+    ivec2 iSize = ivec2(int(uSettings.width), int(uSettings.height));
+    vec2 fpos = sampleUv * vec2(iSize) - 0.5;
+    ivec2 ip00 = clamp(ivec2(floor(fpos)), ivec2(0), iSize - 1);
+    ivec2 ip11 = clamp(ip00 + ivec2(1, 1), ivec2(0), iSize - 1);
+    vec2 f = clamp(fpos - floor(fpos), vec2(0.0), vec2(1.0));
+    vec3 c00 = fetchModHDR(ip00);
+    vec3 c10 = fetchModHDR(ivec2(ip11.x, ip00.y));
+    vec3 c01 = fetchModHDR(ivec2(ip00.x, ip11.y));
+    vec3 c11 = fetchModHDR(ip11);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y) * preLMax;
+}
+
+vec3 flareHotspot(vec2 fUv, float thresh, float cap) {
+    vec3 c = textureLod(uBloomTex, clamp(fUv, vec2(0.002), vec2(0.998)), 3.0).rgb;
+    float l = luminance(c);
+    float excess = max(0.0, l - thresh);
+    return (l > 1e-4) ? (c * (min(excess, cap) / l)) : vec3(0.0);
+}
+
+vec3 sampleAnamorphicFlare(vec2 uv, float lMax) {
+    float thresh = lMax * 13.5;
+    float cap = lMax * 8.0;
+    vec3 streak = vec3(0.0);
+    // Dense overlapping multi-tap Gaussian anamorphic kernel on blurred bloom mip (eliminates discrete cloned hotspot ghosts!)
+    for (int i = -6; i <= 6; ++i) {
+        if (i == 0) continue;
+        float fi = float(i);
+        float off = fi * 0.018;
+        float w = exp(-0.085 * fi * fi) * 0.30;
+        streak += flareHotspot(uv + vec2(off, 0.0), thresh, cap) * w;
+    }
+    vec2 g1 = mix(vec2(0.5), 1.0 - uv, 0.65);
+    vec2 g2 = mix(vec2(0.5), 1.0 - uv, 0.32);
+    float edgeFade = clamp(1.0 - length(uv - 0.5) * 1.4, 0.0, 1.0);
+    vec3 ghosts = (flareHotspot(g1, thresh * 1.3, cap) * vec3(0.55, 0.78, 1.20) * 0.035
+                 + flareHotspot(g2, thresh * 1.5, cap) * vec3(1.15, 0.85, 0.55) * 0.025) * edgeFade;
+    return streak * vec3(0.75, 0.88, 1.28) * 0.065 + ghosts;
+}
+
+vec3 applyFilmicGrade(vec3 c, float lum) {
+    float temp = uSettings.colorGrade.x;
+    float tint = uSettings.colorGrade.y;
+    float contrast = uSettings.colorGrade.z;
+    float sat = uSettings.colorGrade.w;
+
+    // Neutral color preservation matching Blender Cycles natural daylight balance
+    vec3 wb = vec3(1.0 + temp * 0.25, 1.0 - tint * 0.20, 1.0 - temp * 0.25);
+    c *= max(vec3(0.2), wb);
+
+    c = max(vec3(0.0), c);
+    float lPre = luminance(c);
+    if (lPre > 1e-5) {
+        float lPost = 0.18 * pow(lPre / 0.18, contrast);
+        c *= clamp(lPost / lPre, 0.25, 4.0);
+    }
+    float l = luminance(c);
+    c = mix(vec3(l), c, sat);
+    return max(vec3(0.0), c);
+}
+
+#include "air_column.glsl"
+// Invocation-private registers. Old hosts still reduce per workgroup.
+vec3 airFill;
+float cameraBeam;
+vec3 evaluateDisplay(vec2 sampleUv, float exposure, float lMax, bool isCenter, vec2 motionUv) {
+    vec3 hdr;
+    if (isCenter && (uSettings.flags & RF_CHROMATIC_ABERRATION) != 0u) {
+        vec2 d = sampleUv - 0.5;
+        vec2 shift = d * dot(d, d) * (uSettings.postFxA.x * 2.2);
+        vec3 baseC = sampleBaseHDR(sampleUv, true);
+        vec3 redTap = sampleBaseHDR(clamp(sampleUv + shift, vec2(0.001), vec2(0.999)), false);
+        vec3 bluTap = sampleBaseHDR(clamp(sampleUv - shift, vec2(0.001), vec2(0.999)), false);
+        hdr = vec3(redTap.r, baseC.g, bluTap.b);
+    } else {
+        hdr = sampleBaseHDR(sampleUv, isCenter);
+    }
+
+    if (isCenter && (uSettings.flags & RF_MOTION_BLUR) != 0u && length(motionUv) > 0.010) {
+        vec2 vel = clamp(motionUv * uSettings.postFxB.x, vec2(-0.012), vec2(0.012));
+        vec3 acc = hdr;
+        acc += sampleBaseHDR(clamp(sampleUv - vel * 0.5, vec2(0.001), vec2(0.999)), false);
+        acc += sampleBaseHDR(clamp(sampleUv - vel,       vec2(0.001), vec2(0.999)), false);
+        acc += sampleBaseHDR(clamp(sampleUv + vel * 0.5, vec2(0.001), vec2(0.999)), false);
+        acc += sampleBaseHDR(clamp(sampleUv + vel,       vec2(0.001), vec2(0.999)), false);
+        hdr = acc * 0.2;
+    }
+
+    // Sea-level segment for nearby surfaces only. Sky misses already integrate
+    // the full column. G-buffer distances are meters, coefficients are per km.
+    if (uSettings.envMapParams.z < 0.0 && (uSettings.flags & RF_RESTIR_DI) != 0u) {
+        ivec2 dims = ivec2(uSettings.width,uSettings.height);
+        vec4 pos = imageLoad(uGPosDepth,clamp(ivec2(sampleUv*vec2(dims)),ivec2(0),dims-1));
+        if (pos.w > 0.0) {
+            vec3 segment=pos.xyz-uCam.position.xyz;
+            float distanceM=max(.001,length(segment));
+            vec3 rd = segment/distanceM;
+            float mu = clamp(dot(rd,normalize(uSettings.sunDirIntensity.xyz)),-1.0,1.0);
+            vec3 br = vec3(.005802,.013558,.0331);
+            // Integrate a thin, advecting surface aerosol layer separately
+            // from the 1.2 km background. Trapezoid-free midpoint samples.
+            float aerosol=.032;
+            if(uSettings.envMapParams.z < -1.5) {
+                float wet=0.0;
+                int slices=clamp(int(ceil(distanceM/45.)),2,5);
+                for(int j=0;j<slices;++j) {
+                    vec3 p=mix(uCam.position.xyz,pos.xyz,(float(j)+.5)/float(slices));
+                    float s=dot(p.xz,vec2(.8,-.6))-uSettings.time*uSettings.envMapParams.y;
+                    // Sea salt uptake in broad, advected bands beneath the inversion.
+                    float bank=smoothstep(-.58,.84,sin(.014*s+.008*p.z)+.4*sin(.032*s-.019*p.x));
+                    float rh=.72+.15*bank+.045*sin(.041*s+.015*p.z)+.023*sin(.109*s-.027*p.x);
+                    float growth=pow(1.0+.35*rh/(1.0-rh),2.0/3.0);
+                    wet+=(growth-1.)*(.048+.16*bank)*exp(-max(p.y,0.)/26.);
+                }
+                aerosol+=wet/float(slices);
+            }
+            vec3 ext = br + aerosol;
+            vec3 scatter = br*(3.0/(16.0*PI))*(1.0+mu*mu)
+                         + .9*aerosol*(1.0-.79*.79)/(4.0*PI*pow(1.0+.79*.79-1.58*mu,1.5));
+            vec3 source = uSettings.sunColorTurbidity.rgb*uSettings.sunDirIntensity.w*scatter/ext;
+            if(uSettings.envMapParams.z < -1.5) {
+                // Attenuate the direct source, never the background twice.
+                // At long range sample the air column away from the camera.
+                float beam=cameraBeam;
+                if(distanceM>20.) {
+                    vec3 mid=mix(uCam.position.xyz,pos.xyz,.55);
+                    vec3 sDir = normalize(uSettings.sunDirIntensity.xyz);
+                    float farBeam = ((uSettings.flags & RF_MARINE_LUT_ACTIVE) != 0u)
+                        ? sampleCloudBeamMap(mid, sDir)
+                        : exp(-marinePath(mid, sDir));
+                    beam=mix(beam,farBeam,smoothstep(20.,85.,distanceM));
+                }
+                // Isotropic sky fill remains when the direct beam is blocked.
+                source=source*beam+airFill*(br+.9*aerosol)/ext;
+            }
+            float nearMask = (uSettings.envMapParams.z < -1.5) ? smoothstep(14.0, 75.0, distanceM) : 1.0;
+            hdr = mix(source,hdr,exp(-ext*((uSettings.envMapParams.z < -1.5 ? distanceM * nearMask : pos.w)*.001)));
+        }
+    }
+    // Apply 3D Froxel volumetric extinction + in-scattering ONCE per display sample (skipped if scene_fx_prep already composited it!)
+    if ((uSettings.flags & (RF_POST_FX_HDR | RF_POST_DOF_HDR)) == 0u && (uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
+        float preLMax = preExposureLMax();
+        hdr = applyFroxelVolumetrics(hdr / preLMax, sampleUv, isCenter) * preLMax;
+    }
+
+    if ((uSettings.flags & RF_BLOOM) != 0u) {
+        hdr += texture(uBloomTex, sampleUv).rgb * uSettings.bloomStrength;
+    }
+    if (isCenter && (uSettings.flags & RF_LENS_FLARE) != 0u) {
+        hdr += sampleAnamorphicFlare(sampleUv, lMax) * uSettings.postFxA.w;
+    }
+
+    // Graduated neutral-density filter in image space. It affects foreground
+    // silhouettes equally and never changes the incident light or reflections.
+    if (uSettings.envMapParams.z < 0.0) {
+        float gradient = 1.0 - smoothstep(.015, .405, sampleUv.y);
+        hdr *= exp2(-gradient*uSettings.skyExposure);
+    }
+    hdr *= exposure;
+    if(uSettings.envMapParams.z < -1.5){
+        // Optical highlight shoulder. Compress magnitude after bloom so
+        // colored signals keep their hue even at a wide aperture. Lighting,
+        // adaptation, bloom and road irradiance all retain full HDR energy.
+        float peak=max(hdr.r,max(hdr.g,hdr.b));
+        if(peak>.46) {
+            ivec2 dims=ivec2(uSettings.width,uSettings.height);
+            ivec2 at=clamp(ivec2(sampleUv*vec2(dims)),ivec2(0),dims-1);
+            uint tag=0u;
+            // Coverage lives in the jittered low-resolution buffer, but
+            // reconstructed radiance and bloom are full resolution. Fade
+            // the shoulder through the same footprint instead of switching
+            // operators at an ID edge. Check the center before gathering.
+            if(imageLoad(uGPosDepth,at).w>0.) {
+                uint id=floatBitsToUint(imageLoad(uMotionId,at).w)&0x7fffffffu;
+                tag=(materials[id].gltfAuthored>>8u)&255u;
+            }
+            float coverage=(tag>=31u && tag<=38u)?1.:0.;
+            if(coverage==0. && peak>1. && exposure>.001) {
+                vec2 sub=fract(sampleUv*vec2(dims))-.5;
+                float closest=6.25;
+                // Nearby reconstructed samples can include the bright lens
+                // on either side of a jittered sensor pixel.
+                for(int y=-2;y<=2;++y) for(int x=-2;x<=2;++x) {
+                    if(x==0 && y==0)continue;
+                    vec2 delta=vec2(x,y)-sub;
+                    float r2=dot(delta,delta);
+                    if(r2>=closest)continue;
+                    ivec2 nb=clamp(at+ivec2(x,y),ivec2(0),dims-1);
+                    if(imageLoad(uGPosDepth,nb).w<=0.)continue;
+                    uint id=floatBitsToUint(imageLoad(uMotionId,nb).w)&0x7fffffffu;
+                    uint nt=(materials[id].gltfAuthored>>8u)&255u;
+                    if(nt>=31u && nt<=38u){tag=nt;closest=r2;}
+                }
+                coverage=(1.-smoothstep(1.65,2.5,sqrt(closest)))*smoothstep(1.,3.,peak)
+                         *smoothstep(.001,.004,exposure);
+            }
+            if(coverage>0.) {
+                bool signal=tag!=31u && tag!=34u;
+                // Retain contrast across the reflector at high gain by
+                // mapping the aperture range in stops relative to exposure.
+                float range=1.+exposure*(signal?150.:475.);
+                float stops=log2(1.+(peak-.46)/range);
+                float width=signal?1.75:1.25;
+                // Preserve the bloom pedestal at partial coverage. Both terms
+                // increase with peak and share the same high-end limit.
+                float knee=width*.58;
+                float pedestal=knee*(1.-exp(-.72*(peak-.46)/knee));
+                float compressed=.46+pedestal+(width-knee)*stops/(stops+3.);
+                // Blend in stops. A linear mix with a 1000x brighter
+                // neighbor would clip even for 99% covered samples.
+                hdr*=pow(compressed/peak,coverage);
+            }
+        }
+        // Residual cos^4 illumination after a 75% lens-shading correction.
+        vec2 sensor=(sampleUv-.5)*vec2(float(uSettings.width)/float(uSettings.height),1.)*uCam.up.w;
+        vec2 slope=sensor/max(uCam.position.w,1.);
+        float cos2=1./(1.+dot(slope,slope));
+        if((uSettings.flags & RF_VIGNETTE)==0u)hdr*=mix(1.,cos2*cos2,.25);
+    }
+
+    if ((uSettings.flags & RF_VIGNETTE) != 0u) {
+        vec2 centered = sampleUv - 0.5;
+        float r2 = dot(centered, centered);
+        float vig = pow(max(0.1, 1.0 - r2 * uSettings.postFxA.z * 2.2), 1.6);
+        hdr *= clamp(vig, 0.35, 1.0);
+    }
+
+    if ((uSettings.flags & RF_COLOR_GRADING) != 0u) {
+        hdr = applyFilmicGrade(hdr, luminance(hdr));
+    }
+
+    if ((uSettings.flags & (RF_HDR_PQ | RF_HDR_SCRGB)) != 0u) {
+        float peakOverWhite = max(1.5, uSettings.postFxB.z / max(80.0, uSettings.postFxB.w));
+        return toneMapHDR(hdr, peakOverWhite, uSettings.toneMapper);
+    }
+
+    if (uSettings.toneMapper == 0u) {
+        vec3 agx = toneMapAgX(hdr);
+        if (uSettings.envMapParams.z < -1.5) {
+            // True photographic color science (luminance-only S-curve: ZERO per-channel cartoon shadow oversaturation!).
+            float y = max(1e-5, luminance(agx));
+            float yPow = pow(y, 1.18);
+            float yHi  = min(1.0, yPow * (1.0 + 0.115 * smoothstep(0.54, 0.90, y)));
+            vec3 col = agx * (yHi / y);
+            // Natural cool sky-lit shadow desaturation (real outdoor shadows are dusty/cool, never saturated orange).
+            float shdMask = 1.0 - smoothstep(0.06, 0.42, yHi);
+            col = mix(col, vec3(yHi) * vec3(0.95, 0.98, 1.05), shdMask * 0.16);
+            // Real camera highlight bleaching (sunlit stucco, concrete & white trim roll smoothly into clean sunlit white).
+            float hiMask = smoothstep(0.70, 0.97, yHi);
+            col = mix(col, vec3(yHi), hiMask * 0.14);
+            // Rich California cobalt coastal sky without inflating architectural/foliage chroma.
+            float skyBlue = smoothstep(0.04, 0.26, col.b - max(col.r, col.g));
+            col.r *= (1.0 - 0.42 * skyBlue);
+            col.g *= (1.0 - 0.05 * skyBlue);
+            col.b = min(1.0, col.b * (1.0 + 0.08 * skyBlue));
+            col = mix(vec3(luminance(col)), col, 1.0 + 0.44 * skyBlue);
+            return clamp(col, 0.0, 1.0);
+        }
+        return agx;
+    } else if (uSettings.toneMapper == 1u) {
+        return linearToSRGB(toneMapACES(hdr));
+    } else {
+        return linearToSRGB(toneMapReinhardPhoto(hdr));
+    }
+}
+
+#include "rain_field.glsl"
+layout(set=1,binding=43) uniform sampler2DArray rainBed;
+// Fast 3-layer depth-occluded & shelter-checked rain streaks (<0.15 ms GPU, replaces 31-step DDA).
+float rainHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+float rainCoverage(vec2 uv) {
+    float intensity = clamp(uSettings.weatherFx.z, 0.0, 1.0);
+    if (intensity < 0.02) return 0.0;
+    ivec2 dims = ivec2(uSettings.width, uSettings.height);
+    float depth = imageLoad(uGPosDepth, clamp(ivec2(uv * dims), ivec2(0), dims - 1)).w;
+    float maxT = (depth > 0.01) ? depth : 40.0;
+    vec3 v = (uCam.invProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0)).xyz;
+    vec3 d = normalize(mat3(uCam.invView) * v);
+    vec3 o = uCam.position.xyz;
+    float yaw = atan(d.x, d.z);
+    float pitch = asin(clamp(d.y, -0.99, 0.99));
+    // Project camera-space slanted rain sheets anchored to world azimuth/pitch
+    float t = uSettings.time;
+    float accum = 0.0;
+    const float layerDist[3]  = float[3](2.2, 5.2, 10.5);
+    const float layerScale[3] = float[3](42.0, 78.0, 130.0);
+    const float layerSpeed[3] = float[3](4.4, 3.2, 2.3);
+    const float layerGain[3]  = float[3](0.42, 0.30, 0.20);
+    ivec2 bedSize = textureSize(rainBed, 0).xy;
+    for (int i = 0; i < 3; ++i) {
+        float dist = layerDist[i];
+        if (dist >= maxT) continue;
+        vec3 wp = o + d * dist;
+        vec2 st = (wp.xz - uFxSim.waterWorldOrigin.xy) / uFxSim.waterSimParams.x;
+        float shelter = 1.0;
+        if (all(greaterThanEqual(st, vec2(0.0))) && all(lessThan(st, vec2(1.0)))) {
+            vec4 bed = texelFetch(rainBed, ivec3(ivec2(st * vec2(bedSize)), 2), 0);
+            if (wp.y < bed.g) continue;
+            shelter = bed.a;
+            if (shelter < 0.05) continue;
+        }
+        float sc = layerScale[i];
+        vec2 p = vec2((yaw + pitch * 0.14) * sc + float(i) * 17.3,
+                      pitch * sc * 0.24 + t * layerSpeed[i] + float(i) * 5.7);
+        vec2 id = floor(p);
+        vec2 f  = fract(p);
+        float h = rainHash(id + float(i) * 31.7);
+        if (h > 0.42 + 0.46 * intensity) continue;
+        float xOff = 0.18 + 0.64 * fract(h * 19.37);
+        float dx = abs(f.x - xOff) * 14.0;
+        float yHead = fract(h * 7.13);
+        float dy = fract(f.y - yHead);
+        float streak = exp(-dx * dx * 3.5) * smoothstep(0.0, 0.12, dy) * (1.0 - smoothstep(0.45, 0.92, dy));
+        float distFade = smoothstep(0.0, 0.8, maxT - dist);
+        accum += streak * shelter * distFade * layerGain[i];
+    }
+    return min(0.48, accum * (0.45 + 0.55 * intensity));
+}
+void storeDisplay(ivec2 px, vec3 sharpened, float casPeak) {
+    if((uSettings.flags & 0x80000000u)!=0u && uSettings.debugView==0u){
+        float a=rainCoverage((vec2(px)+.5)/vec2(imageSize(uOutputLDR)));
+        if (a > 0.002) {
+            vec3 streakTint = vec3(.78,.84,.92) * (0.42 + 0.68 * min(1.0, luminance(sharpened) + 0.25));
+            sharpened = mix(sharpened, streakTint, a);
+        }
+    }
+    if ((uSettings.flags & RF_FILM_GRAIN) != 0u) {
+        float lum = clamp(luminance(sharpened) / casPeak, 0.0, 1.0);
+        float midMask = 4.0 * lum * (1.0 - lum);
+        float nHash = fract(sin(dot(vec2(px) + fract(uSettings.time * 13.7) * 97.0, vec2(12.9898, 78.233))) * 43758.5453);
+        float grain = (nHash - 0.5) * 2.0 * uSettings.postFxA.y * (0.25 + 0.75 * midMask);
+        sharpened = max(vec3(0.0), sharpened + vec3(grain * casPeak));
+    }
+
+    vec3 outColor;
+    if ((uSettings.flags & RF_HDR_PQ) != 0u) {
+        outColor = linearNitsToPQ(sharpened, uSettings.postFxB.w);
+    } else if ((uSettings.flags & RF_HDR_SCRGB) != 0u) {
+        outColor = sharpened * (uSettings.postFxB.w / 80.0);
+    } else {
+        outColor = clamp(sharpened, 0.0, 1.0);
+    }
+
+    imageStore(uOutputLDR, px, vec4(outColor, 1.0));
+}
+
+vec4 closestMotion(ivec2 internalPx) {
+    ivec2 bestVelPx = internalPx;
+    float bestDepth = 1e30;
+    for (int vdy = -1; vdy <= 1; ++vdy) {
+        for (int vdx = -1; vdx <= 1; ++vdx) {
+            ivec2 vq = clamp(internalPx + ivec2(vdx, vdy), ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
+            float vd = imageLoad(uGPosDepth, vq).w;
+            if (vd > 0.0 && vd < bestDepth) {
+                bestDepth = vd;
+                bestVelPx = vq;
+            }
+        }
+    }
+    return imageLoad(uMotionId, bestVelPx);
+}
+
+shared vec3 sDisp[10][10];
+
+void main() {
+    bool optimized = frameAir.length() > 0;
+    if (uSettings.envMapParams.z < -1.5) {
+        vec4 column;
+        if (optimized) column = frameAir[0];
+        else column = sampleAirColumn();
+        airFill = column.rgb;
+        cameraBeam = column.w;
+    }
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(uOutputLDR);
+
+    bool dlssActive = (uSettings.flags & RF_DLSS_ACTIVE) != 0u;
+    bool hasHaltonJitter = !dlssActive && ((uSettings.flags & RF_RESTIR_DI) != 0u) && (uSettings.accumFrameCount <= 1u)
+                        && (((uSettings.flags & RF_DENOISER) != 0u) || ((uSettings.flags & RF_DOF) != 0u));
+    vec2 jitterUv = hasHaltonJitter
+        ? ((halton23(uSettings.frameIndex) - 0.5) / vec2(uSettings.width, uSettings.height))
+        : vec2(0.0);
+
+    float ev = ((uSettings.flags & RF_AUTO_EXPOSURE) != 0u) ? uExposure.adaptedEV100 : uSettings.exposureEV100;
+    float lMax = max(1e-4, 1.2 * exp2(ev));
+    float exposure = (1.0 / lMax) * exp2(uSettings.exposureCompensation);
+
+    bool hasCenterFx = (uSettings.flags & (RF_CHROMATIC_ABERRATION | RF_MOTION_BLUR | RF_LENS_FLARE)) != 0u;
+    bool isHdrOut = (uSettings.flags & (RF_HDR_PQ | RF_HDR_SCRGB)) != 0u;
+    float casPeak = isHdrOut ? max(1.5, uSettings.postFxB.z / max(80.0, uSettings.postFxB.w)) : 1.0;
+
+    // Uniform decision before any per-pixel return. DLSS disables both TAA and
+    // RCAS. Accumulated images still need the geometric edge neighborhood.
+    if (optimized && dlssActive && uSettings.debugView == 0u && uSettings.accumFrameCount <= 1u) {
+        if (any(greaterThanEqual(px, outSize))) return;
+        vec2 centerUv = clamp((vec2(px) + 0.5) / vec2(outSize), vec2(0.0005), vec2(0.9995));
+        vec2 velocity = vec2(0.0);
+        if ((uSettings.flags & RF_MOTION_BLUR) != 0u) {
+            ivec2 size = ivec2(uSettings.width, uSettings.height);
+            velocity = closestMotion(clamp(ivec2(centerUv * vec2(size)), ivec2(0), size - 1)).xy;
+        }
+        vec3 color = evaluateDisplay(centerUv, exposure, lMax, true, velocity);
+        storeDisplay(px, max(vec3(0.0), color), casPeak);
+        return;
+    }
+
+    // Cooperative 10x10 shared-memory tile evaluation (all 64 threads participate before barrier)
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8;
+    if (uSettings.debugView == 0u) {
+        for (uint ti = gl_LocalInvocationIndex; ti < 100u; ti += 64u) {
+            uint ty = ti / 10u;
+            uint tx = ti - ty * 10u;
+            ivec2 tPx = clamp(wgOrigin + ivec2(int(tx) - 1, int(ty) - 1), ivec2(0), outSize - 1);
+            vec2 tUv = (vec2(tPx) + 0.5) / vec2(outSize);
+            vec2 tSampleUv = clamp(tUv - jitterUv, vec2(0.0005), vec2(0.9995));
+            sDisp[ty][tx] = evaluateDisplay(tSampleUv, exposure, lMax, false, vec2(0.0));
+        }
+    }
+    barrier();
+
+    if (px.x >= outSize.x || px.y >= outSize.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(outSize);
+    vec2 sampleUv = clamp(uv - jitterUv, vec2(0.0005), vec2(0.9995));
+    ivec2 internalPx = clamp(ivec2(sampleUv * vec2(uSettings.width, uSettings.height)),
+                             ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
+
+    vec2 subScale = vec2(uSettings.width, uSettings.height) / vec2(max(ivec2(1), textureSize(uAlbedoSampler, 0)));
+    vec3 albedo = texture(uAlbedoSampler, sampleUv * subScale).rgb;
+    vec3 raw = imageLoad(uRawRadiance, internalPx).rgb;
+    vec3 rawSpec = imageLoad(uSpecRaw, internalPx).rgb;
+
+    // 3x3 closest-depth velocity dilation (eliminates foreground/background silhouette tearing in TAAU)
+    vec4 bestMot = closestMotion(internalPx);
+    vec2 motionUv = bestMot.xy;
+    bool isDynObj = (bestMot.z < 0.0);
+    float pixHistLen = max(1.0, imageLoad(uCurrMoments, internalPx).w);
+
+    if (uSettings.debugView == 1u) {
+        imageStore(uOutputLDR, px, vec4(linearToSRGB(albedo), 1.0));
+        return;
+    } else if (uSettings.debugView == 2u) {
+        vec4 nd = imageLoad(uNormalDepth, internalPx);
+        imageStore(uOutputLDR, px, vec4(safeNormalize(nd.xyz, vec3(0.0, 1.0, 0.0)) * 0.5 + 0.5, 1.0));
+        return;
+    } else if (uSettings.debugView == 3u) {
+        vec4 nd = imageLoad(uNormalDepth, internalPx);
+        float d = clamp(1.0 / (1.0 + nd.w * 0.12), 0.0, 1.0);
+        imageStore(uOutputLDR, px, vec4(vec3(d), 1.0));
+        return;
+    } else if (uSettings.debugView == 4u) {
+        vec2 mot = motionUv * 25.0;
+        imageStore(uOutputLDR, px, vec4(abs(mot.x), abs(mot.y), 0.25, 1.0));
+        return;
+    } else if (uSettings.debugView == 5u) {
+        vec4 denoisedDiff = texture(uDenoisePongSampler, sampleUv * subScale);
+        float v = clamp(denoisedDiff.w * 0.0001, 0.0, 1.0);
+        imageStore(uOutputLDR, px, vec4(v, 0.2 * v, 1.0 - v, 1.0));
+        return;
+    }
+
+    if (uSettings.debugView == 6u) {
+        vec3 hdr = (raw * albedo + rawSpec);
+        if ((uSettings.flags & RF_BLOOM) != 0u) hdr += texture(uBloomTex, sampleUv).rgb * uSettings.bloomStrength;
+        hdr *= exposure;
+        vec3 displayOut = (uSettings.toneMapper == 0u) ? toneMapAgX(hdr)
+                        : ((uSettings.toneMapper == 1u) ? linearToSRGB(toneMapACES(hdr))
+                                                        : linearToSRGB(toneMapReinhardPhoto(hdr)));
+        imageStore(uOutputLDR, px, vec4(displayOut, 1.0));
+        return;
+    }
+
+    // 5-tap AMD FidelityFX CAS (Contrast-Adaptive Sharpening) + Selective High-Contrast FXAA Edge Anti-Aliasing
+    vec2 stepUv = 1.0 / vec2(outSize);
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    vec3 c  = hasCenterFx ? evaluateDisplay(sampleUv, exposure, lMax, true, motionUv) : sDisp[ly + 1][lx + 1];
+    vec3 n  = sDisp[ly][lx + 1];
+    vec3 s  = sDisp[ly + 2][lx + 1];
+    vec3 e  = sDisp[ly + 1][lx + 2];
+    vec3 w  = sDisp[ly + 1][lx];
+    vec3 nw = sDisp[ly][lx];
+    vec3 ne = sDisp[ly][lx + 2];
+    vec3 sw = sDisp[ly + 2][lx];
+    vec3 se = sDisp[ly + 2][lx + 2];
+
+    float casBase = max(uSettings.postFxB.y,
+        (uSettings.accumFrameCount <= 1u && uSettings.renderScale < 0.99) ? 0.20 : 0.13);
+    if (uSettings.accumFrameCount > 1u) casBase = 0.16;
+
+    // Morphological high-contrast geometric edge AA for accumulated renders (moving 1-SPP relies on Halton-8 TAAU)
+    vec3 cAA = c;
+    float aaMask = 0.0;
+    if (!isHdrOut && uSettings.debugView == 0u && uSettings.accumFrameCount > 1u) {
+        float lM = luminance(c);
+        float lN = luminance(n);
+        float lS = luminance(s);
+        float lE = luminance(e);
+        float lW = luminance(w);
+        float lMaxE = max(lM, max(max(lN, lS), max(lE, lW)));
+        float lMinE = min(lM, min(min(lN, lS), min(lE, lW)));
+        float lRange = lMaxE - lMinE;
+        if (lRange >= max(0.18, lMaxE * 0.42)) {
+            float lNW = luminance(nw);
+            float lNE = luminance(ne);
+            float lSW = luminance(sw);
+            float lSE = luminance(se);
+            float edgeHorz = abs((lNW + lSW) - 2.0 * lW) + 2.0 * abs((lN + lS) - 2.0 * lM) + abs((lNE + lSE) - 2.0 * lE);
+            float edgeVert = abs((lNW + lNE) - 2.0 * lN) + 2.0 * abs((lW + lE) - 2.0 * lM) + abs((lSW + lSE) - 2.0 * lS);
+            bool isHorz = edgeHorz >= edgeVert;
+            float l1 = isHorz ? lN : lW;
+            float l2 = isHorz ? lS : lE;
+            float g1 = abs(l1 - lM);
+            float g2 = abs(l2 - lM);
+            bool dir1 = g1 >= g2;
+            vec3 oppCol = isHorz ? (dir1 ? n : s) : (dir1 ? w : e);
+            float lOpp = dir1 ? l1 : l2;
+            float grad = max(g1, g2);
+            float lAvg = 0.5 * (lM + lOpp);
+            vec2 tanStep = isHorz ? vec2(stepUv.x, 0.0) : vec2(0.0, stepUv.y);
+            vec2 normOff = isHorz ? vec2(0.0, dir1 ? -0.5 * stepUv.y : 0.5 * stepUv.y)
+                                  : vec2(dir1 ? -0.5 * stepUv.x : 0.5 * stepUv.x, 0.0);
+            float end1 = 0.0, end2 = 0.0;
+            bool done1 = false, done2 = false;
+            vec2 uvP = sampleUv + normOff;
+            for (int st = 1; st <= 3; ++st) {
+                float k = float(st) * 1.25;
+                if (!done1) {
+                    end1 = luminance(evaluateDisplay(clamp(uvP - tanStep * k, vec2(0.001), vec2(0.999)), exposure, lMax, false, motionUv)) - lAvg;
+                    if (abs(end1) >= grad * 0.35) done1 = true;
+                }
+                if (!done2) {
+                    end2 = luminance(evaluateDisplay(clamp(uvP + tanStep * k, vec2(0.001), vec2(0.999)), exposure, lMax, false, motionUv)) - lAvg;
+                    if (abs(end2) >= grad * 0.35) done2 = true;
+                }
+                if (done1 && done2) break;
+            }
+            float edgeLen = 0.0;
+            bool side1 = (end1 * (lM - lAvg) < 0.0);
+            bool side2 = (end2 * (lM - lAvg) < 0.0);
+            float span = done1 && done2 ? 6.0 : 4.0;
+            if (side1 && !side2) edgeLen = 0.22;
+            else if (side2 && !side1) edgeLen = 0.22;
+            float lumaL = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;
+            float subpix = clamp(abs(lumaL - lM) / max(1e-4, lRange), 0.0, 1.0);
+            subpix = smoothstep(0.0, 1.0, subpix);
+            subpix = subpix * subpix * 0.10;
+            float blend = max(edgeLen, subpix);
+            cAA = mix(c, oppCol, blend);
+            aaMask = clamp(blend * 2.0, 0.0, 1.0);
+        }
+    }
+
+    vec3 cN = clamp(cAA / casPeak, 0.0, 1.0);
+    vec3 nN = clamp(n / casPeak, 0.0, 1.0);
+    vec3 sN = clamp(s / casPeak, 0.0, 1.0);
+    vec3 eN = clamp(e / casPeak, 0.0, 1.0);
+    vec3 wN = clamp(w / casPeak, 0.0, 1.0);
+    vec3 mn = min(cN, min(min(nN, sN), min(eN, wN)));
+    vec3 mx = max(cN, max(max(nN, sN), max(eN, wN)));
+    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+    vec3 wt = amp * (-0.125 * casBase);
+
+    // 1. FSR-Grade Display-Resolution Temporal Super Resolution (Halton-8 + Reactive Mask + YCoCg Variance Clip)
+    // Computed cleanly BEFORE RCAS so sharpening never feeds back into m_taaHistory.
+    float scaleRatio = float(outSize.x) / max(1.0, float(uSettings.width));
+    float rawDiffLum = luminance(max(vec3(0.0), raw * albedo));
+    float rawSpecLum = luminance(max(vec3(0.0), rawSpec));
+    float reactiveMask = clamp(rawSpecLum / max(1e-4, rawDiffLum + rawSpecLum), 0.0, 1.0);
+    // Boost reactivity strongly on smooth transmissive glass / mirror highlights AND moving dynamic objects
+    reactiveMask = smoothstep(0.32, 0.82, reactiveMask);
+    if (isDynObj) reactiveMask = max(reactiveMask, 0.58);
+
+    vec3 taaClean = cAA;
+    if (!dlssActive && !isHdrOut && (uSettings.flags & RF_DENOISER) != 0u && (uSettings.flags & RF_LIGHTING_CUT) == 0u && uSettings.accumFrameCount <= 1u && uSettings.frameIndex > 0u && uSettings.debugView == 0u) {
+        vec2 prevUv = uv - motionUv;
+        if (all(greaterThanEqual(prevUv, vec2(0.001))) && all(lessThanEqual(prevUv, vec2(0.999)))) {
+            vec3 y0 = rgbToYCoCg(cAA);
+            vec3 y1 = rgbToYCoCg(n);
+            vec3 y2 = rgbToYCoCg(s);
+            vec3 y3 = rgbToYCoCg(e);
+            vec3 y4 = rgbToYCoCg(w);
+            vec3 y5 = rgbToYCoCg(nw);
+            vec3 y6 = rgbToYCoCg(ne);
+            vec3 y7 = rgbToYCoCg(sw);
+            vec3 y8 = rgbToYCoCg(se);
+            vec3 yMu = (y0 + y1 + y2 + y3 + y4 + y5 + y6 + y7 + y8) / 9.0;
+            vec3 yM2 = (y0*y0 + y1*y1 + y2*y2 + y3*y3 + y4*y4 + y5*y5 + y6*y6 + y7*y7 + y8*y8) / 9.0;
+            vec3 ySig = sqrt(max(vec3(0.0), yM2 - yMu * yMu));
+
+            float motDisp = length(motionUv * vec2(outSize));
+            float motNorm = clamp(motDisp / 8.0, 0.0, 1.0);
+            float gamma = mix(1.18, 0.78, max(motNorm, reactiveMask * 0.75));
+            vec3 hist = sampleCatmullRom(uTaaHistory, prevUv, vec2(outSize));
+            vec3 histClipped = max(vec3(0.0), ycocgToRgb(clipToYCoCgAABB(rgbToYCoCg(hist), yMu, gamma * ySig)));
+            float disocc = 1.0 - clamp((pixHistLen - 1.0) / 2.0, 0.0, 1.0);
+            // Scale-aware subpixel accumulation (gathers more subpixel samples at 0.50x-0.67x for crisp 1080p reconstruction)
+            float stillAlpha = clamp(1.0 / (scaleRatio * scaleRatio * 2.1 + 3.0), 0.08, 0.20);
+            float moveAlpha  = mix(stillAlpha, 0.30, clamp(motDisp / 10.0, 0.0, 1.0));
+            float taaAlpha   = max(moveAlpha, max(mix(0.0, 0.68, disocc), reactiveMask * 0.45));
+            taaClean = mix(histClipped, cAA, taaAlpha);
+        }
+    }
+    if (!dlssActive) imageStore(uTaaOut, px, vec4(max(vec3(0.0), taaClean), 1.0));
+
+    // 2. Output-only FidelityFX RCAS micro-contrast detail lift (skipped when DLSS Transformer is active to preserve native DLSS crispness)
+    vec3 casDelta = ((cAA + wt * (n + s + e + w)) / max(vec3(1e-4), 1.0 + 4.0 * wt)) - cAA;
+    float rcasScale = dlssActive ? 0.0
+        : (hasHaltonJitter
+            ? mix(0.32, 0.72, clamp((scaleRatio - 1.0) / 0.85, 0.0, 1.0))
+            : 1.0);
+    vec3 sharpened = max(vec3(0.0), taaClean + casDelta * (rcasScale * (1.0 - 0.55 * aaMask)));
+
+    storeDisplay(px, sharpened, casPeak);
+}
