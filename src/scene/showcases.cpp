@@ -2778,13 +2778,20 @@ void Scene::ensureActionWeaponProps() {
                 auto& mr = m_registry.get<MeshRenderer>(e);
                 const std::string meshName = (mr.meshId < m_meshes.size()) ? m_meshes[mr.meshId].name : std::string{};
                 const std::string matName  = (mr.materialId < m_materials.size()) ? m_materials[mr.materialId].name : std::string{};
-                if (matName.find("HoloCrimsonReticle") != std::string::npos || meshName.find("reticle_quad") != std::string::npos) {
-                    // Hide flat 2D masked reticle quad: reticle is now 100% physically collimated in gbuffer_body.glsl!
+                if (matName.find("HoloCrimsonReticle") != std::string::npos ||
+                    matName.find("Ruby glass decal") != std::string::npos ||
+                    meshName.find("reticle_quad") != std::string::npos) {
+                    // Hide flat 2D masked/BLEND reticle quad (prevents Slate's BLEND decal from disabling fastNoBlendRt/wetSky!)
                     mr.visible = false;
                     mr.primaryVisible = false;
                     mr.secondaryVisible = false;
                     mr.castShadows = false;
                     hideFakeQuad = true;
+                } else if (matName.find("Smoked optical acrylic") != std::string::npos) {
+                    // Convert Slate's BLEND optic lens to Tag 24 collimator pass-through glass (crisp ADS sight picture + 100 FPS fast path!)
+                    mr.materialId = ptCollimatorGlassMat;
+                    mr.castShadows = false;
+                    mr.secondaryVisible = false;
                 } else if (matName.find("ARCoatedOpticGlass") != std::string::npos) {
                     if (meshName.find("holo_rear_glass") != std::string::npos ||
                         meshName.find("optic_front_glass") != std::string::npos) {

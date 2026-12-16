@@ -161,7 +161,7 @@ struct PanelBody {
             for(const auto& cell:cells)for(int j=0;j<8;++j){
                 float& w=weights[cell.ids[j]];
                 w=std::max(w,cell.impulseMax[j]);
-                if(w>0.f)ticks=48;
+                if(w>0.f)ticks=18;
             }
         }else{
             for(const auto& cell:cells){
@@ -177,7 +177,7 @@ struct PanelBody {
                         float& w=weights[cell.ids[j]];
                         w=std::max(w,f*f*std::max(.1f,1-.65f*glm::distance(uv,offset(j))));
                     }
-                    ticks=48;
+                    ticks=18;
                 }
             }
         }

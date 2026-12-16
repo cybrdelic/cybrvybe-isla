@@ -801,6 +801,18 @@ SurfaceSample resolveSurfaceIndirectByIdEx(uint matId, HitSurface h, vec3 V, uin
     surf.normal = h.normal;
     vec4 em = materials[matId].emissive;
     surf.emissive = em.rgb * em.w;
+    // Reflect glowing streetlamp cobra-heads (Tag 22) & lit vehicle lamps (Tags 31..38) in puddles, wet asphalt & glossy paint!
+    uint indTag = (materials[matId].gltfAuthored >> 8u) & 255u;
+    if (indTag == 22u) {
+        float duskStorm = clamp(1.32 - uSettings.sunDirIntensity.w * 0.0000095 + uSettings.weatherFx.z * 0.85, 0.12, 1.95);
+        surf.emissive += vec3(1.00, 0.80, 0.50) * (1550.0 * duskStorm);
+    } else if (indTag >= 31u && indTag <= 38u) {
+        if (indTag == 31u) surf.emissive += vec3(1.00, 0.92, 0.80) * 12000.0;
+        else if (indTag == 32u) surf.emissive += vec3(1.00, 0.025, 0.006) * 1850.0;
+        else if (indTag == 33u) surf.emissive += vec3(1.00, 0.025, 0.006) * 7800.0;
+        else if (indTag == 34u) surf.emissive += vec3(0.96, 0.94, 0.88) * 2600.0;
+        else surf.emissive += vec3(1.00, 0.24, 0.005) * 5600.0;
+    }
     outFlags = materials[matId].flags;
     outTransmission = materials[matId].transmission;
     outSssWeight = materials[matId].subsurfaceColor.w;
@@ -860,6 +872,17 @@ SurfaceSample resolveSurfaceIndirect(MaterialGPU mat, HitSurface h, vec3 V, uint
     surf.metallic = mat.metallic;
     surf.normal = h.normal;
     surf.emissive = mat.emissive.rgb * mat.emissive.w;
+    uint indTag2 = (mat.gltfAuthored >> 8u) & 255u;
+    if (indTag2 == 22u) {
+        float duskStorm = clamp(1.32 - uSettings.sunDirIntensity.w * 0.0000095 + uSettings.weatherFx.z * 0.85, 0.12, 1.95);
+        surf.emissive += vec3(1.00, 0.80, 0.50) * (1550.0 * duskStorm);
+    } else if (indTag2 >= 31u && indTag2 <= 38u) {
+        if (indTag2 == 31u) surf.emissive += vec3(1.00, 0.92, 0.80) * 12000.0;
+        else if (indTag2 == 32u) surf.emissive += vec3(1.00, 0.025, 0.006) * 1850.0;
+        else if (indTag2 == 33u) surf.emissive += vec3(1.00, 0.025, 0.006) * 7800.0;
+        else if (indTag2 == 34u) surf.emissive += vec3(0.96, 0.94, 0.88) * 2600.0;
+        else surf.emissive += vec3(1.00, 0.24, 0.005) * 5600.0;
+    }
 
     float baseLod = log2(max(1.0, (h.t * 52.0) / max(240.0, float(uSettings.height))));
     float mipLod = clamp(baseLod + 1.0, 0.5, 4.0);

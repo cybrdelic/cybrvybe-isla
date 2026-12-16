@@ -127,22 +127,21 @@ void main() {
                     standingWaterDepthM=primarySample.w==-3. ? 0. : -primarySample.w;
                     standingWaterFilm=smoothstep(.00006,.00320,standingWaterDepthM);
                     standingWaterN=primarySample.xyz;
-                    standingCoatRough=mix(.24,.0045,smoothstep(.00040,.00400,standingWaterDepthM));
+                    standingCoatRough=mix(.20,.024,smoothstep(.00035,.00400,standingWaterDepthM));
                 }else evalStandingWaterField(hitPos, ggnd.xyz, skyExp, 0.38,
                                        standingWaterDepthM, standingWaterFilm, porousWet,
                                        standingCoatRough, standingWaterN, rivMask);
-                if (standingWaterFilm > 0.28) {
+                if (standingWaterFilm > 0.14) {
                     needsSpecularRay = true;
-                    // Thin damp films (<2.2 mm) use the fast wet clearcoat Fresnel lobe instead of
-                    // tracing a full dual-layer refraction + bed shadow + caustics bundle per pixel.
-                    if (standingWaterDepthM <= 0.0022 || standingWaterFilm <= 0.45) {
+                    // Smooth transition from damp wet-asphalt clearcoat sheen -> full rippled standing puddle
+                    if (standingWaterDepthM <= 0.0022 || standingWaterFilm <= 0.48) {
                         isWaterCoat = true;
-                        matClearcoat = max(matClearcoat, standingWaterFilm * 0.88);
+                        matClearcoat = max(matClearcoat, smoothstep(0.14, 0.48, standingWaterFilm) * 0.85);
                         matClearcoatRoughness = min(matClearcoatRoughness, standingCoatRough);
                         waterCoatN = standingWaterN;
                     }
                 }
-            } else if (roughness < 0.78) {
+            } else if (roughness < 0.94) {
                 float dynPuddle, dynWetCoat, dynCoatRough, capHalo, rivMask;
                 vec3 dynWaterN; vec2 menGrad;
                 if(cachedWall){
@@ -436,7 +435,39 @@ void main() {
                     }
                 }
                 float twoWayTrans = (1.0 - Fw) * mix(1.0 - Fw, 1.0, 0.48);
-                specTotal += (standingWaterFilm * fogTrans) * (twoWayTrans * beerTrans * bedRad);
+                // Zero-shadow-ray analytic streetlamp & headlight specular glints across animated raindrop ripples!
+                vec3 fastGlints = vec3(0.0);
+                if (uSettings.dynamicLightCount > 0u) {
+                    float gA = max(0.022, wRough);
+                    gA *= gA;
+                    float gNV = max(0.02, dot(standingWaterN, V));
+                    uint nDL = min(uSettings.dynamicLightCount, 6u);
+                    for (uint li = 0u; li < nDL; ++li) {
+                        DynamicLightGPU dl = dynamicLights[li];
+                        float inten = dl.colorIntensity.w;
+                        if (inten <= 0.01) continue;
+                        vec3 toL = dl.posRadius.xyz - waterSurfPos;
+                        float d2 = dot(toL, toL);
+                        float rng = dl.spotParams.y;
+                        if (rng > 0.01 && d2 > rng * rng) continue;
+                        float invD = inversesqrt(max(d2, 0.04));
+                        vec3 L = toL * invD;
+                        float wNL = dot(standingWaterN, L);
+                        if (wNL <= 0.01) continue;
+                        float att = inten * (invD * invD);
+                        if (dl.dirSpot.w > -1.5) {
+                            float cd = dot(-L, normalize(dl.dirSpot.xyz));
+                            att *= smoothstep(dl.dirSpot.w, dl.spotParams.x, cd);
+                        }
+                        if (att <= 0.05) continue;
+                        vec3 Hgl = normalize(V + L);
+                        float Fg = fresnelDielectric(clamp(dot(V, Hgl), 0.0, 1.0), 1.0 / 1.333);
+                        float Dg = D_GGX(max(0.0, dot(standingWaterN, Hgl)), gA);
+                        float Gg = G2_GGX(gNV, wNL, gA);
+                        fastGlints += dl.colorIntensity.rgb * min(att * (Dg * Gg * Fg) / max(1e-4, 4.0 * gNV), 8.0 * lMax);
+                    }
+                }
+                specTotal += (standingWaterFilm * fogTrans) * (twoWayTrans * beerTrans * bedRad + fastGlints);
             } else {
             // GENUINE DUAL-LAYER STANDING WATER REFRACTION & DIELECTRIC REFLECTION (offline/reference path):
             // 1. Direct Analytic Sun / DynamicLight Specular Glints on the Live Wave-PDE Water Surface

@@ -104,9 +104,18 @@ struct CoastalCycle {
         env.sunColor=initial.color*glm::mix(glm::vec3(1,.56f,.31f),glm::vec3(1),daylight);
         env.sunIntensity=initial.power*(.19f+.81f*daylight)*(1-.84f*cover);
         env.envMapIntensity=initial.sky*(.39f+.61f*daylight)*(1-.41f*cover);
+        // Scale Del Playa streetlamp spotlights (flagged with spotParams.w > 1.0 rated cd) automatically in dusk/overcast/storm!
+        const float lampLevel = std::clamp(
+            glm::smoothstep(0.32f, 0.08f, env.sunDir.y) + 0.85f * glm::smoothstep(0.38f, 0.85f, cover) + 0.65f * rain,
+            0.0f, 1.35f);
+        for (auto& rl : scene.roomLights) {
+            if (rl.spotParams.w > 1.0f) {
+                rl.colorIntensity.w = rl.spotParams.w * lampLevel;
+            }
+        }
         if(ocean.empty() || time-last<1.f/30) return;
-        // Skip Pacific ocean BLAS vertex deformation when inland away from the coastal bluff.
-        if(pos.z > -12.f && pos.y > -4.f) return;
+        // Pacific Ocean lies along +Z (Z=+88..+782); skip vertex swell only when deep inland (-Z) far from coast!
+        if(pos.z < 12.f && pos.y > 4.f) return;
         last=time;
         const float speed=glm::length(vel);
         if(std::abs(pos.y+11)<1.05f && speed>.2f && time-lastTouch>.19f){

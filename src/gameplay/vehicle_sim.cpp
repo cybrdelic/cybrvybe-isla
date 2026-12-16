@@ -196,12 +196,12 @@ VehicleProfile makeNovaProfile() {
     p.frontFraction = .5f;
     for (int axle = 0; axle < 2; ++axle) {
         p.unsprung[axle] = 39.f;
-        p.spring[axle] = 73462.f;
-        p.damper[axle] = 4400.f;
-        p.antiroll[axle] = 0.f;
+        p.spring[axle] = 68000.f;
+        p.damper[axle] = 4600.f;
+        p.antiroll[axle] = axle == 0 ? 15500.f : 12200.f;
     }
     p.tireRate = 235000.f;
-    p.travel = .06f;
+    p.travel = .11f;
     p.grip = 1.18f;
     p.dragArea = .661f;
     p.rolling = .012f;
@@ -1151,11 +1151,14 @@ void VehicleManager::stepVehicleSubstep(DrivableVehicle& v, const VehicleInput& 
         const float contact=1.f-water*(w.offRoad?.12f:.23f)-lift*(w.offRoad?.04f:.22f);
         const f32 mu = p.grip * w.roadGrip * thermal * loadSens * flatGrip * contact*(1.f-.34f*w.springLoss);
 
-        const f32 slide = handling::ramp(std::hypot(w.slip, slipAng),.13f,.82f);
-        const float driftLoss=axle==1 ? hs.blend*(.25f+.20f*pedal) : 0.f;
-        const f32 cap = mu * w.load * (1.0f - 0.22f * slide)*(1.f-driftLoss);
-        const f32 tx = std::tanh(w.slip * 8.4f);
-        const f32 ty = -std::tanh(slipAng * 6.9f);
+        // Realistic Pacejka peak-then-dropoff tire curve (crisp ~10 deg breakaway + progressive slide recovery!)
+        const f32 combSlip = std::hypot(w.slip, slipAng);
+        const f32 slide = handling::ramp(combSlip, 0.14f, 0.72f);
+        const f32 pacejkaPeak = 1.0f + 0.09f * std::exp(-((combSlip - 0.16f) * (combSlip - 0.16f)) / 0.0065f) - 0.30f * slide;
+        const float driftLoss = axle == 1 ? hs.blend * (0.24f + 0.18f * pedal) : 0.f;
+        const f32 cap = mu * w.load * pacejkaPeak * (1.f - driftLoss);
+        const f32 tx = std::sin(1.42f * std::atan(7.4f * w.slip));
+        const f32 ty = -std::sin(1.38f * std::atan(6.6f * slipAng));
         // Smooth the transition onto the combined grip envelope.
         const float q=std::hypot(tx,ty)-1.f;
         const f32 nrm = 1.f+.5f*(q+std::sqrt(q*q+.005f));
@@ -1273,6 +1276,31 @@ static void stressDoor(Scene& scene,DrivableVehicle& v,bool left,float severity,
     if(!(left?v.leftBroken:v.rightBroken))
         piece.parts.entries.insert(piece.parts.entries.end(),pane.entries.begin(),pane.entries.end());
     pane.entries.clear();
+}
+static void stressBumper(Scene& scene, DrivableVehicle& v, bool front, float severity, glm::vec3 point, glm::vec3 normal, glm::vec3 velocity) {
+    auto& group = front ? v.frontCrushGroup : v.rearCrushGroup;
+    const int k = front ? 2 : 3;
+    if (group.entries.empty() || severity < 0.48f) return;
+    auto& piece = v.released[k];
+    v.hingeWear[k] += severity * severity * 1.45f;
+    if (v.hingeWear[k] < 1.0f || !piece.parts.entries.empty()) return;
+    glm::vec3 lo(1e5f), hi(-1e5f);
+    for (auto& entry : group.entries) {
+        const auto& m = scene.meshes()[scene.registry().get<MeshRenderer>(entry.entity).meshId];
+        for (size_t i = 0; i < m.positionCount(); ++i) {
+            auto x = glm::vec3(entry.localMatrix * glm::vec4(m.positionAt(i), 1.0f));
+            lo = glm::min(lo, x); hi = glm::max(hi, x);
+            if (i % std::max<size_t>(1, m.positionCount() / 24) == 0) piece.samples.push_back(x);
+        }
+    }
+    if (piece.samples.empty()) return;
+    piece.center = 0.5f * (lo + hi);
+    piece.pos = glm::vec3(group.rootMatrix * glm::vec4(piece.center, 1.0f));
+    piece.basis = glm::mat3(group.rootMatrix);
+    piece.velocity = velocity * 0.45f + normal * (1.8f + 2.4f * severity) + glm::vec3(0.f, 1.35f + severity, 0.f);
+    piece.omega = glm::cross(point - piece.pos, normal * 3.5f) + glm::vec3(1.8f, 1.2f, -1.5f);
+    piece.parts = std::move(group);
+    group = {};
 }
 static bool stepReleased(Scene& scene,const PhysicsWorld& physics,DrivableVehicle::Detached& d,float dt){
     if(d.parts.entries.empty() || d.asleep) return false;
@@ -1429,10 +1457,15 @@ void VehicleManager::solveVehicleObstaclesAndCrashes(DrivableVehicle& v, glm::ve
             bool cracked=breakCabin(scene,destruction,v,sev,hitPt,shock,newVelW);
             if(isFront && sev>.32f) cracked|=breakPanel(scene,destruction,v.lightsHeadGroup,v.headLightsBroken,hitPt,shock,newVelW);
             if(isFront && sev>.55f) cracked|=breakPanel(scene,destruction,v.glassWindshieldGroup,v.windshieldBroken,hitPt,shock,newVelW);
+            if(isFront) stressBumper(scene, v, true, sev, hitPt, hitN, newVelW);
             if(isRear && sev>.35f) cracked|=breakPanel(scene,destruction,v.lightsTailGroup,v.tailLightsBroken,hitPt,shock,newVelW);
             if(isRear && sev>.55f) cracked|=breakPanel(scene,destruction,v.glassRearGroup,v.rearGlassBroken,hitPt,shock,newVelW);
+            if(isRear) stressBumper(scene, v, false, sev, hitPt, hitN, newVelW);
             if(!isFront && !isRear && sev>.5f) cracked|=breakSide(scene,destruction,v,glm::dot(rArm,leftW)>0,hitPt,shock,newVelW);
             if(!isFront && !isRear) stressDoor(scene,v,glm::dot(rArm,leftW)>0,sev,hitPt,hitN,newVelW);
+            // Real crash sparks & concrete/plaster impact dust bursts (zero fastDryRR penalty!)
+            scene.tireTraces.emitSparkBurst(hitPt, hitN, newVelW, sev);
+            if (sev > 0.28f) scene.tireTraces.emitDustOrSteam(hitPt + hitN * 0.15f, hitN * 1.2f + glm::vec3(0.f, 0.65f, 0.f), sev * 0.85f, false);
             if(cracked) audio.playGlassShatter(2.5f);
         }
     };
@@ -1976,12 +2009,38 @@ void VehicleManager::update(Scene& scene,
         const glm::vec3 beforeMove(v.x,v.baseY+v.h,v.z);
         stepVehicleSubstep(v,effIn,subDt,scene,physics,audio,destruction);
         v.stopLights=(driver || v.trafficDir) && v.brakeLineP>3.e5f;
-        if(isActive && isDriving()) for(unsigned wi=0;wi<4;++wi) {
-            const auto& w=v.wheels[wi];
-            const auto hub=w.restHubLocal;
-            const glm::vec3 at(v.x+c*hub.x+sn*hub.z,w.roadH,v.z-sn*hub.x+c*hub.z);
-            scene.tireTraces.sample(wi,at,w.slipWatts,v.profile.kind==0u?.132f:.107f,
-                                    subDt,w.grounded && !w.offRoad && w.load>150.f);
+        // Auto-activate player vehicle headlights & taillights in dusk / coastal storms (stays <= 26k cd -> fastDryRR safe!)
+        if (!sub && isActive && !v.headLightsBroken) {
+            const bool darkOrStorm = (scene.environment().sunDir.y < 0.26f) || (scene.environment().cloudCover > 0.58f);
+            if (darkOrStorm) v.headlightsOn = true;
+        }
+        if(isActive && isDriving()) {
+            const glm::vec3 carVelW(c * v.vx + sn * v.vz, 0.f, -sn * v.vx + c * v.vz);
+            const float rearGlow = (v.stopLights ? 1.0f : (v.headlightsOn ? 0.45f : 0.12f));
+            for(unsigned wi=0;wi<4;++wi) {
+                const auto& w=v.wheels[wi];
+                const auto hub=w.restHubLocal;
+                const glm::vec3 at(v.x+c*hub.x+sn*hub.z,w.roadH,v.z-sn*hub.x+c*hub.z);
+                // Slip-angle-widened rubber patch (realistic fat drift marks under high slip!)
+                const float slipWiden = 1.0f + 0.35f * std::clamp(std::abs(v.vx) / 8.0f, 0.f, 1.f);
+                const float wPatch = (v.profile.kind==0u ? 0.138f : 0.112f) * slipWiden;
+                scene.tireTraces.sample(wi, at, w.slipWatts, wPatch, subDt,
+                                        w.grounded && w.load > 150.f, carVelW, (wi >= 2 ? rearGlow : 0.f));
+            }
+            // Exhaust backfire flame burst on Supra 2JZ / Nova V8 overrun pops!
+            if (!sub && v.exhaustPop > 0.18f && (v.profile.kind == 0u || v.profile.kind == 4u)) {
+                const glm::vec3 tailBack(-sn, 0.f, -c);
+                const glm::vec3 tailPos(v.x - sn * (v.profile.length * 0.48f) - c * 0.42f, v.baseY + v.h + 0.30f,
+                                        v.z - c * (v.profile.length * 0.48f) + sn * 0.42f);
+                scene.tireTraces.emitExhaustFlame(tailPos, tailBack, carVelW, v.exhaustPop);
+            }
+            // Under-hood radiator steam plume on heavily damaged vehicles!
+            if (!sub && v.damage01 > 0.55f && std::fmod(v.simTime, 0.24f) < subDt * 1.5f) {
+                const glm::vec3 hoodPos(v.x + sn * (v.profile.length * 0.34f), v.baseY + v.h + 0.84f,
+                                        v.z + c * (v.profile.length * 0.34f));
+                scene.tireTraces.emitDustOrSteam(hoodPos, carVelW * 0.20f + glm::vec3(0.25f, 1.15f, -0.15f),
+                                                 (v.damage01 - 0.45f) * 1.3f, true);
+            }
         }
         float dissipated = 0.f;
         for(auto& wheel:v.wheels){
@@ -2020,10 +2079,14 @@ void VehicleManager::update(Scene& scene,
             if(local.y>car.profile.length*.36f){
                 breakGroup(car.headLightsBroken,car.lightsHeadGroup,.32f);
                 breakGroup(car.windshieldBroken,car.glassWindshieldGroup,.55f);
+                stressBumper(fx.scene, car, true, severity, point, n, velocity);
             } else if(local.y<-car.profile.length*.36f){
                 breakGroup(car.tailLightsBroken,car.lightsTailGroup,.35f);
                 breakGroup(car.rearGlassBroken,car.glassRearGroup,.55f);
-            } else if(severity>.5f) {
+                stressBumper(fx.scene, car, false, severity, point, n, velocity);
+            }
+            fx.scene.tireTraces.emitSparkBurst(point, n, velocity, severity);
+            if (severity > 0.30f) fx.scene.tireTraces.emitDustOrSteam(point + n * 0.15f, n * 1.1f + glm::vec3(0.f, 0.7f, 0.f), severity * 0.85f, false); else if(severity>.5f) {
                 stressDoor(fx.scene,car,local.x>0,severity,point,n,velocity);
                 shattered|=breakSide(fx.scene,fx.debris,car,local.x>0,point,n*(severity*4.f),velocity);
             }

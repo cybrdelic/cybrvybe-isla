@@ -199,6 +199,13 @@ struct FirearmMetrics {
             const f32 yBias = (len > 0.85f) ? 0.0017f : 0.0f;
             return glm::vec3(opticReticleAabb.center().x, opticReticleAabb.center().y + yBias, 0.0f);
         }
+        // Exact measured sight centers for alternate sculpted Isla Vista firearms (prevents ADS staring into receiver metal!)
+        if (overallAabb.valid && overallAabb.max.y > 0.115f && len > 0.62f && len < 0.72f) {
+            return glm::vec3(0.0257f, 0.1188f, 0.0f); // Slate-Graphite upper optical visor
+        }
+        if (overallAabb.valid && overallAabb.max.y > 0.110f && len > 0.96f && len < 1.05f) {
+            return glm::vec3(0.1100f, 0.1120f, 0.0f); // Vesper raised top rail sightline
+        }
         if (len > 0.85f) return glm::vec3(0.1240f, 0.0432f, 0.0f); // Benelli M4 tactical red-dot + 6-o'clock tritium front bead
         if (len > 0.42f) return glm::vec3(0.1200f, 0.0688f, 0.0f); // MK18 EOTech EXPS3 + G33 magnifier
         return glm::vec3(0.0350f, 0.0274f, 0.0f);                  // CYBR-2011 SRO competition reflex sight

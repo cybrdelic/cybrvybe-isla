@@ -300,13 +300,12 @@ vec3 sampleMarineSkyInd(vec3 rd, bool includeSunDisk) {
 vec3 evalCameraSky(vec3 rd) {
     vec3 sun=normalize(uSettings.sunDirIntensity.xyz);
     if(uSettings.envMapParams.z< -1.5 && dot(rd,sun)<SUN_COS_RADIUS) {
-        // Camera chroma response on the clear column only, before cloud
-        // compositing. Leave solar irradiance and the path sampler alone.
+        // Subtle natural photographic coastal sky polarization (no cartoon cobalt inflation).
         vec3 sky = coastalSky(rd,sun);
         float y = dot(sky,vec3(.2126,.7152,.0722));
-        float blue = smoothstep(.05,.55,(sky.b-sky.r)/max(y,1e-6));
+        float blue = smoothstep(.08,.58,(sky.b-sky.r)/max(y,1e-6));
         float low = min(sky.r,min(sky.g,sky.b));
-        float gain = min(.76 * blue, .64 * low / max(y-low,1e-6));
+        float gain = min(.16 * blue, .22 * low / max(y-low,1e-6));
         return visibleMarineSky(rd,sky + gain*(sky-vec3(y)));
     }
     return evalSkyAtmosphere(rd,true);

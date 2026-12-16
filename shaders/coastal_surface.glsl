@@ -266,8 +266,8 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         float termBand = smoothstep(-0.38, 0.20, ndotl) * (1.0 - smoothstep(0.08, 0.56, ndotl));
         float sunPow = clamp(uSettings.sunDirIntensity.w * 0.00001, 0.0, 1.5);
         surf.albedo *= mix(vec3(0.97, 0.96, 0.97), vec3(1.04, 1.00, 0.97), tone);
-        surf.albedo = mix(surf.albedo, surf.albedo * vec3(1.14, 0.98, 0.90) + vec3(0.032, 0.011, 0.006), termBand * 0.48);
-        surf.emissive += surf.albedo * vec3(1.0, 0.38, 0.20) * (termBand * 220.0 * sunPow);
+        surf.albedo = mix(surf.albedo, surf.albedo * vec3(1.10, 0.98, 0.92) + vec3(0.014, 0.005, 0.003), termBand * 0.36);
+        surf.emissive += surf.albedo * vec3(1.0, 0.38, 0.20) * (termBand * 42.0 * sunPow);
         surf.roughness = clamp(surf.roughness + (pore - 0.5) * 0.12 * closeW, 0.39, 0.56);
     } else if (tag == 7u) {
         // 7: Natural coastal hedges & palm fronds with view-dependent backlit chlorophyll translucency & shadowed-underside lift
@@ -279,7 +279,8 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         vec3 leafShift = mix(vec3(0.84, 0.94, 0.82), vec3(1.16, 1.12, 0.80), bio);
         surf.albedo *= leafShift * (0.86 + 0.30 * bio + underLift);
         float sunPow = clamp(uSettings.sunDirIntensity.w * 0.00001, 0.0, 1.5);
-        surf.emissive += surf.albedo * vec3(0.82, 1.15, 0.34) * ((0.18 + 0.82 * backView) * (0.35 + 0.65 * bio) * 260.0 * sunPow);
+        // Real physical backlit leaf translucency now fires via bsdf.glsl islaLeaf(); keep subtle sunlit accent only!
+        surf.emissive += surf.albedo * vec3(0.82, 1.15, 0.34) * (backView * (0.35 + 0.65 * bio) * 28.0 * sunPow);
         surf.roughness = clamp(surf.roughness + (0.5 - bio) * 0.16, 0.39, 0.76);
     } else if (tag == 8u) {
         // 8: Avatar Marschner/Kajiya-Kay dual-lobe warm chestnut hair sheen + sunlit translucent grazing rim strands!
@@ -305,8 +306,9 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         float ndotv = clamp(dot(surf.normal, V), 0.0, 1.0);
         float rimGlow = pow(1.0 - ndotv, 2.4) * (0.35 + 0.65 * clamp(dot(surf.normal, sunD) * 0.5 + 0.6, 0.0, 1.0));
         float sunPow = clamp(uSettings.sunDirIntensity.w * 0.00001, 0.0, 1.5);
-        vec3 chestnut = vec3(0.42, 0.21, 0.10);
-        surf.emissive += (vec3(0.96, 0.90, 0.82) * lobeR + chestnut * (lobeTRT * 1.35 + rimGlow * 0.95)) * (520.0 * sunPow);
+        vec3 trtCol = max(surf.albedo * 2.4, vec3(0.18, 0.12, 0.08));
+        float sunLit = smoothstep(-0.15, 0.45, dot(surf.normal, sunD));
+        surf.emissive += (vec3(0.96, 0.92, 0.86) * lobeR + trtCol * (lobeTRT * 1.15 + rimGlow * 0.65)) * (110.0 * sunPow * sunLit);
         surf.roughness = clamp(surf.roughness + (0.5 - strand) * 0.22 * closeW, 0.22, 0.48);
         if (closeW > 0.08) {
             float hs = (valueNoise2D(vec2(u.x * 168.0 + 0.4, u.y * 14.0)) - valueNoise2D(vec2(u.x * 168.0 - 0.4, u.y * 14.0))) * 0.14 * closeW;
@@ -362,7 +364,7 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         float blindMask = smoothstep(0.18, 0.85, valueNoise3D(vec3(wp.x * 0.65, wp.y * 0.30, wp.z * 0.65) + vec3(4.2, 1.1, 7.8)));
         vec3 roomCol = mix(vec3(0.68, 0.74, 0.78), vec3(0.92, 0.84, 0.70), roomVar);
         float sunPow = clamp(uSettings.sunDirIntensity.w * 0.00001, 0.0, 1.5);
-        surf.emissive += roomCol * ((1.0 - fres) * (0.22 + 0.78 * blindMask * slat) * 400.0 * sunPow);
+        surf.emissive += roomCol * ((1.0 - fres) * (0.14 + 0.56 * blindMask * slat) * 115.0 * sunPow);
     } else if (tag == 12u) {
         // 12: Sunlit California coastal lawn & fescue turf (height-graded golden-green blade tips over rich emerald thatch!)
         vec2 p = hit.pos.xz;
@@ -524,9 +526,10 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
             surf.normal = safeNormalize(surf.normal + (hit.tangent * gX + hit.bitangent * gZ) * (0.24 * distFade), surf.normal);
         }
     } else if (tag == 22u) {
-        // 22: Warm interior milk-glass globe / bedside lamp diffuser / sconce glow (primary-hit glow, zero EmissiveTriGPU / ReSTIR_DI cost!)
-        surf.emissive += vec3(1.00, 0.84, 0.58) * 980.0;
-        surf.roughness = 0.65;
+        // 22: Dusk & storm-reactive coastal streetlamp refractor lens & sconce diffuser
+        float duskStorm = clamp(1.32 - uSettings.sunDirIntensity.w * 0.0000095 + uSettings.weatherFx.z * 0.85, 0.12, 1.95);
+        surf.emissive += vec3(1.00, 0.80, 0.50) * (1550.0 * duskStorm);
+        surf.roughness = 0.35;
     } else if (tag == 23u) {
         // 23: Clear walk-in architectural glass (subtle coastal roller waviness + authentic Fresnel sky gleam, ZERO opaque blind wash!)
         vec3 wp = hit.pos;
@@ -534,6 +537,27 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         float wY = valueNoise3D(wp * 1.45 + vec3(0.0, 0.25, 0.0)) - valueNoise3D(wp * 1.45 - vec3(0.0, 0.25, 0.0));
         surf.normal = safeNormalize(surf.normal + (hit.tangent * wX + hit.bitangent * wY) * (0.006 * distFade), surf.normal);
         surf.roughness = clamp(surf.roughness, 0.015, 0.040);
+    } else if (tag == 25u) {
+        // 25: Physical dielectric Pacific coastal ocean — dual-scroll capillary waves, turquoise shoal scatter & shorebreak foam
+        vec2 p = hit.pos.xz;
+        float t = uSettings.time;
+        vec2 uvA = p * 0.22 + vec2(t * 0.16, -t * 0.28);
+        vec2 uvB = p * 0.58 + vec2(-t * 0.24, t * 0.19);
+        float wAx = valueNoise2D(uvA + vec2(0.18, 0.0)) - valueNoise2D(uvA - vec2(0.18, 0.0));
+        float wAz = valueNoise2D(uvA + vec2(0.0, 0.18)) - valueNoise2D(uvA - vec2(0.0, 0.18));
+        float wBx = valueNoise2D(uvB + vec2(0.22, 0.0)) - valueNoise2D(uvB - vec2(0.22, 0.0));
+        float wBz = valueNoise2D(uvB + vec2(0.0, 0.22)) - valueNoise2D(uvB - vec2(0.0, 0.22));
+        float swell = sin(p.y * 0.28 + p.x * 0.07 + t * 1.65) * 0.5 + 0.5;
+        float nearShore = 1.0 - smoothstep(105.0, 210.0, p.y);
+        float foamNoise = valueNoise2D(p * 0.35 + vec2(t * 0.08, -t * 0.22)) * 0.65
+                        + valueNoise2D(p * 1.35 + vec2(-t * 0.15, t * 0.32)) * 0.35;
+        float crestFoam = smoothstep(0.62, 0.88, swell * (0.45 + 0.85 * nearShore) * (0.55 + 0.70 * foamNoise));
+        surf.metallic = 0.0;
+        vec3 waterCol = mix(vec3(0.012, 0.042, 0.068), vec3(0.028, 0.098, 0.105), nearShore);
+        surf.albedo = mix(waterCol, vec3(0.84, 0.88, 0.90), crestFoam * 0.78);
+        surf.roughness = mix(0.042, 0.58, crestFoam * 0.78);
+        vec3 waveN = safeNormalize(surf.normal + vec3(wAx * 0.16 + wBx * 0.11, 0.0, wAz * 0.16 + wBz * 0.11), surf.normal);
+        surf.normal = safeNormalize(mix(waveN, surf.normal, crestFoam * 0.55), surf.normal);
     }
 }
 

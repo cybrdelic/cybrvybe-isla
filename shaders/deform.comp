@@ -105,11 +105,21 @@ void deformPanel(uint i){
     vec3 dv=C+E*uv.x+vw*uv.z;
     vec3 dw=D+L*uv.x+vw*uv.y;
     VertexGPU v=b.vertex;
-    v.position+=A+C*uv.y+(D+G*uv.y)*uv.z+du*uv.x;
+    vec3 disp=A+C*uv.y+(D+G*uv.y)*uv.z+du*uv.x;
+    v.position+=disp;
     vec3 ds=scale/pitch;
     mat3 F=mat3(1.)+mat3(du*ds.x,dv*ds.y,dw*ds.z);
     for(int j=0;j<8 && determinant(F)<.05;++j) F=.5*(F+mat3(1.));
     vec3 n=transpose(inverse(F))*v.normal;
+    // Physical sheet-metal crease micro-buckling + scraped primer/bare steel scuffing on plastic crash yield!
+    float strain=clamp(length(disp)*11.0 + abs(determinant(F)-1.0)*2.8, 0.0, 1.0);
+    if(strain>0.06){
+        float crease=sin(dot(b.vertex.position,vec3(46.,53.,39.)))*0.5+0.5;
+        float scrape=smoothstep(0.14,0.68,strain*(0.65+0.60*crease));
+        n+=vec3(sin(b.vertex.position.y*72.),cos(b.vertex.position.z*68.),sin(b.vertex.position.x*64.))*(0.16*scrape);
+        // Darken & desaturate yielded metal toward scuffed grey-silver bare steel/primer!
+        v.color.rgb=mix(v.color.rgb,vec3(0.42,0.43,0.45)*(0.55+0.45*crease),scrape*0.78);
+    }
     if(dot(n,n)>1.e-14)v.normal=normalize(n);
     vec3 t=F*v.tangent.xyz;
     t-=v.normal*dot(v.normal,t);

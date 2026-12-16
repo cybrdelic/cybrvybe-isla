@@ -2,6 +2,8 @@
 #include "gameplay/del_playa_route.hpp"
 #include "gameplay/vehicle_sim.hpp"
 #include "physics/physics.hpp"
+#include "scene/gltf_loader.hpp"
+#include <filesystem>
 #include <glm/gtc/matrix_transform.hpp>
 namespace aether {
 struct StreetLife {
@@ -80,8 +82,47 @@ struct StreetLife {
         if(player>=s.skeletons().size()) return;
         auto& r=s.registry();
         std::vector<Entity> sources,attachments;
-        for(auto e:r.view<AnimatedNode>())
-            if(r.has<MeshRenderer>(e) && r.get<AnimatedNode>(e).skeletonId==player)attachments.push_back(e);
+        // Load Astra 35k-tri 52-joint skinned civilian_hair_lod.glb ONCE so civilians get shoulder-conforming hair (no rigid helmet clipping!)
+        Entity hairLodSrc = INVALID_ENTITY;
+        const auto hairLodPath = std::filesystem::path(AETHER_SHADER_DIR).parent_path()
+                               / "assets" / "isla_props" / "del_playa_kit" / "civilian_hair_lod.glb";
+        if (std::filesystem::is_regular_file(hairLodPath)) {
+            const auto prevSkels = s.skeletons().size();
+            const auto prevMeshes = s.meshes().size();
+            GltfImportOptions hOpt{};
+            hOpt.bypassCooked = true;
+            if (loadGltfScene(hairLodPath.string(), s, glm::vec3(0.f), 1.f, hOpt)) {
+                for (auto e : r.view<SkinnedMesh>()) {
+                    if (r.has<MeshRenderer>(e) && r.get<SkinnedMesh>(e).meshId >= prevMeshes) {
+                        hairLodSrc = e;
+                        auto& mr = r.get<MeshRenderer>(e);
+                        mr.visible = mr.primaryVisible = mr.secondaryVisible = false;
+                        r.get<SkinnedMesh>(e).playing = false;
+                        // Calibrate VitHair material with Tag 8 Marschner/Kajiya-Kay hair sheen
+                        if (mr.materialId < s.materials().size()) {
+                            auto& hm = s.materials()[mr.materialId];
+                            hm.gpu.roughness = 0.34f;
+                            hm.gpu.metallic = 0.0f;
+                            hm.gpu.gltfAuthored = (hm.gpu.gltfAuthored & 0xFFFF00FFu) | (8u << 8u);
+                        }
+                        break;
+                    }
+                }
+                if (s.skeletons().size() > prevSkels) s.skeletons().resize(prevSkels);
+            }
+        }
+        for(auto e:r.view<AnimatedNode>()) {
+            if(r.has<MeshRenderer>(e) && r.get<AnimatedNode>(e).skeletonId==player) {
+                const auto mid = r.get<MeshRenderer>(e).meshId;
+                const std::string& mnm = (mid < s.meshes().size()) ? s.meshes()[mid].name : std::string{};
+                // Skip player's rigid HeadAttach hair cards when skinned civilian_hair_lod.glb is active!
+                if (hairLodSrc != INVALID_ENTITY &&
+                    (mnm.find("hs_transfer") != std::string::npos || mnm.find("Hair") != std::string::npos || mnm.find("hair") != std::string::npos)) {
+                    continue;
+                }
+                attachments.push_back(e);
+            }
+        }
         // A single immutable bind mesh per rigid accessory, with independent joint transforms.
         std::vector<MeshRenderer> rigid;
         for(auto e:attachments){
@@ -100,6 +141,10 @@ struct StreetLife {
         const bool eastEnabled = std::getenv("IV_ENABLE_EAST_BLOCK") != nullptr;
         constexpr float residences[]={68.f,96.f,122.f,288.f,329.f,361.f};
         const int maxResidents = eastEnabled ? 6 : 3;
+        constexpr float shirtPal[][3]={{.14f,.33f,.44f},{.52f,.12f,.14f},{.22f,.36f,.23f},{.16f,.19f,.27f},{.18f,.40f,.38f},{.38f,.18f,.32f}};
+        // VitHair albedo PNG is dark espresso (~0.02 linear), so scale factors >1.0 yield natural brunette/chestnut/auburn/honey shades
+        constexpr float hairPal[][3]={{1.15f,.98f,.88f},{1.85f,1.42f,.95f},{1.95f,1.08f,.70f},{.72f,.68f,.66f},{2.25f,1.82f,1.18f},{1.45f,1.16f,.92f}};
+        constexpr float pantsPal[][3]={{.12f,.15f,.22f},{.18f,.18f,.19f},{.32f,.28f,.22f},{.14f,.18f,.16f},{.20f,.16f,.15f},{.11f,.12f,.16f}};
         for(int i=0;i<maxResidents;++i){
             float x=residences[i], side=(i%2?1.f:-1.f)*(i<3?5.4f:5.16f);
             auto ground=physics.raycast(s,{x,.48f,del_playa::center(x)+side},{0,-1,0},1.5f,true,nullptr,0,false,false,false,true);
@@ -108,18 +153,29 @@ struct StreetLife {
             skeleton.externalPoseMode=false;
             auto id=s.addSkeleton(std::move(skeleton));
             std::vector<Entity> mySkins;
-            for(auto e:sources){
-                auto skin=r.get<SkinnedMesh>(e);
-                auto draw=r.get<MeshRenderer>(e);
+            auto cloneSkinnedPart = [&](Entity srcE, bool isHairLod) {
+                auto skin=r.get<SkinnedMesh>(srcE);
+                auto draw=r.get<MeshRenderer>(srcE);
                 auto mesh=s.meshes()[skin.meshId];
                 mesh.deform={}; mesh.dynamic=mesh.gpuDirty=mesh.resetPrevVb=true;
-                if(mesh.name.find("Plane.001")!=std::string::npos || mesh.name.find("Shirt")!=std::string::npos){
+                if (isHairLod) {
+                    auto hmat = s.materials()[draw.materialId];
+                    // CRITICAL: preserve hmat.gpu.baseColor.a (0.42f alpha cutoff in legacy gltfAlphaMode==0)!
+                    const float keepA = hmat.gpu.baseColor.a;
+                    hmat.gpu.baseColor = {hairPal[i % 6][0], hairPal[i % 6][1], hairPal[i % 6][2], keepA};
+                    draw.materialId = s.addMaterial(std::move(hmat));
+                } else if(mesh.name.find("Plane.001")!=std::string::npos || mesh.name.find("Shirt")!=std::string::npos){
                     auto cloth=s.materials()[draw.materialId];
-                    constexpr float colors[][3]={{.14f,.33f,.44f},{.63f,.23f,.12f},{.22f,.36f,.23f},{.16f,.19f,.27f}};
-                    cloth.gpu.baseColor={colors[i%4][0],colors[i%4][1],colors[i%4][2],1};
+                    const float keepA = cloth.gpu.baseColor.a;
+                    cloth.gpu.baseColor={shirtPal[i%6][0],shirtPal[i%6][1],shirtPal[i%6][2],keepA};
                     draw.materialId=s.addMaterial(std::move(cloth));
+                } else if(mesh.name.find("Pants")!=std::string::npos || mesh.name.find("Legging")!=std::string::npos || mesh.name.find("Short")!=std::string::npos){
+                    auto pants=s.materials()[draw.materialId];
+                    const float keepA = pants.gpu.baseColor.a;
+                    pants.gpu.baseColor={pantsPal[i%6][0],pantsPal[i%6][1],pantsPal[i%6][2],keepA};
+                    draw.materialId=s.addMaterial(std::move(pants));
                 }
-                mesh.name="Del Playa resident "+std::to_string(i);
+                mesh.name = (isHairLod ? "Del Playa resident hair " : "Del Playa resident ") + std::to_string(i);
                 draw.meshId=skin.meshId=s.addMesh(std::move(mesh));
                 skin.skeletonId=id; skin.playing=skin.dirty=true; skin.animTime=i*.22f;
                 draw.visible=draw.primaryVisible=draw.secondaryVisible=true;
@@ -129,7 +185,9 @@ struct StreetLife {
                 r.emplace<MeshRenderer>(copy,draw);
                 r.emplace<SkinnedMesh>(copy,std::move(skin));
                 mySkins.push_back(copy);
-            }
+            };
+            for(auto e:sources) cloneSkinnedPart(e, false);
+            if(hairLodSrc != INVALID_ENTITY) cloneSkinnedPart(hairLodSrc, true);
             for(size_t j=0;j<attachments.size();++j){
                 auto node=r.get<AnimatedNode>(attachments[j]);
                 node.skeletonId=id;node.playing=node.dirty=true;node.animTime=i*.22f;
@@ -156,13 +214,17 @@ struct StreetLife {
             const size_t ri = residentIdx++;
             auto p=a.pos;
             const float distToPlayer = glm::distance(player, p);
-            if(distToPlayer > 52.f && a.alarm <= 0.f && a.reaction <= 0.f){
+            auto& reg = s.registry();
+            if(distToPlayer > 46.f && a.alarm <= 0.f && a.reaction <= 0.f){
+                // Explicitly pause distant skinning so Vulkan BLAS refits drop to 0 beyond 46m!
+                for (Entity se : a.skinEntities) {
+                    if (reg.has<SkinnedMesh>(se)) reg.get<SkinnedMesh>(se).playing = false;
+                }
                 cars.walkers.push_back(a.pos);
                 continue;
             }
             const bool doProbe = ((tickSeq + ri) % 3u) == 0u;
-            const bool doAnimUpdate = (distToPlayer < 18.f) || (((tickSeq + ri) & 3u) == 0u);
-            auto& reg = s.registry();
+            const bool doAnimUpdate = (distToPlayer < 14.f) || (((tickSeq + ri) % 3u) == 0u);
             for (Entity se : a.skinEntities) {
                 if (reg.has<SkinnedMesh>(se)) reg.get<SkinnedMesh>(se).playing = doAnimUpdate;
             }

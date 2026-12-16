@@ -141,8 +141,8 @@ struct DrivableVehicle {
         float age=0;
         bool asleep=false;
     };
-    Detached released[2];
-    float hingeWear[2]{};
+    Detached released[4]; // 0=DoorFL, 1=DoorFR, 2=FrontBumper, 3=RearBumper
+    float hingeWear[4]{};
     Scene::DynamicPropGroup bodyGroup{};
     Scene::DynamicPropGroup frontCrushGroup{};
     Scene::DynamicPropGroup rearCrushGroup{};

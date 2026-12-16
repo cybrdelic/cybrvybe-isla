@@ -138,9 +138,10 @@ inline Control update(State& s, float dt, float vx, float vz, float yawRate,
     return {std::clamp(target,-limit,limit), 2.4f+3.f*correction, gain,
             slide, correction, 1.f-ramp(s.pressure,0.f,.65f)};
 }
-// Opposed torques dissipate wheel speed differences without adding axle torque.
+// 2-way accel + coast limited-slip differential: maintains predictable rear lock on lift-off drift transitions!
 inline float transfer(float torque, float deltaOmega, float bias, float inertia, float dt) {
-    float cap = std::min(std::abs(torque)*bias, std::abs(deltaOmega)*inertia/(2.f*dt));
-    return cap*std::tanh(deltaOmega*.15f);
+    float preload = 95.f * bias;
+    float cap = std::min(std::abs(torque)*bias + preload, std::abs(deltaOmega)*inertia/(2.f*dt));
+    return cap*std::tanh(deltaOmega*.18f);
 }
 }

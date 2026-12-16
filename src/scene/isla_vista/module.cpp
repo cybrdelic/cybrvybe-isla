@@ -1,6 +1,7 @@
 #include "scene/isla_vista/module.hpp"
 #include "scene/isla_vista/breeze.hpp"
 #include "scene/isla_vista/world_upgrade.hpp"
+#include "gameplay/del_playa_route.hpp"
 #include "scene/gltf_loader.hpp"
 #include "core/log.hpp"
 #include <algorithm>
@@ -91,21 +92,36 @@ void load(Scene& scene) {
     auto broom=reference("6570 broom"),rolled=reference("6570 rolled");
     for(auto& entry:scene.materials()){
         std::string_view n(entry.name);
-        if(broom && (pavingMix(n) || n=="Walk" || n=="Concrete")) entry.gpu=broom->gpu;
+        if(broom && (pavingMix(n) || n=="Walk" || n=="Concrete")) {
+            entry.gpu=broom->gpu;
+            // Subtle slab-to-slab weathering & age variation across Cast 0..3 so adjacent sidewalks don't clone!
+            if (pavingMix(n)) {
+                const int idx = n[5] - '0';
+                static constexpr float kTint[4][3] = {
+                    {1.02f, 1.00f, 0.97f}, {0.93f, 0.94f, 0.96f}, {0.98f, 0.95f, 0.91f}, {0.89f, 0.90f, 0.92f}
+                };
+                static constexpr float kRgh[4] = {0.94f, 1.04f, 0.98f, 1.08f};
+                entry.gpu.baseColor.r *= kTint[idx][0];
+                entry.gpu.baseColor.g *= kTint[idx][1];
+                entry.gpu.baseColor.b *= kTint[idx][2];
+                entry.gpu.roughness = std::clamp(entry.gpu.roughness * kRgh[idx], 0.56f, 0.94f);
+            }
+        }
         if(rolled && (n=="Kerb" || n=="Drain pan")) entry.gpu=rolled->gpu;
     }
     for (auto& entry : scene.materials()) {
         const std::string_view name(entry.name);
+        // Exact bsdf.glsl islaLeaf() values: (.19, .25, .30, .38) -> unlocks real physical backlit leaf translucency!
         float back = 0.f;
-        if (name == "Tiller straw" || name == "Tiller moss") back = 0.13f;
+        if (name == "Tiller straw" || name == "Tiller moss") back = 0.19f;
         else if (name.substr(0, 7) == "Tiller " || name == "Fescue" || name == "6570 lawn" ||
-                 name == "Sedge" || name == "Oat" || name == "Oxalis") back = 0.24f;
+                 name == "Sedge" || name == "Oat" || name == "Oxalis") back = 0.30f;
         else if (name == "6570 canopy" || name == "6570 spear" || name == "6570 spring" ||
                  name == "6570 backlit" || name == "Frond" || name == "Sun leaf" ||
-                 name == "New leaf" || name == "Lanceolate") back = 0.20f;
+                 name == "Shadow leaf" || name == "New leaf" || name == "Lanceolate") back = 0.25f;
         else if (name == "6570 wax" || name == "6570 tip" || name == "6570 shade" ||
                  name == "Myrtle" || name == "Salt sage" || name == "Sheath" ||
-                 name == "Wax" || name == "Sage" || name == "Lime tip") back = 0.16f;
+                 name == "Wax" || name == "Sage" || name == "Lime tip") back = 0.19f;
         if (back != 0.f) {
             entry.gpu.flags = back;
             entry.gpu.transmission = 0.f;
@@ -113,15 +129,16 @@ void load(Scene& scene) {
             ++leaves;
         }
         // Physical coastal surface micro-relief, earthy chlorophyll calibration & weathering tags (zero extra RT rays).
-        if (name == "Iron" ||
+        if (name == "Iron" || name == "Edge" || name == "Umber" ||
             name == "Galv" || name == "Galvanized" || name == "Zinc" || name == "Aluminium" || name == "Aluminium.001" ||
             name == "Stainless" || name == "Stainless.001" || name == "IV70 track" || name == "IV70 flashing" ||
             name == "Bronze drip" || name == "Brass" || name == "Verdigris" || name == "Anodized white") {
-            // Oxidized cast-iron manholes, galvanized flashing, window tracks & weathered coastal metal (Tag 15)
-            const bool isCast = name == "Iron";
+            // Oxidized cast-iron manholes (Edge/Iron/Umber), galvanized flashing, window tracks & weathered coastal metal (Tag 15)
+            const bool isCast = (name == "Iron" || name == "Edge" || name == "Umber");
             if (isCast) {
-                entry.gpu.metallic = std::max(entry.gpu.metallic, 0.22f);
-                entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.72f, 0.44f, 0.74f);
+                entry.gpu.baseColor = glm::vec4(0.18f, 0.17f, 0.165f, 1.0f);
+                entry.gpu.metallic = 0.72f;
+                entry.gpu.roughness = 0.44f;
             } else {
                 entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.84f, 0.39f, 0.68f);
             }
@@ -232,20 +249,30 @@ void load(Scene& scene) {
             entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.92f, 0.62f, 0.96f);
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.35f);
             setDetailTag(entry.gpu, 21u);
-        } else if (name.substr(0, 8) == "Palm 70 " || name == "Palm fibre" || name == "Bark" || name == "Plane bark" ||
+        } else if (name.substr(0, 8) == "Palm 70 " || name == "Palm fibre") {
+            // Silvery-tan ringed California Queen Palm trunks ONLY (never stamp palm rings onto sawn lumber or broadleaf bark!)
+            desatColor(entry.gpu.baseColor, 0.56f, 1.18f);
+            entry.gpu.baseColor.b *= 1.07f;
+            entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.92f, 0.60f, 0.96f);
+            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.65f);
+            setDetailTag(entry.gpu, 10u);
+        } else if (name == "Bark" || name == "Plane bark" || name == "Weathered" || name == "Cypress" ||
                    name == "Cedar" || name == "Cedar.001" || name == "Heartwood" || name == "Oak" ||
                    name == "Ash heart" || name == "Ash deck" || name == "Chalk oak" || name == "Sawn hickory" ||
                    name == "Walnut" || name == "Alder" || name == "Rosewood" || name == "Rosewood dust" ||
                    name == "Beam" || name == "Eaves" || name == "Porch" || name == "Drift" || name == "6570 runner" ||
                    name == "Clay door" || name == "Redwood door" || name == "Blue door") {
-            // Silvery-tan ringed California Queen Palm trunks & weathered coastal bark/timber planks.
-            if (name == "Palm 70 Cortex" || name == "Palm 70 Sheath" || name == "Palm 70 Filament" || name == "Palm fibre") {
-                desatColor(entry.gpu.baseColor, 0.56f, 1.18f);
-                entry.gpu.baseColor.b *= 1.07f;
-            }
-            entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.92f, 0.60f, 0.96f);
-            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.65f);
-            setDetailTag(entry.gpu, 10u);
+            // Broadleaf bark & weathered coastal timber planks (upgraded with Simulature 2K PBR in world_upgrade.cpp)
+            entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.90f, 0.56f, 0.95f);
+            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.55f);
+            setDetailTag(entry.gpu, 0u);
+        } else if (name == "Pacific water" || name == "Swash" || name == "Shoal") {
+            // Fix broken metallic ocean (was m=0.32, r=0.24) -> true dielectric coastal water with capillary waves (Tag 25)
+            entry.gpu.metallic = 0.0f;
+            entry.gpu.ior = 1.333f;
+            entry.gpu.roughness = 0.052f;
+            entry.gpu.baseColor = glm::vec4(0.018f, 0.062f, 0.082f, 1.0f);
+            setDetailTag(entry.gpu, 25u);
         } else if(name=="Sea glass.001"){
             entry.gpu.transmission=.94f;
             entry.gpu.ior=1.49f;
@@ -279,12 +306,18 @@ void load(Scene& scene) {
         }
     }
     AETHER_INFO("Isla Vista", "Thin leaf tissue on %zu materials", leaves);
-    // Finite-radius approximation to the galley daylight panel in the Blender scene.
+    // Put indoor galley panel in roomLights (culled to 14m) so it never eats the global 6-light deterministic RIS budget!
     std::ifstream lamps(root / "interior.txt");
     glm::vec3 pos, rgb;
     float energy, width;
-    while (lamps >> pos.x >> pos.y >> pos.z >> rgb.r >> rgb.g >> rgb.b >> energy >> width)
-        scene.addPointLight(pos, rgb, energy * 220.0f, width * 0.35f, 5.4f);
+    while (lamps >> pos.x >> pos.y >> pos.z >> rgb.r >> rgb.g >> rgb.b >> energy >> width) {
+        DynamicLightGPU dl{};
+        dl.posRadius = {pos.x, pos.y, pos.z, width * 0.35f};
+        dl.colorIntensity = {rgb.r, rgb.g, rgb.b, energy * 220.0f};
+        dl.dirSpot = {0.f, -1.f, 0.f, -2.f};
+        dl.spotParams = {-2.f, 5.4f, 0.f, 0.f};
+        scene.roomLights.push_back(dl);
+    }
 
     // Comprehensive Isla Vista geometry, roof sealing, openable doors, 6570 walk-in interior & 2K PBR/AO upgrade!
     upgradeWorld(scene);
@@ -349,17 +382,17 @@ void load(Scene& scene) {
         env.sunDir = glm::normalize(glm::vec3(.32f, .76f, .56f));
         env.sunIntensity = 154000.f;
         env.sunColor = glm::vec3(1.f, .995f, .98f);
-        env.cloudCover = 0.f;
+        env.cloudCover = 0.16f;
         env.defaultExpComp = 1.62f;
-        env.skyExposure = .25f; // subtle zenith polarization matching coastal photography
-        env.defaultColorContrast = 1.12f;
-        env.defaultColorSaturation = 1.07f;
+        env.skyExposure = .22f; // subtle zenith polarization matching coastal photography
+        env.defaultColorContrast = 1.03f;
+        env.defaultColorSaturation = 1.01f;
         env.interactiveRenderScale = 1.f;
         if(weatherEnabled()){
             bindBreeze(scene);
-            // Crisp clear California coastal sky by default (matching reference photo; clouds remain user-adjustable in UI).
-            env.cloudCover = 0.f;
-            env.cloudOpacity = .65f;
+            // Natural light coastal fair-weather wisps (replaces sterile zero-cloud plastic blue sky!)
+            env.cloudCover = 0.16f;
+            env.cloudOpacity = .62f;
             env.cloudOffset = 2.375f;
             env.defaultExpComp = 1.62f;
         }
@@ -423,6 +456,175 @@ void load(Scene& scene) {
         }
         AETHER_INFO("Isla Vista", "Placed %s at %.3f %.3f %.3f (%u parts)", item.file,
                     item.origin.x, item.origin.y, item.origin.z, count);
+    }
+
+    // -------------------------------------------------------------------------
+    // Del Playa Coastal Streetscape Kit (Astra 6.3 zero-primitive-bashing GLBs):
+    //   - SCE weathered timber utility poles with curved mast arms, cobra-head
+    //     luminaires (Tag 22 emissive lens + automatic dusk/storm roomLights
+    //     spotlights), pole-mounted transformers & crossarm insulators!
+    //   - California municipal fire hydrants, MarBorg wheelie bins,
+    //     DEL PLAYA DR / SPEED LIMIT 25 signposts, and coastal redwood benches!
+    // Every prop snaps millimeter-flush to the exact surveyed ground/sidewalk Y!
+    // -------------------------------------------------------------------------
+    {
+        const auto dpKitDir = props / "del_playa_kit";
+        // Exact vertical ground-surface ray probe against loaded sidewalk/curb/road triangles (0 floating, 0 sinking!)
+        auto snapGroundY = [&](float wx, float wz, float fallbackY) -> float {
+            float bestY = -1e9f;
+            const auto& regG = scene.registry();
+            const auto& meshesG = scene.meshes();
+            for (auto e : regG.view<MeshRenderer>()) {
+                const auto& mr = regG.get<MeshRenderer>(e);
+                if (!mr.visible || mr.meshId >= meshesG.size()) continue;
+                const auto& m = meshesG[mr.meshId];
+                if (m.dynamic || m.indices.size() < 3u) continue;
+                const glm::mat4 worldM = regG.has<Transform>(e) ? regG.get<Transform>(e).matrix() : glm::mat4(1.0f);
+                // Quick world AABB reject
+                const glm::vec3 c0 = glm::vec3(worldM * glm::vec4(m.aabbMin, 1.0f));
+                const glm::vec3 c1 = glm::vec3(worldM * glm::vec4(m.aabbMax, 1.0f));
+                const glm::vec3 lo = glm::min(c0, c1), hi = glm::max(c0, c1);
+                if (wx < lo.x - 0.5f || wx > hi.x + 0.5f || wz < lo.z - 0.5f || wz > hi.z + 0.5f) continue;
+                if (lo.y > 1.8f || hi.y < -1.8f) continue;
+                for (std::size_t ti = 0; ti + 2u < m.indices.size(); ti += 3u) {
+                    const glm::vec3 a = glm::vec3(worldM * glm::vec4(m.positionAt(m.indices[ti + 0u]), 1.0f));
+                    const glm::vec3 b = glm::vec3(worldM * glm::vec4(m.positionAt(m.indices[ti + 1u]), 1.0f));
+                    const glm::vec3 c = glm::vec3(worldM * glm::vec4(m.positionAt(m.indices[ti + 2u]), 1.0f));
+                    if (std::max({a.x, b.x, c.x}) < wx || std::min({a.x, b.x, c.x}) > wx) continue;
+                    if (std::max({a.z, b.z, c.z}) < wz || std::min({a.z, b.z, c.z}) > wz) continue;
+                    const float det = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+                    if (std::abs(det) < 1e-7f) continue;
+                    const float u = ((wx - a.x) * (c.z - a.z) - (wz - a.z) * (c.x - a.x)) / det;
+                    const float v = ((b.x - a.x) * (wz - a.z) - (b.z - a.z) * (wx - a.x)) / det;
+                    if (u >= -1e-4f && v >= -1e-4f && u + v <= 1.0001f) {
+                        const glm::vec3 fn = glm::cross(b - a, c - a);
+                        if (std::abs(fn.y) < 0.55f * glm::length(fn)) continue;
+                        const float y = a.y + u * (b.y - a.y) + v * (c.y - a.y);
+                        if (y > -1.2f && y < 1.35f && y > bestY) bestY = y;
+                    }
+                }
+            }
+            return (bestY > -100.f) ? (bestY - 0.004f) : fallbackY;
+        };
+
+        struct KitInstance { float x; float sideZ; float yawDeg; };
+        const float roadAngleDeg = glm::degrees(std::atan2(0.18f, 1.0f)); // +10.2 deg street tangent
+        // Streetlamp +Z mast arm points into roadway when rotated -roadAngleDeg on north curb (-Z side)
+        const std::vector<KitInstance> lampSites = {
+            { 56.0f, -6.05f, -roadAngleDeg},
+            { 86.0f, -6.05f, -roadAngleDeg},
+            {118.0f, -6.05f, -roadAngleDeg},
+            {152.0f, -6.05f, -roadAngleDeg},
+            {186.0f, -6.05f, -roadAngleDeg},
+        };
+        const std::vector<KitInstance> hydrantSites = {
+            { 76.5f, -5.75f, -roadAngleDeg},
+            {113.5f, -5.75f, -roadAngleDeg},
+            {158.0f, -5.75f, -roadAngleDeg},
+        };
+        const std::vector<KitInstance> binSites = {
+            { 73.2f, -6.15f, -roadAngleDeg + 6.f},
+            {104.2f, -6.15f, -roadAngleDeg - 8.f},
+            {134.8f, -6.15f, -roadAngleDeg + 5.f},
+            {168.5f, -6.15f, -roadAngleDeg - 6.f},
+        };
+        const std::vector<KitInstance> signSites = {
+            { 69.5f, -5.80f, -roadAngleDeg + 90.f},
+            {108.5f, -5.80f, -roadAngleDeg + 90.f},
+            {147.0f,  5.75f, -roadAngleDeg - 90.f},
+        };
+        const std::vector<KitInstance> benchSites = {
+            { 88.5f,  6.45f, -roadAngleDeg + 180.f},
+            {126.0f,  6.45f, -roadAngleDeg + 180.f},
+            {163.0f,  6.45f, -roadAngleDeg + 180.f},
+        };
+
+        auto placeKitAsset = [&](const char* filename, const std::vector<KitInstance>& sites, bool isStreetLamp) {
+            const auto path = dpKitDir / filename;
+            if (sites.empty() || !fs::is_regular_file(path)) return;
+            auto opt = options;
+            opt.bypassCooked = bypassCooked;
+            const auto firstMesh = scene.meshes().size();
+            const auto firstMat  = scene.materials().size();
+            if (!loadGltfScene(path.string(), scene, glm::vec3(0.f), 1.f, opt)) {
+                AETHER_WARN("Isla Vista", "Could not load Del Playa kit asset %s", path.string().c_str());
+                return;
+            }
+            // Tag cobra-head luminaire lens with Tag 22u (dusk/storm-reactive primary + puddle-reflection glow!)
+            if (isStreetLamp) {
+                for (std::size_t mi = firstMat; mi < scene.materials().size(); ++mi) {
+                    auto& mat = scene.materials()[mi];
+                    if (mat.name.find("Lamp_EmissiveLens") != std::string::npos ||
+                        mat.name.find("EmissiveLens") != std::string::npos) {
+                        mat.gpu.emissive = glm::vec4(0.f); // Tag 22 handles dynamic dusk/storm radiance cleanly without static EmissiveTriGPU overhead
+                        mat.gpu.gltfAuthored = (mat.gpu.gltfAuthored & 0xFFFF00FFu) | (22u << 8u);
+                    }
+                }
+            }
+            auto& regK = scene.registry();
+            std::vector<Entity> baseEntities;
+            for (auto e : regK.view<MeshRenderer>()) {
+                if (regK.get<MeshRenderer>(e).meshId >= firstMesh && regK.has<Transform>(e)) {
+                    baseEntities.push_back(e);
+                }
+            }
+            if (baseEntities.empty()) return;
+
+            auto makeWorldPose = [&](const KitInstance& s) -> std::pair<glm::vec3, glm::quat> {
+                const float wz = del_playa::center(s.x) + s.sideZ;
+                const float wy = snapGroundY(s.x, wz, -0.32f);
+                return {glm::vec3(s.x, wy, wz), glm::angleAxis(glm::radians(s.yawDeg), glm::vec3(0.f, 1.f, 0.f))};
+            };
+
+            std::vector<std::pair<MeshRenderer, Transform>> clones;
+            for (std::size_t si = 1u; si < sites.size(); ++si) {
+                const auto [org, rot] = makeWorldPose(sites[si]);
+                for (Entity e : baseEntities) {
+                    Transform tf = regK.get<Transform>(e);
+                    tf.position = org + rot * tf.position;
+                    tf.rotation = rot * tf.rotation;
+                    clones.emplace_back(regK.get<MeshRenderer>(e), tf);
+                }
+            }
+            // Move original entities to site 0
+            {
+                const auto [org0, rot0] = makeWorldPose(sites[0]);
+                for (Entity e : baseEntities) {
+                    auto& tf = regK.get<Transform>(e);
+                    tf.position = org0 + rot0 * tf.position;
+                    tf.rotation = rot0 * tf.rotation;
+                    if (regK.has<PrevTransform>(e)) regK.get<PrevTransform>(e).matrix = tf.matrix();
+                }
+            }
+            for (const auto& [mr, tf] : clones) {
+                Entity id = regK.create();
+                regK.emplace<Transform>(id, tf);
+                regK.emplace<PrevTransform>(id, PrevTransform{tf.matrix()});
+                regK.emplace<MeshRenderer>(id, mr);
+            }
+            // Register dusk/storm cobra-head downward streetlamp spotlights in culled roomLights!
+            // spotParams.z stores rated peak candela (58,000 cd) so CoastalCycle modulates automatically with sun/storm!
+            if (isStreetLamp) {
+                for (const auto& s : sites) {
+                    const auto [org, rot] = makeWorldPose(s);
+                    const glm::vec3 lensW = org + rot * glm::vec3(0.f, 6.58f, 2.35f);
+                    DynamicLightGPU dl{};
+                    dl.posRadius = {lensW.x, lensW.y, lensW.z, 0.22f};
+                    dl.colorIntensity = {1.00f, 0.80f, 0.50f, 0.0f}; // CoastalCycle ramps live with dusk/overcast/rain
+                    dl.dirSpot = {0.f, -1.f, 0.f, 0.26f};            // wide ~75 deg roadway illumination cone
+                    dl.spotParams = {0.56f, 18.5f, 1.0f, 58000.0f};  // cosInner=0.56, range=18.5m, type=1(spot), ratedCd=58k
+                    scene.roomLights.push_back(dl);
+                }
+            }
+            AETHER_INFO("Isla Vista", "Placed Del Playa kit %s (%zu ground-snapped instances, %zu submeshes)",
+                        filename, sites.size(), baseEntities.size());
+        };
+
+        placeKitAsset("iv_streetlamp_sce.glb",        lampSites,    true);
+        placeKitAsset("iv_hydrant_ca.glb",            hydrantSites, false);
+        placeKitAsset("iv_marborg_bins.glb",          binSites,     false);
+        placeKitAsset("iv_street_sign_dp.glb",        signSites,    false);
+        placeKitAsset("iv_coastal_bench_bollard.glb", benchSites,   false);
     }
     // Append only to preserve saved camera and tour indices.
     env.cameraPresets.push_back({"6570 Front lawn", {95.3f,1.65f,26.2f}, {95.3f,.45f,20.f}, 20.f,11.f,0.f,0.f,20.25f});

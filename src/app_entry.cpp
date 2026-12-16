@@ -2704,6 +2704,20 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             AETHER_INFO("Live", "Captured current view at %.4f %.4f %.4f", camera.position.x, camera.position.y, camera.position.z);
         }
         ++interactiveFramesRendered;
+        if (static const char* seqDir = std::getenv("CYBR_VIDEO_SEQ_DIR"); seqDir && seqDir[0] != '\0') {
+            static const u32 seqStart = std::getenv("CYBR_VIDEO_START")
+                ? static_cast<u32>(std::max(1, std::atoi(std::getenv("CYBR_VIDEO_START")))) : 24u;
+            static const u32 seqStep = std::getenv("CYBR_VIDEO_STEP")
+                ? static_cast<u32>(std::max(1, std::atoi(std::getenv("CYBR_VIDEO_STEP")))) : 1u;
+            if (interactiveFramesRendered >= seqStart && ((interactiveFramesRendered - seqStart) % seqStep) == 0u) {
+                char fname[32];
+                std::snprintf(fname, sizeof(fname), "f_%05u.png", interactiveFramesRendered);
+                const auto seqPath = std::filesystem::path(seqDir) / fname;
+                std::error_code ec;
+                std::filesystem::create_directories(seqPath.parent_path(), ec);
+                renderer.captureOutputPNG(seqPath.string());
+            }
+        }
         if (temporalStudy && interactiveFramesRendered>=81 && interactiveFramesRendered<=96) {
             const auto dir=std::filesystem::path(captureOnExitPath).parent_path();
             renderer.captureOutputPNG((dir/("sample-"+std::to_string(interactiveFramesRendered)+".png")).string());

@@ -21,9 +21,9 @@ layout(set = 1, binding = 17, rgba32f) uniform writeonly image2D uSpecRaw;
 
 #include "coastal_surface.glsl"
 
-// The first 24 records belong exclusively to fire. See TireTraces.
+// The first 24 records belong exclusively to fire. See TireTraces (batches=16, capacity=256, start=17, words=369).
 float rubberCoverage(vec3 p) {
-    if(particleEmitters.length()<185) return 0.;
+    if(particleEmitters.length()<393) return 0.;
     vec4 info=particleEmitters[MAX_PARTICLE_EMITTERS].params;
     int count=int(info.y);
     float coverage=0.0;
@@ -31,14 +31,14 @@ float rubberCoverage(vec3 p) {
         ParticleEmitterGPU box=particleEmitters[MAX_PARTICLE_EMITTERS+1u+uint(i/16)];
         if(any(lessThan(p,box.posRadius.xyz)) || any(greaterThan(p,box.colorPower.xyz))) continue;
         for(int j=i;j<min(i+16,count);++j) {
-            ParticleEmitterGPU line=particleEmitters[MAX_PARTICLE_EMITTERS+9u+uint(j)];
+            ParticleEmitterGPU line=particleEmitters[MAX_PARTICLE_EMITTERS+17u+uint(j)];
             vec3 a=p-line.posRadius.xyz, v=line.colorPower.xyz-line.posRadius.xyz;
             vec3 q=a-v*clamp(dot(a.xz,v.xz)/max(dot(v.xz,v.xz),.0001),0.,1.);
-            if(abs(q.y)>.045) continue;
+            if(abs(q.y)>.050) continue;
             float u=length(q.xz)/line.posRadius.w;
-            float tread=.84+.16*cos(20.*u);
-            float fade=1.-smoothstep(21.,32.,info.x-line.params.x);
-            coverage=max(coverage,(1.-smoothstep(.68,1.,u))*tread*fade*line.colorPower.w);
+            float tread=.80+.20*cos(22.*u);
+            float fade=1.-smoothstep(34.,48.,info.x-line.params.x);
+            coverage=max(coverage,(1.-smoothstep(.64,1.,u))*tread*fade*line.colorPower.w);
         }
     }
     return coverage;

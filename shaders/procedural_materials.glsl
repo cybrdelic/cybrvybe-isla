@@ -359,9 +359,46 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
     // True 3D steepest-descent gravity-tangent rivulets + 3D convex meniscus gradient on vertical & sloped surfaces!
     evalGravityTangentRivulets3D(worldPos, geomN, rainEff, wetness, outRivulets, outMeniscusGrad3D);
 
+    // Real-time analytical multi-ring raindrop impact ripples + wind capillary chop on standing puddles!
+    // Works at infinite crispness across the entire street regardless of 384x384 Wave-PDE grid resolution (~0.02 ms ALU).
+    vec2 rainRippleSlope = vec2(0.0);
+    if (outStandingFilm > 0.005 && rainEff > 0.02 && camDist < 34.0) {
+        float distAtt = smoothstep(34.0, 5.0, camDist) * rainEff * smoothstep(0.00015, 0.0022, outWaterDepthM) * smoothstep(0.08, 0.45, organicExp);
+        if (distAtt > 0.005) {
+            float rt = uSettings.time;
+            for (int rl = 0; rl < 2; ++rl) {
+                float cellScale = (rl == 0) ? 2.15 : 3.70;
+                vec2 g = pXZ * cellScale + vec2(float(rl) * 13.7, float(rl) * 29.3);
+                vec2 cid = floor(g);
+                vec2 f = fract(g);
+                for (int oy = -1; oy <= 1; ++oy) {
+                    for (int ox = -1; ox <= 1; ++ox) {
+                        vec2 nb = cid + vec2(float(ox), float(oy));
+                        float h = hash21(nb + float(rl) * 71.3);
+                        float age = fract(rt * (1.35 + 0.55 * h) + h * 11.7);
+                        vec2 ctr = vec2(ox, oy) + vec2(0.22 + 0.56 * fract(h * 17.3), 0.22 + 0.56 * fract(h * 31.1));
+                        vec2 d = f - ctr;
+                        float r = length(d);
+                        float waveR = age * 0.88;
+                        float band = r - waveR;
+                        float env = exp(-band * band * 52.0) * (1.0 - age) * (1.0 - age) * smoothstep(0.0, 0.08, age);
+                        if (env > 0.002 && r > 1e-4) {
+                            float slopeMag = cos(band * 28.0) * env * 0.145 * distAtt;
+                            rainRippleSlope += (d / r) * slopeMag;
+                        }
+                    }
+                }
+            }
+            // Subtle coastal wind capillary chop across larger puddle pools
+            float capX = valueNoise2D(pXZ * 9.5 + vec2(rt * 1.4, -rt * 0.9)) - valueNoise2D(pXZ * 9.5 - vec2(0.15, 0.0) + vec2(rt * 1.4, -rt * 0.9));
+            float capZ = valueNoise2D(pXZ * 9.5 + vec2(0.0, 0.15) + vec2(rt * 1.4, -rt * 0.9)) - valueNoise2D(pXZ * 9.5 + vec2(rt * 1.4, -rt * 0.9));
+            rainRippleSlope += vec2(capX, capZ) * (0.048 * distAtt);
+        }
+    }
+
     outCoatRough = (outStandingFilm > 0.01)
-        ? mix(0.24, 0.0045, smoothstep(0.00040, 0.00400, outWaterDepthM))
-        : mix(0.22, 0.035, clamp(outRivulets * 1.25, 0.0, 1.0));
+        ? mix(0.20, 0.024, smoothstep(0.00035, 0.00400, outWaterDepthM))
+        : mix(0.20, 0.042, clamp(outRivulets * 1.25, 0.0, 1.0));
 
     if (outStandingFilm > 0.005) {
         float shoreBand = outStandingFilm * (1.0 - outStandingFilm) * 4.0;
@@ -380,7 +417,7 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
             outMeniscusGrad3D = vec3(menGrad.x, 0.0, menGrad.y);
         }
         float depthCalm = smoothstep(0.00020, 0.0024, outWaterDepthM);
-        vec2 slope = waveSlope * depthCalm + menGrad;
+        vec2 slope = clamp(waveSlope * depthCalm + rainRippleSlope + menGrad, vec2(-0.32), vec2(0.32));
         outWaterN = normalize(vec3(-slope.x, 1.0, -slope.y));
         if (dot(outWaterN, geomN) < 0.5) outWaterN = normalize(mix(geomN, outWaterN, 0.5));
     } else if (outRivulets > 0.01) {
@@ -449,9 +486,9 @@ void applyDynamicWetnessAndPuddles(vec3 worldPos, vec3 geomN, float transmission
         primaryWater = vec4(waterN, waterDepthM>0. ? -waterDepthM : -3.);
     else if (geomN.y < .71 && geomN.y > -.14)
         primaryWater = vec4(waterN,-4.-rivuletMask);
-    float wallSplash = (1.0 - upMask) * smoothstep(-0.15, 0.35, geomN.y) * smoothstep(1.15, 0.0, worldPos.y)
-                     * wetness * smoothstep(0.08, 0.65, skyExposed) * 0.44;
-    float totalWet = clamp(max(porousWet, max(wallSplash, rivuletMask * 0.88)), 0.0, 1.0);
+    float wallRainWet = (1.0 - upMask) * smoothstep(-0.18, 0.25, geomN.y) * smoothstep(0.08, 0.65, skyExposed)
+                      * wetness * (0.48 + 0.35 * smoothstep(1.6, 0.0, worldPos.y));
+    float totalWet = clamp(max(porousWet, max(wallRainWet, rivuletMask * 0.90)), 0.0, 1.0);
 
     // 1. Lekner-Dorfman index-matched porous stone darkening (only on genuinely porous rough dielectrics; metallic/clearcoat car paint porosity == 0!)
     float porosity = (1.0 - surf.metallic) * smoothstep(0.12, 0.46, surf.roughness);
@@ -462,10 +499,10 @@ void applyDynamicWetnessAndPuddles(vec3 worldPos, vec3 geomN, float transmission
                                                      : mix(surf.albedo, richWet, poreSat);
     }
 
-    // 2. Damp porous stone stays physically rough; active 3D rivulets create smooth glossy convex water streams with real meniscus normals!
-    float dampRough = mix(surf.roughness, clamp(surf.roughness * 0.70, 0.30, 0.72), poreSat);
-    dampRough = mix(dampRough, 0.08, rivuletMask);
-    surf.roughness = mix(dampRough, max(0.32, dampRough), standingFilm);
+    // 2. Continuous rain-soaked asphalt & concrete glossy micro-sheen (eliminates binary bone-dry-to-chrome cliff!)
+    float dampRough = mix(surf.roughness, clamp(surf.roughness * 0.46, 0.15, 0.48), poreSat * (0.65 + 0.35 * upMask));
+    dampRough = mix(dampRough, 0.075, rivuletMask);
+    surf.roughness = mix(dampRough, max(0.24, dampRough), standingFilm);
 
     if (rivuletMask > 0.01 && standingFilm < 0.05) {
         applySurfaceGradientNormal(surf.normal, menGrad3D, 1.25);

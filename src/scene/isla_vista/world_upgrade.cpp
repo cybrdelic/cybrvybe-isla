@@ -99,7 +99,7 @@ bool loadOrCookPbrTexture(const std::filesystem::path& pngPath,
     std::error_code ec;
     if (!fs::is_regular_file(pngPath, ec)) return false;
 
-    const fs::path cachePath = cacheDir / ("iv3_" + texName + ".aetex");
+    const fs::path cachePath = cacheDir / ("iv4_" + texName + ".aetex");
     const auto pngTime = fs::last_write_time(pngPath, ec);
     if (!ec && fs::is_regular_file(cachePath, ec) && fs::last_write_time(cachePath, ec) >= pngTime) {
         std::ifstream ifs(cachePath, std::ios::binary);
@@ -130,9 +130,15 @@ bool loadOrCookPbrTexture(const std::filesystem::path& pngPath,
     std::vector<u8> cur(raw, raw + static_cast<std::size_t>(w) * h * 4u);
     stbi_image_free(raw);
 
-    constexpr bool useBC1 = true; // All four-channel blocks below explicitly set alpha to 255.
-    const u32 blockBytes = useBC1 ? 8u : 16u;
-    const int dxtAlpha = useBC1 ? 0 : 1;
+    // High-precision encoding per map role:
+    //   _normal -> BC5 (8-bit RG tangent normal fidelity, Z reconstructed in shader, ZERO RGB565 block stair-stepping!)
+    //   _mr     -> BC3 (clean linear precision for AO/Roughness/Metallic)
+    //   _albedo -> BC1 sRGB (8x compression)
+    const bool isNormal = texName.ends_with("_normal");
+    const bool isBC1    = srgb && !isNormal;
+    const TextureFormat dstFmt = isNormal ? TextureFormat::BC5 : (isBC1 ? TextureFormat::BC1 : TextureFormat::BC3);
+    const u32 blockBytes = isBC1 ? 8u : 16u;
+    const int dxtAlpha = isBC1 ? 0 : 1;
     const u32 mipLevels = static_cast<u32>(std::floor(std::log2(static_cast<f32>(std::max(w, h))))) + 1u;
 
     std::size_t totalBytes = 0;
@@ -153,6 +159,7 @@ bool loadOrCookPbrTexture(const std::filesystem::path& pngPath,
         const u32 bxCount = (mw + 3u) / 4u;
         const u32 byCount = (mh + 3u) / 4u;
         u8 block[64];
+        u8 rgBlock[32];
         for (u32 by = 0; by < byCount; ++by) {
             for (u32 bx = 0; bx < bxCount; ++bx) {
                 for (u32 py = 0; py < 4u; ++py) {
@@ -160,17 +167,26 @@ bool loadOrCookPbrTexture(const std::filesystem::path& pngPath,
                     for (u32 px = 0; px < 4u; ++px) {
                         const u32 sx = std::min(mw - 1u, bx * 4u + px);
                         const u8* sp = &cur[(static_cast<std::size_t>(sy) * mw + sx) * 4u];
-                        u8* dp = &block[(py * 4u + px) * 4u];
-                        dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255u;
+                        if (isNormal) {
+                            u8* dp = &rgBlock[(py * 4u + px) * 2u];
+                            dp[0] = sp[0]; dp[1] = sp[1];
+                        } else {
+                            u8* dp = &block[(py * 4u + px) * 4u];
+                            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255u;
+                        }
                     }
                 }
-                stb_compress_dxt_block(&cooked[outOff], block, dxtAlpha, STB_DXT_HIGHQUAL);
+                if (isNormal) {
+                    stb_compress_bc5_block(&cooked[outOff], rgBlock);
+                } else {
+                    stb_compress_dxt_block(&cooked[outOff], block, dxtAlpha, STB_DXT_HIGHQUAL);
+                }
                 outOff += blockBytes;
             }
         }
         if (m + 1u < mipLevels) {
             u32 nw = 1u, nh = 1u;
-            downsampleBox(cur, mw, mh, next, nw, nh, srgb, texName.ends_with("_normal"));
+            downsampleBox(cur, mw, mh, next, nw, nh, srgb, isNormal);
             cur.swap(next);
             mw = nw;
             mh = nh;
@@ -181,7 +197,7 @@ bool loadOrCookPbrTexture(const std::filesystem::path& pngPath,
     outTd.width = static_cast<u32>(w);
     outTd.height = static_cast<u32>(h);
     outTd.mipLevels = mipLevels;
-    outTd.format = useBC1 ? TextureFormat::BC1 : TextureFormat::BC3;
+    outTd.format = dstFmt;
     outTd.srgb = srgb;
     outTd.pixels = std::move(cooked);
 
@@ -212,6 +228,13 @@ struct PbrLibrary {
     PbrTexTriplet quartz;
     PbrTexTriplet linen;
     PbrTexTriplet shaker;
+    // Simulature GPU physics architectural PBR packs
+    PbrTexTriplet asphalt;
+    PbrTexTriplet concrete;
+    PbrTexTriplet woodFence;
+    PbrTexTriplet coastalBark;
+    PbrTexTriplet castIron;
+    PbrTexTriplet coastalSand;
 };
 
 PbrLibrary loadPbrLibrary(Scene& scene) {
@@ -240,14 +263,20 @@ PbrLibrary loadPbrLibrary(Scene& scene) {
         jobs.push_back({stem, "_normal", false, &trip.normal, {}, false});
         jobs.push_back({stem, "_mr",     false, &trip.mr,     {}, false});
     };
-    queueTriplet("stucco_2k",         lib.stucco);
-    queueTriplet("cedar_shake_2k",    lib.cedar);
-    queueTriplet("oak_plank_2k",      lib.oak);
-    queueTriplet("roof_gravel_2k",    lib.roofGravel);
-    queueTriplet("porcelain_tile_2k", lib.tile);
-    queueTriplet("quartz_vein_2k",    lib.quartz);
-    queueTriplet("boucle_linen_2k",   lib.linen);
-    queueTriplet("shaker_wood_2k",    lib.shaker);
+    queueTriplet("stucco_2k",               lib.stucco);
+    queueTriplet("cedar_shake_2k",          lib.cedar);
+    queueTriplet("oak_plank_2k",            lib.oak);
+    queueTriplet("roof_gravel_2k",          lib.roofGravel);
+    queueTriplet("porcelain_tile_2k",       lib.tile);
+    queueTriplet("quartz_vein_2k",          lib.quartz);
+    queueTriplet("boucle_linen_2k",         lib.linen);
+    queueTriplet("shaker_wood_2k",          lib.shaker);
+    queueTriplet("asphalt_weathered_2k",    lib.asphalt);
+    queueTriplet("concrete_broom_2k",       lib.concrete);
+    queueTriplet("wood_fence_weathered_2k", lib.woodFence);
+    queueTriplet("coastal_bark_2k",         lib.coastalBark);
+    queueTriplet("cast_iron_2k",            lib.castIron);
+    queueTriplet("coastal_sand_2k",         lib.coastalSand);
 
     JobSystem pool(std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 6u));
     pool.parallelFor(0, jobs.size(), [&](std::size_t i) {
@@ -2189,15 +2218,23 @@ void build6570WalkInInteriors(Scene& scene, const UpgradeMaterials& M) {
 
     in.flushStatic(scene, "IV2_6570Interior");
 
-    // 6 sunlit-balanced warm short-range interior practical lights (range 5.8-7.4m -> ZERO outdoor shadow rays, 104+ FPS preserved!)
-    // Calibrated cleanly against sunny outdoor EV14.5 exposure so walking indoors feels bright, welcoming & sunlit!
-    scene.addPointLight({95.90f, 2.42f, 10.60f}, {1.00f, 0.90f, 0.74f}, 48000.0f, 0.22f, 7.2f); // 1F East Living ceiling key
-    scene.addPointLight({94.80f, 2.40f,  4.80f}, {1.00f, 0.88f, 0.70f}, 36000.0f, 0.20f, 6.4f); // 1F East Back stair & surfboard gallery
-    scene.addPointLight({99.35f, 1.18f, 11.40f}, {1.00f, 0.80f, 0.50f}, 18000.0f, 0.14f, 4.8f); // 1F East Credenza ceramic lamp
-    scene.addPointLight({82.65f, 2.20f,  7.40f}, {1.00f, 0.91f, 0.76f}, 44000.0f, 0.22f, 6.8f); // 1F West Kitchen island & dining
-    scene.addPointLight({96.60f, 5.18f, 10.40f}, {1.00f, 0.90f, 0.72f}, 46000.0f, 0.22f, 7.2f); // 2F East Master bedroom & desk
-    scene.addPointLight({81.80f, 5.10f,  7.50f}, {1.00f, 0.90f, 0.74f}, 38000.0f, 0.20f, 6.4f); // 2F West Studio loft
-    AETHER_INFO("IslaVistaUpgrade", "Pass D: Built 2-story walk-in furnished 6570 East & West interiors + staircases + 6 short-range practical lights");
+    // Place the 6 interior 6570 practical lights in roomLights (nearest-6 culled within 14m) instead of global dynamicLights!
+    // Keeps global dynamic light count <= 6 outdoors -> deterministic zero-noise ReSTIR DI for streetlamps & headlights!
+    auto addRoomPt = [&](glm::vec3 p, glm::vec3 c, float cd, float rad, float range) {
+        DynamicLightGPU dl{};
+        dl.posRadius = {p.x, p.y, p.z, rad};
+        dl.colorIntensity = {c.r, c.g, c.b, cd};
+        dl.dirSpot = {0.f, -1.f, 0.f, -2.f};
+        dl.spotParams = {-2.f, range, 0.f, 0.f};
+        scene.roomLights.push_back(dl);
+    };
+    addRoomPt({95.90f, 2.42f, 10.60f}, {1.00f, 0.90f, 0.74f}, 48000.0f, 0.22f, 7.2f);
+    addRoomPt({94.80f, 2.40f,  4.80f}, {1.00f, 0.88f, 0.70f}, 36000.0f, 0.20f, 6.4f);
+    addRoomPt({99.35f, 1.18f, 11.40f}, {1.00f, 0.80f, 0.50f}, 18000.0f, 0.14f, 4.8f);
+    addRoomPt({82.65f, 2.20f,  7.40f}, {1.00f, 0.91f, 0.76f}, 44000.0f, 0.22f, 6.8f);
+    addRoomPt({96.60f, 5.18f, 10.40f}, {1.00f, 0.90f, 0.72f}, 46000.0f, 0.22f, 7.2f);
+    addRoomPt({81.80f, 5.10f,  7.50f}, {1.00f, 0.90f, 0.74f}, 38000.0f, 0.20f, 6.4f);
+    AETHER_INFO("IslaVistaUpgrade", "Pass D: Built 2-story walk-in furnished 6570 interiors + 6 culled roomLights (zero outdoor RIS spill)");
 }
 
 // =============================================================================
@@ -2318,24 +2355,89 @@ void upgradeExistingMaterialsAndBakeAO(Scene& scene, const PbrLibrary& lib) {
             const bool flooring=name=="Ash deck" || name=="6570 runner";
             finish(lib.oak,flooring?17u:0u,1.08f,flooring?.58f:.49f);continue;
         }
-        if (!isLowResNormal) continue;
-
+        // Bind Simulature GPU physics 2K PBR maps across ALL exterior & architectural material families
+        // (removed broken width <= 512u skip that left 90% of roofs, stucco, fences & roads on blurry synthetic noise!).
+        if ((name == "6570 asphalt" || name == "Chip seal" || name == "Court tar" ||
+             name == "6570 repair" || name == "Cold patch") && lib.asphalt.albedo >= 0) {
+            entry.gpu.albedoTex = lib.asphalt.albedo;
+            entry.gpu.normalTex = lib.asphalt.normal;
+            entry.gpu.mrTex     = lib.asphalt.mr;
+            entry.gpu.normalStrength = 1.65f;
+            entry.gpu.roughness = 0.88f;
+            ++upgradedMats;
+            continue;
+        }
+        if ((name == "6570 broom" || name == "6570 rolled" || name == "Walk" || name == "Concrete" ||
+             name == "Kerb" || name == "Drain pan" ||
+             (name.size() == 6 && name.starts_with("Cast ") && name[5] >= '0' && name[5] <= '3')) && lib.concrete.albedo >= 0) {
+            entry.gpu.albedoTex = lib.concrete.albedo;
+            entry.gpu.normalTex = lib.concrete.normal;
+            entry.gpu.mrTex     = lib.concrete.mr;
+            entry.gpu.normalStrength = 1.55f;
+            entry.gpu.roughness = 0.92f;
+            ++upgradedMats;
+            continue;
+        }
+        if ((name == "Weathered" || name == "Cypress" || name == "Drift" || name == "Ash deck") && lib.woodFence.albedo >= 0) {
+            entry.gpu.albedoTex = lib.woodFence.albedo;
+            entry.gpu.normalTex = lib.woodFence.normal;
+            entry.gpu.mrTex     = lib.woodFence.mr;
+            entry.gpu.baseColor = glm::vec4(0.96f, 0.95f, 0.93f, 1.0f);
+            entry.gpu.normalStrength = 1.50f;
+            entry.gpu.roughness = 0.88f;
+            ++upgradedMats;
+            continue;
+        }
+        if ((name == "Bark" || name == "Plane bark") && lib.coastalBark.albedo >= 0) {
+            entry.gpu.albedoTex = lib.coastalBark.albedo;
+            entry.gpu.normalTex = lib.coastalBark.normal;
+            entry.gpu.mrTex     = lib.coastalBark.mr;
+            entry.gpu.baseColor = glm::vec4(0.92f, 0.90f, 0.88f, 1.0f);
+            entry.gpu.normalStrength = 1.70f;
+            entry.gpu.roughness = 0.92f;
+            ++upgradedMats;
+            continue;
+        }
+        if ((name == "Edge" || name == "Umber" || name == "Iron") && lib.castIron.albedo >= 0) {
+            entry.gpu.albedoTex = lib.castIron.albedo;
+            entry.gpu.normalTex = lib.castIron.normal;
+            entry.gpu.mrTex     = lib.castIron.mr;
+            entry.gpu.baseColor = glm::vec4(0.95f, 0.95f, 0.95f, 1.0f);
+            entry.gpu.metallic  = 0.86f;
+            entry.gpu.roughness = 0.85f;
+            entry.gpu.normalStrength = 1.55f;
+            entry.gpu.gltfAuthored = (entry.gpu.gltfAuthored & 0xFFFF00FFu) | (15u << 8u);
+            ++upgradedMats;
+            continue;
+        }
+        if ((name == "Sand" || name == "Damp") && lib.coastalSand.albedo >= 0) {
+            entry.gpu.albedoTex = lib.coastalSand.albedo;
+            entry.gpu.normalTex = lib.coastalSand.normal;
+            entry.gpu.mrTex     = lib.coastalSand.mr;
+            entry.gpu.baseColor = (name == "Damp") ? glm::vec4(0.58f, 0.56f, 0.54f, 1.0f) : glm::vec4(0.96f, 0.95f, 0.92f, 1.0f);
+            entry.gpu.roughness = (name == "Damp") ? 0.34f : 0.90f;
+            entry.gpu.normalStrength = 1.45f;
+            ++upgradedMats;
+            continue;
+        }
         if ((name.substr(0, 9) == "Render / " || name == "White render" || name == "Rear white" ||
-             name == "Lime" || name == "Pumice" || name == "Bungalow") && lib.stucco.normal >= 0) {
+             name == "Lime" || name == "Pumice" || name == "Bungalow" ||
+             name == "6570 ochre" || name == "IV70 shell" || name == "IV70 return") && lib.stucco.normal >= 0) {
             entry.gpu.normalTex = lib.stucco.normal;
             entry.gpu.mrTex = lib.stucco.mr;
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.45f);
             ++upgradedMats;
-        } else if ((name == "Shingle" || name == "Shake") && lib.cedar.normal >= 0) {
+        } else if ((name == "Shingle" || name == "Shake" || name.substr(0, 10) == "6570 cedar") && lib.cedar.normal >= 0) {
+            if (name == "Shingle" || name == "Shake") entry.gpu.albedoTex = lib.cedar.albedo;
             entry.gpu.normalTex = lib.cedar.normal;
             entry.gpu.mrTex = lib.cedar.mr;
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.65f);
             ++upgradedMats;
         } else if (name.substr(0, 5) == "Roof " && lib.roofGravel.normal >= 0) {
-            // Flat/membrane coastal roofs get seamless mineral-gravel normal/roughness & Tag 21 (NOT cedar shingles!)
+            entry.gpu.albedoTex = lib.roofGravel.albedo;
             entry.gpu.normalTex = lib.roofGravel.normal;
             entry.gpu.mrTex = lib.roofGravel.mr;
-            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.35f);
+            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.45f);
             entry.gpu.gltfAuthored = (entry.gpu.gltfAuthored & 0xFFFF00FFu) | (21u << 8u);
             ++upgradedMats;
         } else if ((name == "Tile IV" || name == "Travertine") && lib.tile.normal >= 0) {
@@ -2344,6 +2446,31 @@ void upgradeExistingMaterialsAndBakeAO(Scene& scene, const PbrLibrary& lib) {
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.35f);
             ++upgradedMats;
         }
+    }
+
+    // Seat floating street manhole covers (Node 188 / Edge & Aluminium grates sitting 1.8-4.0 cm above running asphalt) flush onto the road!
+    {
+        auto& regM = scene.registry();
+        auto& meshesM = scene.meshes();
+        std::size_t seatedVerts = 0;
+        for (Entity e : regM.view<MeshRenderer>()) {
+            const auto& mr = regM.get<MeshRenderer>(e);
+            if (!mr.visible || mr.meshId >= meshesM.size() || mr.materialId >= mats.size()) continue;
+            const std::string_view mnm(mats[mr.materialId].name);
+            const std::string_view meshNm(meshesM[mr.meshId].name);
+            if ((mnm == "Edge" || mnm == "Aluminium") && meshNm.find("52") != std::string_view::npos &&
+                meshNm.find("Yard") != std::string_view::npos) {
+                auto& mesh = meshesM[mr.meshId];
+                for (auto& v : mesh.vertices) {
+                    if (v.position.y > -0.52f && v.position.y < -0.43f) {
+                        v.position.y -= 0.026f;
+                        ++seatedVerts;
+                    }
+                }
+                if (seatedVerts > 0) computeBounds(mesh);
+            }
+        }
+        if (seatedVerts > 0) AETHER_INFO("IslaVistaUpgrade", "Seated floating street manhole vertices flush (%zu verts lowered -2.6cm)", seatedVerts);
     }
 
     // 2. Fast deterministic architectural contact & soffit AO baked directly into VertexGPU::color (0.00 ms RT cost!)

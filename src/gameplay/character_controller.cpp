@@ -2865,6 +2865,15 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                         viewWepM[3]+=glm::vec4(camFwdW*gap,0);
                         if(k<5) weapon_rig::clampWeaponToDualArmReach(viewWepM,rG1P,rSh1P,isReloading?nullptr:&lG1P,isReloading?nullptr:&lSh1P,m_charAnthro,.010f,.010f);
                     }
+                    // Lock 1P ADS optic reticle cleanly onto camera optical axis even at steep up/down pitch!
+                    if (adsU > 0.55f && !isReloading) {
+                        const glm::vec3 retW = glm::vec3(viewWepM * glm::vec4(wm.opticReticleLocal(), 1.0f));
+                        const glm::vec3 rel = retW - camera->position;
+                        const f32 zAlong = std::max(0.08f, glm::dot(rel, camFwdW));
+                        const glm::vec3 offAxis = rel - camFwdW * zAlong;
+                        const f32 lockW = smooth01(0.55f, 0.92f, adsU);
+                        viewWepM[3] -= glm::vec4(offAxis * lockW, 0.0f);
+                    }
                 }
 
                 glm::mat4 magM = viewWepM;
@@ -3803,12 +3812,12 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 if (bestHit.hit) {
                     fx.m_impactPos      = bestHit.point + bestHit.normal * 0.008f;
                     fx.m_impactNorm     = (glm::length(bestHit.normal) > 0.1f) ? glm::normalize(bestHit.normal) : upRef;
-                    fx.m_impactDur      = isShotgun ? 0.115f : 0.088f;
-                    fx.m_impactTimer    = m_destruction ? 0.f : fx.m_impactDur;
-                    fx.m_impactScale    = isShotgun ? 1.42f : (isPistol ? 0.82f : 1.05f);
+                    fx.m_impactDur      = isShotgun ? 0.135f : 0.105f;
+                    // Always fire crisp visible ballistic impact sparks (fixes disabled impact sparks when m_destruction is active!)
+                    fx.m_impactTimer    = fx.m_impactDur;
+                    fx.m_impactScale    = isShotgun ? 1.55f : (isPistol ? 0.92f : 1.18f);
                     m_hitMarkerTimer = 0.14f;
                     if (!m_destruction) m_weaponAudio.playImpact(bestHit.distance);
-                    // The first sample owns the visible path even for a multi-sample effect.
                 }
 
                 // Launch supersonic ballistic tracer from real 3D muzzle straight to impact point (never penetrates walls!)
@@ -3820,7 +3829,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 fx.m_tracerDur    = std::clamp(fx.m_tracerDist / 230.0f, 0.032f, 0.078f);
                 fx.m_tracerTimer  = fx.m_tracerDur;
 
-                // Eject spinning brass shell casing from real ejection port!
+                // Eject spinning brass shell casing from real ejection port with realistic bounce lifetime!
                 if (!scene.shellCasingProp().entries.empty()) {
                     fx.m_shellPos   = activeEjectW;
                     fx.m_shellVel   = activeWeaponRgtW * (1.75f + 0.65f * nextVfxRand())
@@ -3829,7 +3838,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                                  + velocity * 0.45f;
                     fx.m_shellEuler = glm::vec3(nextVfxRand() * 6.28f, nextVfxRand() * 6.28f, nextVfxRand() * 6.28f);
                     fx.m_shellSpin  = glm::vec3(16.0f + 12.0f * nextVfxRand(), 22.0f + 14.0f * nextVfxRand(), 28.0f + 16.0f * nextVfxRand());
-                    fx.m_shellTimer = 0.62f;
+                    fx.m_shellTimer = 2.15f;
                 }
             }
         }
@@ -4493,12 +4502,14 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                         dpRel *= (maxRelStep / dpLen);
                     }
                     glm::vec3 newPosW = chestFinal + g_snapState.rifleRelPrev + dpRel;
-                    if (auditRifleInHand && isRollRifleActive) {
+                    // Tether rifle grip cleanly to right palm in ALL 3P states (fixes hand detachment during turns/landings/wall pushes!)
+                    if (auditRifleInHand) {
                         const glm::vec3 gripNowW = newPosW + glm::mat3(auditRifleM) * auditRifleGripLoc;
                         const glm::vec3 gErr = gripNowW - rPalmFinalW;
                         const f32 gLen = glm::length(gErr);
-                        if (gLen > 0.085f) {
-                            newPosW -= gErr * ((gLen - 0.085f) / gLen);
+                        const f32 maxDrift = isRollRifleActive ? 0.075f : 0.018f;
+                        if (gLen > maxDrift) {
+                            newPosW -= gErr * ((gLen - maxDrift) / gLen);
                         }
                     }
                     auditRifleM[3] = glm::vec4(newPosW, 1.0f);
