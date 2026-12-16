@@ -5144,20 +5144,24 @@ bool PhysAnimV7Controller::stepTick(
             m_d->xfrc_applied[6 * pushBid + 2] += extImp.force[2];
         }
 
-        // Real rifle/weapon mass, ballistic shoulder-pocket recoil, reload tactile jolts & parkour contact compression!
-        if (m_state == State::Loco && m_adsBlend > 0.20) {
+        // Real rifle/weapon mass, ballistic shoulder-pocket recoil (BOTH hipfire & ADS!), reload tactile jolts & parkour contact compression!
+        if (m_state == State::Loco) {
             const double wM4 = smoothstepd(0.20, 0.85, m_adsBlend);
-            m_d->xfrc_applied[6 * m_thoB + 2] -= 18.0 * wM4;
-            m_d->xfrc_applied[6 * m_lhb  + 2] -=  7.0 * wM4;
-            m_d->xfrc_applied[6 * m_rhb  + 2] -=  6.5 * wM4;
+            if (wM4 > 0.01) {
+                m_d->xfrc_applied[6 * m_thoB + 2] -= 18.0 * wM4;
+                m_d->xfrc_applied[6 * m_lhb  + 2] -=  7.0 * wM4;
+                m_d->xfrc_applied[6 * m_rhb  + 2] -=  6.5 * wM4;
+            }
             const double cY = std::cos(m_rootYaw), sY = std::sin(m_rootYaw);
             if (std::abs(recoilImpulse) > 1.0) {
-                m_d->xfrc_applied[6 * m_thoB + 0] += recoilImpulse * cY;
-                m_d->xfrc_applied[6 * m_thoB + 1] += recoilImpulse * sY;
+                const double hipScale = 0.65 + 0.35 * wM4;
+                const double rImp = recoilImpulse * hipScale;
+                m_d->xfrc_applied[6 * m_thoB + 0] += rImp * cY;
+                m_d->xfrc_applied[6 * m_thoB + 1] += rImp * sY;
                 // Asymmetric right-shoulder recoil torque twists thorax & kicks right hand physically!
-                m_d->xfrc_applied[6 * m_thoB + 5] += recoilImpulse * 0.16;
-                m_d->xfrc_applied[6 * m_rhb  + 0] += recoilImpulse * 0.28 * cY;
-                m_d->xfrc_applied[6 * m_rhb  + 1] += recoilImpulse * 0.28 * sY;
+                m_d->xfrc_applied[6 * m_thoB + 5] += rImp * 0.16;
+                m_d->xfrc_applied[6 * m_rhb  + 0] += rImp * 0.32 * cY;
+                m_d->xfrc_applied[6 * m_rhb  + 1] += rImp * 0.32 * sY;
             }
             // Reload mag-strip / mag-seat / bolt-catch tactile impulses into thorax & hands!
             if (std::abs(g_biomech.reloadJoltZ.x) > 0.01) {
