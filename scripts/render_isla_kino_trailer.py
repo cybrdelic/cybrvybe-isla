@@ -42,9 +42,9 @@ SHOTS = [
     # 02 (04-07s): DEL PLAYA DR — 65mm telephoto glide onto weathered coastal street blade
     ("s02_sign", 72, {},
      "114.30,2.30,29.40,113.30,2.30,28.80,108.50,2.45,27.07,108.50,2.45,27.07,65.0", 32),
-    # 03 (07-11s): 6570 Terrace — 32mm sunlit surfboard rack & occupied coastal porch slider
+    # 03 (07-11s): 6570 Architecture & Cedar Mansard — 32mm golden-hour glide across 3D overlapping cedar shakes, veranda & open sliders
     ("s03_terrace", 96, {},
-     "94.45,1.08,19.96,94.03,1.10,20.30,95.83,1.02,18.85,95.83,1.02,18.85,32.0", 32),
+     "102.40,3.45,25.60,93.20,3.85,25.10,95.40,4.55,14.80,91.80,4.80,14.20,32.0", 32),
     # 04 (11-15s): 6570 Walk Edge — coastal storm wet gutter reflections + 65mm raindrop rings beside granular concrete!
     ("s04_storm_curb", 96, {"IV_FORCE_STORM": "1"},
      "97.20,0.58,29.60,91.80,0.58,28.65,84.50,0.38,24.80,82.00,0.38,24.40,38.0", 32),
@@ -88,6 +88,7 @@ def run_shot(exe: Path, slug: str, n_frames: int, env_extra: dict, kino_spec: st
 
     env["CYBRVYBE_AGENT_SESSION"] = f"kino_{slug}"
     env["CYBRVYBE_LIVE_CHECK"] = "1"
+    # Keep live street pedestrians & storm headlights ticking on all shots (app_entry hides player avatar on non-driving dollies!)
     env["CYBRVYBE_CHECK_WALK"] = "1"
     env.update(env_extra)
 
@@ -146,55 +147,103 @@ def load_wav_mono(path: Path) -> np.ndarray | None:
     return arr.reshape(-1, ch).mean(axis=1) if ch > 1 else arr
 
 
+def tile_crossfade(clip: np.ndarray, target_len: int, fade_samples: int = 2400) -> np.ndarray:
+    """Seamlessly loop an audio clip using raised-cosine crossfades (zero splice clicks!)."""
+    if len(clip) == 0:
+        return np.zeros(target_len, dtype=np.float32)
+    if len(clip) >= target_len:
+        return clip[:target_len].copy()
+    xf = min(fade_samples, len(clip) // 4)
+    step = len(clip) - xf
+    out = np.zeros(target_len + len(clip), dtype=np.float32)
+    w = 0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, xf, dtype=np.float32))
+    pos = 0
+    first = True
+    while pos < target_len:
+        seg = clip.copy()
+        if not first and xf > 0:
+            seg[:xf] *= w
+        if pos + len(seg) < target_len and xf > 0:
+            seg[-xf:] *= (1.0 - w)
+        out[pos:pos + len(seg)] += seg
+        pos += step
+        first = False
+    return out[:target_len]
+
+
 def build_kino_soundtrack(total_sec: float, shot_bounds: list[tuple[str, float, float]]) -> Path:
+    import json
     sr = 48000
     n = int(round(total_sec * sr))
     t = np.arange(n, dtype=np.float32) / sr
     rng = np.random.default_rng(2026)
 
-    # 1. Warm California coastal Pacific surf + subtle cinematic sub-harmonic pad (D2 / A2 / F#3)
+    # 1. Warm California coastal Pacific surf + subtle airy ocean breeze (>2 kHz crispness!) + cinematic sub-harmonic pad (D2/A2/D3/A3)
     white = rng.standard_normal(n).astype(np.float32)
-    surf = np.convolve(white, np.ones(64, dtype=np.float32) / 64.0, mode="same")
-    swell = 0.055 + 0.035 * np.sin(2.0 * math.pi * 0.14 * t + 0.4)
-    drone = (0.048 * np.sin(2.0 * math.pi * 73.42 * t)
-             + 0.026 * np.sin(2.0 * math.pi * 110.00 * t + 0.3)
-             + 0.014 * np.sin(2.0 * math.pi * 146.83 * t + 1.1)
-             + 0.009 * np.sin(2.0 * math.pi * 220.00 * t) * (0.5 + 0.5 * np.sin(2.0 * math.pi * 0.09 * t)))
-    L = surf * swell + drone * 0.85
-    R = np.roll(surf, 310) * swell + drone * 0.85
+    surf_lo = np.convolve(white, np.ones(64, dtype=np.float32) / 64.0, mode="same")
+    # Crisp sunlit ocean foam & palm frond breeze air (bandpass 2.2-6.5 kHz)
+    freq = np.fft.rfftfreq(n, 1.0 / sr)
+    w_fft = np.fft.rfft(white)
+    air_hi = np.fft.irfft(w_fft * np.exp(-((freq - 3800.0) / 1650.0) ** 2), n=n).astype(np.float32)
+    swell = 0.085 + 0.048 * np.sin(2.0 * math.pi * 0.14 * t + 0.4)
+    breeze_env = 0.022 + 0.014 * np.sin(2.0 * math.pi * 0.21 * t + 1.2)
+    drone = (0.072 * np.sin(2.0 * math.pi * 73.42 * t)
+             + 0.040 * np.sin(2.0 * math.pi * 110.00 * t + 0.3)
+             + 0.022 * np.sin(2.0 * math.pi * 146.83 * t + 1.1)
+             + 0.014 * np.sin(2.0 * math.pi * 220.00 * t) * (0.5 + 0.5 * np.sin(2.0 * math.pi * 0.09 * t)))
+    L = surf_lo * swell + air_hi * breeze_env + drone * 0.85
+    R = np.roll(surf_lo, 310) * swell + np.roll(air_hi, 140) * breeze_env + drone * 0.85
 
-    # 2. Shot-motivated foley: coastal storm rain on Shot 4, authentic 2JZ-GTE Supra rev on Shot 5
+    # 2. Shot-motivated foley: coastal storm rain on Shot 4, crossfaded authentic 2JZ-GTE Supra rev on Shot 5
     for slug, t0, t1 in shot_bounds:
         i0, i1 = max(0, int(t0 * sr)), min(n, int(t1 * sr))
         ln = i1 - i0
         if ln <= 0:
             continue
         env = np.ones(ln, dtype=np.float32)
-        fd = min(int(0.35 * sr), ln // 4)
-        env[:fd] = np.linspace(0.0, 1.0, fd)
-        env[-fd:] = np.linspace(1.0, 0.0, fd)
+        fd = min(int(0.40 * sr), ln // 4)
+        env[:fd] = 0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, fd, dtype=np.float32))
+        env[-fd:] = 0.5 + 0.5 * np.cos(np.linspace(0.0, math.pi, fd, dtype=np.float32))
         if slug == "s04_storm_curb":
             rn = rng.standard_normal(ln).astype(np.float32)
-            rain = np.convolve(rn, np.ones(7, dtype=np.float32) / 7.0, mode="same") * 0.14
+            rain_lo = np.convolve(rn, np.ones(7, dtype=np.float32) / 7.0, mode="same") * 0.20
+            rain_hi = (rn - np.convolve(rn, np.ones(5, dtype=np.float32) / 5.0, mode="same")) * 0.085
+            rain = rain_lo + rain_hi
             L[i0:i1] += rain * env
             R[i0:i1] += np.roll(rain, 95) * env
         elif slug == "s05_drive":
             supra = load_wav_mono(AUDIO_QA / "engine_supra_i6.wav")
             if supra is not None and len(supra) > 0:
-                tiled = np.tile(supra, int(math.ceil(ln / len(supra))))[:ln]
-                L[i0:i1] += tiled * 0.40 * env
-                R[i0:i1] += tiled * 0.40 * env
+                smooth_loop = tile_crossfade(supra, ln, fade_samples=2400)
+                L[i0:i1] += smooth_loop * 0.44 * env
+                R[i0:i1] += smooth_loop * 0.44 * env
 
-    # Master fade in/out & warm soft limiting
-    mf = min(int(0.8 * sr), n // 6)
-    L[:mf] *= np.linspace(0.0, 1.0, mf); R[:mf] *= np.linspace(0.0, 1.0, mf)
-    L[-mf:] *= np.linspace(1.0, 0.0, mf); R[-mf:] *= np.linspace(1.0, 0.0, mf)
-    stereo = np.stack([np.tanh(L * 1.15) * 0.86, np.tanh(R * 1.15) * 0.86], axis=1)
-    pcm = (np.clip(stereo, -1.0, 1.0) * 32767.0).astype("<i2")
+    # Master cosine fade in/out + two-pass EBU R128 loudnorm (-14 LUFS, -1.5 dBTP, ZERO clicks!)
+    mf = min(int(0.85 * sr), n // 6)
+    f_in = 0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, mf, dtype=np.float32))
+    f_out = 0.5 + 0.5 * np.cos(np.linspace(0.0, math.pi, mf, dtype=np.float32))
+    L[:mf] *= f_in; R[:mf] *= f_in
+    L[-mf:] *= f_out; R[-mf:] *= f_out
+    stereo = np.stack([L, R], axis=1).astype("<f4")
+
+    ffmpeg = shutil.which("ffmpeg")
     wav_path = OUT_ROOT / "isla_kino_score.wav"
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setparams((2, 2, sr, n, "NONE", "not compressed"))
-        wf.writeframes(pcm.tobytes())
+    if ffmpeg:
+        raw = stereo.tobytes()
+        cmd = [ffmpeg, "-hide_banner", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "pipe:0", "-af"]
+        norm = "loudnorm=I=-14:TP=-1.5:LRA=11"
+        rep = subprocess.run(cmd + [norm + ":print_format=json", "-f", "null", "-"],
+                             input=raw, stderr=subprocess.PIPE, check=True).stderr.decode()
+        m = json.loads(rep[rep.rindex("{"):rep.rindex("}") + 1])
+        for k in ("I", "TP", "LRA", "thresh"):
+            norm += f":measured_{k}=" + m["input_" + k.lower()]
+        norm += ":linear=true:offset=" + m["target_offset"]
+        subprocess.run(cmd + [norm, "-ar", str(sr), "-c:a", "pcm_s24le", str(wav_path)], input=raw, check=True)
+    else:
+        pcm = (np.clip(np.tanh(stereo * 1.4), -1.0, 1.0) * 32767.0).astype("<i2")
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setparams((2, 2, sr, n, "NONE", "not compressed"))
+            wf.writeframes(pcm.tobytes())
     return wav_path
 
 

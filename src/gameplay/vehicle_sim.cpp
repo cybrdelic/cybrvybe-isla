@@ -428,13 +428,15 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
         } else if(window || lens) {
             const bool rear=mn.starts_with("Glass_Rear") || mn.starts_with("Glass_Side");
             const bool privacy=prof.kind==4 || (prof.kind==1 && rear);
-            g.transmission=.94f;
-            g.ior=lens?1.585f:1.515f;
-            g.roughness=lens?.045f:.028f;
+            const bool jeepShield=(prof.kind==2 && !lens);
+            g.transmission=jeepShield ? .78f : .92f;
+            g.ior=lens?1.585f:(jeepShield?1.54f:1.52f);
+            g.roughness=lens?.042f:(jeepShield?.034f:.024f);
             g.metallic=0.f;
             g.baseColor=lens?glm::vec4(.984f,.982f,.967f,1.f):
-                        privacy?glm::vec4(.53f,.62f,.643f,1.f):
-                        glm::vec4(.865f,.939f,.917f,1.f);
+                        jeepShield?glm::vec4(.68f,.78f,.76f,1.f):
+                        privacy?glm::vec4(.46f,.54f,.58f,1.f):
+                        glm::vec4(.82f,.90f,.89f,1.f);
             tag(29);
         } else if(finish=="paint" || finish=="mica"){
             if(prof.kind==2){
@@ -446,17 +448,17 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
                 tag(28);
             }else{
                 const bool solid=prof.kind==0;
-                // Solid red pigment under a neutral dielectric clear layer.
-                if(solid) g.baseColor=glm::vec4(.266f,.0024f,.0012f,1.f);
+                // Showroom crimson pigment under a crisp mirror-clear automotive urethane clearcoat!
+                if(solid) g.baseColor=glm::vec4(.310f,.0032f,.0018f,1.f);
                 // The XA30 is pigmented pearl white. The substrate is mostly
                 // diffuse. A separate clear layer carries the sky reflection.
                 const bool pearl=prof.kind==1;
-                if(pearl) g.baseColor=glm::vec4(.566f,.573f,.552f,1.f);
-                g.metallic=pearl?.072f:(solid?0.f:.48f);
-                // Approximate measured RMS widths with GGX alpha (roughness squared).
-                g.roughness=pearl?.3873f:(solid?.2074f:.4123f);
+                if(pearl) g.baseColor=glm::vec4(.585f,.592f,.572f,1.f);
+                g.metallic=pearl?.085f:(solid?.04f:.48f);
+                // Crisp automotive clearcoat reflection (replaces cloudy 0.141 clearcoat roughness!)
+                g.roughness=pearl?.26f:(solid?.095f:.24f);
                 g.clearcoat=1.f;
-                g.clearcoatRoughness=pearl?.12247f:(solid?.14142f:.11402f);
+                g.clearcoatRoughness=pearl?.044f:(solid?.032f:.036f);
                 // IDs 24 through 26 are reserved for primary optical surfaces.
                 tag(27);
             }
@@ -682,7 +684,7 @@ void VehicleManager::spawnIslaVistaVehicles(Scene& scene, const PhysicsWorld& ph
     // Road tangent along (88,31)->(119,35) is (+0.992, 0, +0.128) -> facing West is yaw = -1.44 rad!
     loadOneVehicle(scene, physics, makeSupraProfile(),  {103.8f, 0.0f, 32.1f}, -1.7489f); // Toyota Supra 27 right outside 6570 East!
     loadOneVehicle(scene, physics, makeRav4Profile(),   {110.8f, 0.0f, 33.0f}, -1.7489f); // Toyota RAV4-47 parked behind Supra!
-    loadOneVehicle(scene, physics, makeWillysProfile(), { 74.0f, 0.0f, 27.6f},  1.37f); // 1944 Willys MB facing East near 6574!
+    loadOneVehicle(scene, physics, makeWillysProfile(), { 72.0f, 0.0f, del_playa::center(72.0f) + 3.45f}, 1.3927f); // 1944 Willys MB parked cleanly curbside facing East!
     loadOneVehicle(scene, physics, makeNovaProfile(),   {117.8f, 0.0f, 34.25f}, -1.7489f);
     std::vector<DynamicVehicleOBB> obbs;
     obbs.reserve(m_vehicles.size());
@@ -2009,8 +2011,8 @@ void VehicleManager::update(Scene& scene,
         const glm::vec3 beforeMove(v.x,v.baseY+v.h,v.z);
         stepVehicleSubstep(v,effIn,subDt,scene,physics,audio,destruction);
         v.stopLights=(driver || v.trafficDir) && v.brakeLineP>3.e5f;
-        // Auto-activate player vehicle headlights & taillights in dusk / coastal storms (stays <= 26k cd -> fastDryRR safe!)
-        if (!sub && isActive && !v.headLightsBroken) {
+        // Auto-activate vehicle headlights & taillights in dusk / coastal storms for driven, traffic & parked hero cars!
+        if (!sub && !v.headLightsBroken && (isActive || v.trafficDir != 0 || v.profile.kind == 0u || v.profile.kind == 1u)) {
             const bool darkOrStorm = (scene.environment().sunDir.y < 0.26f) || (scene.environment().cloudCover > 0.58f);
             if (darkOrStorm) v.headlightsOn = true;
         }

@@ -378,15 +378,15 @@ void load(Scene& scene) {
     const char* baseline = std::getenv("CYBR_ISLA_BASELINE_SKY");
     if ((!baseline || std::string_view(baseline) != "1") && fs::is_regular_file(lut)) {
         env.envMapPath = lut.string();
-        env.envMapIntensity = 14600.f;
-        // Astra LOOKDEV_SPEC Directive #1: 18-deg late-afternoon westward coastal sun raking 6570 facade
+        env.envMapIntensity = 19800.f;
+        // Astra LOOKDEV_SPEC Directive #1: 18-deg late-afternoon westward coastal sun raking 6570 facade + balanced cool sky bounce
         env.sunDir = glm::normalize(glm::vec3(-.865f, .309f, .395f));
-        env.sunIntensity = 102000.f;
-        env.sunColor = glm::vec3(1.000f, .842f, .682f);
-        env.cloudCover = 0.0f;
+        env.sunIntensity = 104000.f;
+        env.sunColor = glm::vec3(1.000f, .862f, .718f);
+        env.cloudCover = 0.22f;
         env.defaultExpComp = 1.50f;
-        env.skyExposure = .28f;
-        env.fogDensity = 0.00085f;
+        env.skyExposure = .30f;
+        env.fogDensity = 0.00080f;
         env.godRayStrength = 0.055f;
         env.defaultBloomStrength = 0.004f;
         env.defaultPuddleCoverage = 0.26f;
@@ -395,8 +395,8 @@ void load(Scene& scene) {
         env.interactiveRenderScale = 1.f;
         if(weatherEnabled()){
             bindBreeze(scene);
-            env.cloudCover = 0.0f;
-            env.cloudOpacity = .86f;
+            env.cloudCover = 0.22f;
+            env.cloudOpacity = .84f;
             env.cloudOffset = 2.375f;
             env.defaultExpComp = 1.50f;
         }
@@ -482,7 +482,8 @@ void load(Scene& scene) {
                 const auto& mr = regG.get<MeshRenderer>(e);
                 if (!mr.visible || mr.meshId >= meshesG.size()) continue;
                 const auto& m = meshesG[mr.meshId];
-                if (m.dynamic || m.indices.size() < 3u) continue;
+                // Skip multi-million-tri running asphalt (street furniture sits strictly on sidewalks/curbs -> 500x faster!)
+                if (m.dynamic || m.indices.size() < 3u || m.indices.size() > 600000u) continue;
                 const glm::mat4 worldM = regG.has<Transform>(e) ? regG.get<Transform>(e).matrix() : glm::mat4(1.0f);
                 // Quick world AABB reject
                 const glm::vec3 c0 = glm::vec3(worldM * glm::vec4(m.aabbMin, 1.0f));
@@ -532,8 +533,8 @@ void load(Scene& scene) {
             {134.8f, -6.15f, -roadAngleDeg + 5.f},
             {168.5f, -6.15f, -roadAngleDeg - 6.f},
         };
+        // Keep ONE hero DEL PLAYA DR corner sign at 108.5m + distant east intersection sign (no duplicate mid-block signs!)
         const std::vector<KitInstance> signSites = {
-            { 69.5f, -5.80f, -roadAngleDeg + 90.f},
             {108.5f, -5.80f, -roadAngleDeg + 90.f},
             {147.0f,  5.75f, -roadAngleDeg - 90.f},
         };

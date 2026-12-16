@@ -141,12 +141,13 @@ struct StreetLife {
         const bool eastEnabled = std::getenv("IV_ENABLE_EAST_BLOCK") != nullptr;
         constexpr float residences[]={68.f,96.f,122.f,288.f,329.f,361.f};
         const int maxResidents = eastEnabled ? 6 : 3;
-        constexpr float shirtPal[][3]={{.14f,.33f,.44f},{.52f,.12f,.14f},{.22f,.36f,.23f},{.16f,.19f,.27f},{.18f,.40f,.38f},{.38f,.18f,.32f}};
-        // VitHair albedo PNG is dark espresso (~0.02 linear), so scale factors >1.0 yield natural brunette/chestnut/auburn/honey shades
-        constexpr float hairPal[][3]={{1.15f,.98f,.88f},{1.85f,1.42f,.95f},{1.95f,1.08f,.70f},{.72f,.68f,.66f},{2.25f,1.82f,1.18f},{1.45f,1.16f,.92f}};
-        constexpr float pantsPal[][3]={{.12f,.15f,.22f},{.18f,.18f,.19f},{.32f,.28f,.22f},{.14f,.18f,.16f},{.20f,.16f,.15f},{.11f,.12f,.16f}};
+        // Distinct California coastal wardrobe (ZERO blue-shirt clone matching player!)
+        constexpr float shirtPal[][3]={{.56f,.24f,.18f},{.26f,.38f,.25f},{.68f,.63f,.54f},{.58f,.44f,.18f},{.48f,.24f,.30f},{.22f,.24f,.28f}};
+        // VitHair albedo PNG is dark espresso (~0.02 linear), so lifted scale factors yield natural sunlit brunette/auburn/honey/chestnut hair (no plastic black shell!)
+        constexpr float hairPal[][3]={{2.35f,1.72f,1.15f},{2.60f,1.45f,.92f},{2.95f,2.35f,1.48f},{1.85f,1.46f,1.12f},{2.45f,1.88f,1.32f},{2.10f,1.62f,1.22f}};
+        constexpr float pantsPal[][3]={{.24f,.22f,.19f},{.16f,.19f,.26f},{.34f,.30f,.24f},{.18f,.20f,.18f},{.22f,.18f,.17f},{.15f,.16f,.20f}};
         for(int i=0;i<maxResidents;++i){
-            float x=residences[i], side=(i%2?1.f:-1.f)*(i<3?5.4f:5.16f);
+            float x=residences[i], side=(i%2?1.f:-1.f)*(i<3?6.05f:5.55f);
             auto ground=physics.raycast(s,{x,.48f,del_playa::center(x)+side},{0,-1,0},1.5f,true,nullptr,0,false,false,false,true);
             if(!ground.hit || ground.normal.y<.72f) continue;
             auto skeleton=s.skeletons()[player];

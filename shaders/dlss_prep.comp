@@ -507,11 +507,13 @@ void main() {
             float curl1 = valueNoise3D(q * 2.1 + vec3(0.0, age * 0.75, 0.0));
             float curl2 = valueNoise3D(q * 5.6 + vec3(curl1 * 1.3, -age * 0.5, age * 0.9));
             float fine  = valueNoise3D(q * 12.4 + vec3(curl2, curl1, age * 1.4));
-            float billow = smoothstep(0.16, 0.86, 0.52 * curl1 + 0.32 * curl2 + 0.16 * fine);
-            float dilution = pow(baseR / radius, 1.35);
-            float envAge = smoothstep(0.0, 0.08, uAge) * (1.0 - smoothstep(0.32, 1.0, uAge));
-            float densGain = (mode > 3.5) ? 1.05 : ((mode > 2.5) ? 1.15 : 1.75);
-            float mass = chord * weight * (0.14 + 1.25 * billow) * puff.params.x * dilution * envAge * densGain;
+            float billow = smoothstep(0.14, 0.86, 0.50 * curl1 + 0.34 * curl2 + 0.16 * fine);
+            float dilution = pow(baseR / radius, 1.45);
+            float envAge = smoothstep(0.0, 0.10, uAge) * (1.0 - smoothstep(0.28, 1.0, uAge));
+            float densGain = (mode > 3.5) ? 0.95 : ((mode > 2.5) ? 1.00 : 1.15);
+            // Soft noise-eroded quadratic radial falloff eliminates circular cone/sphere boundaries on drift smoke!
+            float softEdge = weight * weight * smoothstep(0.04, 0.74, weight + (curl1 - 0.5) * 0.48);
+            float mass = chord * softEdge * (0.06 + 1.35 * billow) * puff.params.x * dilution * envAge * densGain;
             // Vertical Beer-Lambert top-lit vs shadowed underside + Henyey-Greenstein rim!
             float topLit = clamp(0.5 + 0.5 * (off.y / max(0.05, radius)), 0.0, 1.0);
             float selfShade = mix(0.42, 1.18, topLit * (0.65 + 0.35 * billow));

@@ -2603,6 +2603,10 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         }
         // Opt-in smooth Kino 2.39:1 cinema dolly camera override (CYBR_KINO_SHOT="x0,y0,z0,x1,y1,z1,tx0,ty0,tz0,tx1,ty1,tz1,mm,fStart,fCount")
         if (static const char* kinoEnv = std::getenv("CYBR_KINO_SHOT"); kinoEnv && kinoEnv[0] != '\0') {
+            // Hide player avatar on non-driving architectural cinema dollies so ONLY diverse sidewalk residents appear (zero twin-clone in road!)
+            if (!std::getenv("CYBR_TEST_DRIVE") && controller.character.skeletonId < scene.skeletons().size()) {
+                scene.setCharacterVisible(controller.character.skeletonId, false);
+            }
             float v[15]{};
             if (std::sscanf(kinoEnv, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f",
                             &v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7],&v[8],&v[9],&v[10],&v[11],&v[12],&v[13],&v[14]) == 15) {

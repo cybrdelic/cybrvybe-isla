@@ -112,8 +112,8 @@ void queryBedAndShelter(vec2 wpXZ, out float outZBed, out float outObsSlope, out
         return;
     }
 
-    // Dimensionless slope metric: 0.0 on flat horizontal stone/asphalt (Ny=1.0), 1.0 on tilted car hoods/windshields/ramps (Ny<=0.95)
-    outObsSlope = clamp((1.0 - geomN.y) * 20.0, 0.0, 1.0);
+    // Dimensionless slope metric: 0.0 on flat horizontal stone/asphalt (Ny=1.0), 1.0 on tilted car hoods/windshields/ramps (Ny<=0.875)
+    outObsSlope = clamp((1.0 - geomN.y) * 8.0, 0.0, 1.0);
 
     // 4-ray storm shelter cone above (wpXZ, outZBed) up to 14m overhead (blocks high roofs/arches while wicking mist slightly at eaves)
     vec3 o = vec3(wpXZ.x, outZBed, wpXZ.y) + geomN * 0.035;
@@ -138,10 +138,13 @@ float evalDrainedEquilibriumMm(vec2 wpXZ, float obsSlope, float roofExp) {
     float wetness   = clamp(uSettings.weatherFx.x, 0.0, 1.0);
     float puddleCov = clamp(uSettings.weatherFx.y, 0.0, 1.0);
     if (wetness <= 1e-4) return 0.0;
-    // Tilted surfaces (car hoods, windshields, ramps: obsSlope > 0.35 => Ny < 0.982) drain standing pools completely!
-    float flatPoolMask = 1.0 - smoothstep(0.10, 0.52, obsSlope);
+    // Tilted surfaces (car hoods, windshields, ramps: obsSlope > 0.58 => Ny < 0.927) drain standing pools completely,
+    // while real crowned California asphalt (Ny >= 0.96) forms coherent reflective sheets + curb gutter streams!
+    float flatPoolMask = 1.0 - smoothstep(0.28, 0.62, obsSlope);
     float shelterOpen  = smoothstep(0.36, 0.80, roofExp);
-    float tableMm      = mix(-0.8, 10.6, puddleCov) * wetness * shelterOpen * flatPoolMask;
+    float roadAcross   = abs(wpXZ.y - (0.18 * wpXZ.x + 13.34));
+    float gutterBonus  = smoothstep(2.6, 3.6, roadAcross) * (1.0 - smoothstep(4.5, 5.2, roadAcross)) * 2.8 * wetness * shelterOpen;
+    float tableMm      = (mix(-0.4, 11.4, puddleCov) * wetness * shelterOpen + gutterBonus) * flatPoolMask;
     float reliefMm     = evalMicroBasinReliefM(wpXZ) * 1000.0;
     return clamp(max(0.0, tableMm - reliefMm), 0.0, 18.0);
 }

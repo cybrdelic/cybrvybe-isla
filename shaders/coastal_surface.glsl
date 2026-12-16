@@ -289,25 +289,25 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         float closeW = coastalFadeOut(1.0, 14.0, hit.t);
         float cav    = 1.0 - clamp(normDev * 0.38, 0.0, 0.18);
         vec3 hairTint = mix(vec3(0.92, 0.86, 0.84), vec3(1.28, 1.12, 0.92), strand);
-        // Lift crushed near-black shadow hair into rich espresso-chestnut base
-        surf.albedo = max(surf.albedo, vec3(0.022, 0.015, 0.012)) * hairTint * (0.88 + 0.34 * mix(lock, strand, 0.65)) * cav;
+        // Lift crushed near-black shadow hair into rich natural brunette/chestnut base (zero glossy Darth Vader helmet!)
+        surf.albedo = max(surf.albedo, vec3(0.036, 0.024, 0.018)) * hairTint * (0.88 + 0.34 * mix(lock, strand, 0.65)) * cav;
         vec3 sunD = safeNormalize(uSettings.sunDirIntensity.xyz, vec3(0.25, 0.78, 0.56));
         vec3 H = safeNormalize(V + sunD, surf.normal);
         vec3 hairT = safeNormalize(hit.bitangent + surf.normal * ((strand - 0.5) * 0.22), hit.bitangent);
-        // Primary (R) cool-white cuticle band + shifted secondary (TRT) warm chestnut halo
+        // Primary (R) soft cuticle sheen + shifted secondary (TRT) warm chestnut halo
         vec3 T1 = safeNormalize(hairT + surf.normal * 0.08, hairT);
         vec3 T2 = safeNormalize(hairT - surf.normal * 0.16, hairT);
         float sinTH1 = sqrt(max(0.0, 1.0 - dot(T1, H) * dot(T1, H)));
         float sinTH2 = sqrt(max(0.0, 1.0 - dot(T2, H) * dot(T2, H)));
-        float lobeR   = pow(sinTH1, 42.0) * 0.55;
-        float lobeTRT = pow(sinTH2, 12.0) * (0.45 + 0.55 * strand);
+        float lobeR   = pow(sinTH1, 32.0) * 0.34;
+        float lobeTRT = pow(sinTH2, 11.0) * (0.42 + 0.58 * strand);
         float ndotv = clamp(dot(surf.normal, V), 0.0, 1.0);
         float rimGlow = pow(1.0 - ndotv, 2.4) * (0.35 + 0.65 * clamp(dot(surf.normal, sunD) * 0.5 + 0.6, 0.0, 1.0));
         float sunPow = clamp(uSettings.sunDirIntensity.w * 0.00001, 0.0, 1.5);
-        vec3 trtCol = max(surf.albedo * 2.4, vec3(0.18, 0.12, 0.08));
+        vec3 trtCol = max(surf.albedo * 2.2, vec3(0.20, 0.13, 0.09));
         float sunLit = smoothstep(-0.15, 0.45, dot(surf.normal, sunD));
-        surf.emissive += (vec3(0.96, 0.92, 0.86) * lobeR + trtCol * (lobeTRT * 1.15 + rimGlow * 0.65)) * (110.0 * sunPow * sunLit);
-        surf.roughness = clamp(surf.roughness + (0.5 - strand) * 0.22 * closeW, 0.22, 0.48);
+        surf.emissive += (vec3(0.96, 0.92, 0.86) * lobeR + trtCol * (lobeTRT * 1.05 + rimGlow * 0.55)) * (78.0 * sunPow * sunLit);
+        surf.roughness = clamp(surf.roughness + (0.5 - strand) * 0.20 * closeW, 0.30, 0.54);
         if (closeW > 0.08) {
             float hs = (valueNoise2D(vec2(u.x * 168.0 + 0.4, u.y * 14.0)) - valueNoise2D(vec2(u.x * 168.0 - 0.4, u.y * 14.0))) * 0.14 * closeW;
             surf.normal = safeNormalize(surf.normal + hit.tangent * hs, surf.normal);
@@ -363,6 +363,11 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         vec3 roomCol = mix(vec3(0.68, 0.74, 0.78), vec3(0.92, 0.84, 0.70), roomVar);
         float sunPow = clamp(uSettings.sunDirIntensity.w * 0.00001, 0.0, 1.5);
         surf.emissive += roomCol * ((1.0 - fres) * (0.14 + 0.56 * blindMask * slat) * 115.0 * sunPow);
+        // Storm / overcast warm amber interior apartment window glow (reflects richly in wet Del Playa puddles!)
+        float stormGlow = clamp(uSettings.weatherFx.z * 1.35 + smoothstep(55000.0, 18000.0, uSettings.sunDirIntensity.w) * 0.85, 0.0, 1.0);
+        float roomOccupied = smoothstep(0.24, 0.68, roomVar);
+        vec3 warmLamp = mix(vec3(1.00, 0.68, 0.30), vec3(1.00, 0.80, 0.48), blindMask);
+        surf.emissive += warmLamp * ((1.0 - fres * 0.75) * (0.35 + 0.65 * slat) * roomOccupied * stormGlow * 340.0);
     } else if (tag == 12u) {
         // 12: Sunlit California coastal lawn & fescue turf (height-graded golden-green blade tips over rich emerald thatch!)
         vec2 p = hit.pos.xz;

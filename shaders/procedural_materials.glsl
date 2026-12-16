@@ -322,15 +322,21 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
     float dampGrad   = smoothstep(0.02, 0.72, organicExp);
     float rainEff    = rainAmt * dampGrad;
 
-    // Standing pools require genuinely flat horizontal basins (Ny > 0.965 -> tilted car hoods/windshields/ramps hold ZERO pools!)
-    float flatPoolMask = smoothstep(0.955, 0.992, geomN.y);
+    // Standing pools require horizontal road/slab surfaces (Ny > 0.92 -> tilted car hoods/windshields hold ZERO pools,
+    // while real crowned Del Playa asphalt forms coherent mirror sheets instead of polka-dot spots!)
+    float flatPoolMask = smoothstep(0.88, 0.965, geomN.y);
     float upWetMask    = smoothstep(0.65, 0.94, geomN.y);
 
-    // Astra LOOKDEV_SPEC Directive #3: Elevated concrete sidewalks drain cleanly (-3.0mm optical depth),
-    // while road asphalt retains discrete 15-23% puddles + continuous curb gutter reflections!
+    // Elevated concrete sidewalks drain cleanly (-3.0mm optical depth),
+    // while road asphalt retains natural basin puddles + continuous curb-gutter reflection streams!
     bool isSidewalkSlab = (uSettings.envMapParams.z < -1.5) && (worldPos.y > -0.435) && (worldPos.y < -0.16) && (geomN.y > 0.90);
     float shelterOpen = smoothstep(0.36, 0.80, organicExp);
-    float fallbackDepthM = max(0.0, mix(-0.0008, 0.0052, puddleCov) * wetness * shelterOpen * flatPoolMask - microReliefM);
+    float roadAcross  = abs(pXZ.y - (0.18 * pXZ.x + 13.34));
+    // Match fallback equilibrium depth to Layer-2 evalDrainedEquilibriumMm so the 25.6m simulation window blends 100% seamlessly!
+    float gutterSheet = (!isSidewalkSlab && worldPos.y < -0.435)
+        ? (smoothstep(2.6, 3.6, roadAcross) * (1.0 - smoothstep(4.5, 5.2, roadAcross)) * 0.0028 * wetness * shelterOpen)
+        : 0.0;
+    float fallbackDepthM = max(0.0, (mix(-0.0004, 0.0114, puddleCov) * wetness * shelterOpen + gutterSheet) * flatPoolMask - microReliefM);
 
     float baseDepthM = fallbackDepthM;
     if (hasL2) {
@@ -445,8 +451,9 @@ void evalDynamicWaterSurface(vec3 worldPos, vec3 geomN, float skyExposed, float 
                              waterDepthM, outPuddle, porousWet, outCoatRough, outWaterN, outRivulets, men3D);
     outCapHalo = porousWet;
     outMeniscusGrad = men3D.xz;
-    // Only standing liquid water (outPuddle > 0) or active 3D gravity rivulets create a free dielectric water-coat interface!
-    outWetCoat = clamp(max(outPuddle, outRivulets * 0.48), 0.0, 1.0);
+    // Standing liquid water, active 3D gravity rivulets, and rain-drenched exposed street props (bins, poles, walls) gain crisp wet sheen!
+    float stormFilm = clamp(uSettings.weatherFx.x * uSettings.weatherFx.z, 0.0, 1.0) * smoothstep(0.25, 0.78, skyExposed) * 0.24;
+    outWetCoat = clamp(max(outPuddle, max(outRivulets * 0.68, stormFilm)), 0.0, 1.0);
 }
 
 // Project 3D height-field gradient onto tangent plane so surface normals never tilt into geometry

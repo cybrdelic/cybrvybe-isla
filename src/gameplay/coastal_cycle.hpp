@@ -95,22 +95,22 @@ struct CoastalCycle {
             if(rain==0.f)wet=std::max(initial.film,wet-dt*(.0025f+.002f*daylight));
         }
         settings.rainIntensity=rain;settings.rainWetness=wet;
-        // Astra LOOKDEV_SPEC Directive #3/#4: Discrete 15-23% road puddle coverage + cool overcast storm key!
-        settings.puddleCoverage=glm::mix(initial.puddles, residualWet ? .36f : .48f, wet*wet);
-        env.cloudCover=glm::mix(initial.cloud,.94f,cover);
-        env.cloudOpacity=glm::mix(.82f,.86f,cover);
+        // Astra LOOKDEV_SPEC Directive #3/#4: Coherent road puddles & wet gutter reflections + moody cool overcast Pacific storm!
+        settings.puddleCoverage=glm::mix(initial.puddles, residualWet ? .44f : .64f, wet*wet);
+        env.cloudCover=glm::mix(initial.cloud,.96f,cover);
+        env.cloudOpacity=glm::mix(.82f,.88f,cover);
         env.cloudOffset=initial.offset+.009f*time;
-        env.fogDensity=glm::mix(initial.fog, 0.00135f, cover);
-        env.skyExposure=glm::mix(.28f, .22f, cover);
-        windSpeed=initial.wind*(1+.86f*cover);
+        env.fogDensity=glm::mix(initial.fog, 0.00215f, cover);
+        env.skyExposure=glm::mix(.30f, .21f, cover);
+        windSpeed=initial.wind*(1.f+1.85f*cover);
         float angle=1.04f*std::sin(time*.005236f);
         auto s=initial.sun;
         env.sunDir=glm::normalize(glm::vec3(s.x*std::cos(angle)-s.z*std::sin(angle),
             s.y*(.17f+.83f*daylight),s.z*std::cos(angle)+s.x*std::sin(angle)));
         env.sunColor=glm::mix(initial.color*glm::mix(glm::vec3(1,.56f,.31f),glm::vec3(1),daylight),
-                              glm::vec3(.91f,.95f,1.00f), cover);
-        env.sunIntensity=glm::mix(initial.power*(.19f+.81f*daylight), 14500.f, cover);
-        env.envMapIntensity=glm::mix(initial.sky*(.39f+.61f*daylight), 28500.f, cover);
+                              glm::vec3(.88f,.93f,1.00f), cover);
+        env.sunIntensity=glm::mix(initial.power*(.19f+.81f*daylight), 11800.f, cover);
+        env.envMapIntensity=glm::mix(initial.sky*(.39f+.61f*daylight), 26500.f, cover);
         // Scale Del Playa streetlamp spotlights (flagged with spotParams.w > 1.0 rated cd) automatically in dusk/overcast/storm!
         const float lampLevel = std::clamp(
             glm::smoothstep(0.32f, 0.08f, env.sunDir.y) + 0.85f * glm::smoothstep(0.38f, 0.85f, cover) + 0.65f * rain,
