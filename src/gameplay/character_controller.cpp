@@ -559,7 +559,8 @@ void PlayableCharacterController::teleportTo(Scene& scene, glm::vec3 newPos, f32
         const glm::mat4 rootM = glm::translate(glm::mat4(1.0f), position)
                               * glm::rotate(glm::mat4(1.0f), charYawRad, glm::vec3(0.0f, 1.0f, 0.0f));
         scene.setCharacterRootTransform(skeletonId, rootM, false);
-        if(scene.activeShowcase()==ShowcaseSceneId::IslaVista) scene.setCharacterFirstPerson(skeletonId,firstPerson);
+        const bool isOpenWorld = (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
+        if(isOpenWorld) scene.setCharacterFirstPerson(skeletonId,firstPerson);
         else scene.setCharacterVisible(skeletonId,!firstPerson);
         m_hasPistolSmooth=false;
     }
@@ -628,7 +629,7 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
         }
         // Full-body 1st-person: hide ONLY head/hair/face/eyes while keeping real arms, hands, shirt sleeves & legs visible!
         if (!headlessPhysics) {
-            if (scene.activeShowcase() == ShowcaseSceneId::IslaVista)
+            if (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest)
                 scene.setCharacterFirstPerson(skeletonId, firstPerson);
             else
                 scene.setCharacterVisible(skeletonId, !firstPerson);
@@ -719,8 +720,8 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
         if (input.knockdownPressed) triggerKnockdown(940.0f);
 
         const bool useStrafe = strafeLock || input.strafeLock || firstPerson;
-        const bool street = scene.activeShowcase()==ShowcaseSceneId::IslaVista;
-        const bool openWorld = street || (scene.activeShowcase()==ShowcaseSceneId::SimulatureForest);
+        const bool street = (scene.activeShowcase()==ShowcaseSceneId::IslaVista || scene.activeShowcase()==ShowcaseSceneId::SimulatureForest);
+        const bool openWorld = street;
         const f32 walkSpd    = useZeroRootPolicy ? 1.55f : (openWorld && !street ? 2.10f : walkSpeed);
         const f32 jogSpd     = openWorld ? 3.85f : 2.65f;
         const f32 sprintSpd  = useZeroRootPolicy ? 4.05f : (street ? std::min(sprintSpeed, 6.35f) : (openWorld ? 6.25f : std::min(sprintSpeed, 4.05f)));
@@ -926,7 +927,7 @@ void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsW
     bool updateCam = m_hasPendingStep;
     if (!updateCam) {
         m_cmdVTgt = m_cmdVyTgt = m_cmdWzTgt = 0.0f;
-        if (scene.activeShowcase()==ShowcaseSceneId::IslaVista) {
+        if (scene.activeShowcase()==ShowcaseSceneId::IslaVista || scene.activeShowcase()==ShowcaseSceneId::SimulatureForest) {
             m_cmdWeapon = {}; m_cmdTactical = {}; m_cmdPistolMode = false;
         }
     }
@@ -1193,7 +1194,7 @@ void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsW
         m_reticleSpread     = std::max(moveBloom, m_reticleSpread * std::exp(-8.5f * safeDt));
     }
 
-    const bool street = (scene.activeShowcase() == ShowcaseSceneId::IslaVista);
+    const bool street = (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
     if (street) {
         if (updateCam) {
             updateCameraRig(scene, physics, camera, safeDt);
@@ -2618,7 +2619,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
         };
 
         // Compute live camera basis matching PhysicalCamera::updateBasis() bit-for-bit for 0.000 mm 1st-person optic ADS & 3rd-person reticle convergence!
-        const bool street = (scene.activeShowcase() == ShowcaseSceneId::IslaVista);
+        const bool street = (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
         glm::vec3 camFwdW(std::sin(camYawRad), 0.0f, std::cos(camYawRad));
         glm::vec3 camRgtW(-camFwdW.z, 0.0f, camFwdW.x);
         glm::vec3 camUpW(0.0f, 1.0f, 0.0f);
@@ -4757,7 +4758,7 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
     const bool isClimbCam   = (tel.parkourMode == "ladder" || tel.parkourMode == "mantle");
 
     // Dynamic AAA pitch control: eye-level horizon keeping head + feet comfortably inside vertical frustum!
-    const bool street = scene.activeShowcase() == ShowcaseSceneId::IslaVista;
+    const bool street = (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
     const f32 targetPitchRad = (firstPerson || street)
         ? camPitchRad
         : (isVehicleCam

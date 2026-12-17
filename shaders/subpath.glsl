@@ -184,9 +184,15 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         }
 
         if (!hit.hit) {
+            bool leakedUnderTerrain = inMedium && (rd.y < -0.04) && (uSettings.weatherFx.z <= 0.01);
             if (inMedium) {
                 // Grazing sub-millimeter water-droplet chord missed back face: exit cleanly into air + tight shadowed specular pinpoint only!
                 inMedium = false;
+                if (leakedUnderTerrain) {
+                    // Downward underwater ray clipped a thin rock/bank seam below the terrain mesh -> never leak lower-hemisphere sky dots!
+                    outLo += throughput * vec3(0.024, 0.028, 0.022);
+                    break;
+                }
                 if (pureSpecularChain && uSettings.dynamicLightCount > 0u) {
                     uint nDLM = min(uSettings.dynamicLightCount, 16u);
                     for (uint mli = 0u; mli < nDLM; ++mli) {

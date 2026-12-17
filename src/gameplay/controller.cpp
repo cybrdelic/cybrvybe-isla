@@ -14,7 +14,9 @@
 namespace aether {
 
 void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, PhysicsWorld& physics, EngineActions& actions) {
-    if (scene.activeShowcase() == ShowcaseSceneId::IslaVista && !street.begin(scene, physics, cam)) {
+    const bool isIsla = (scene.activeShowcase() == ShowcaseSceneId::IslaVista);
+    const bool isOpenWorld = isIsla || (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
+    if (isOpenWorld && !street.begin(scene, physics, cam)) {
         AETHER_WARN("Walk", "No clear floor at this camera or any street preset");
         return;
     }
@@ -27,10 +29,12 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
         f32 spawnYaw = -glm::half_pi<f32>();
         if (street.active()) {
             courier={};
-            const auto layout=street_save::path();
-            if(!layout.empty()){
-                std::ifstream progress(layout.parent_path()/"courier.txt");
-                if(progress) courier.read(progress);
+            if (isIsla) {
+                const auto layout=street_save::path();
+                if(!layout.empty()){
+                    std::ifstream progress(layout.parent_path()/"courier.txt");
+                    if(progress) courier.read(progress);
+                }
             }
             footTrial={};
             const auto file=handling::trialFile(3);
@@ -40,7 +44,7 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
             }
             spawnPos = street.spawn;
             spawnYaw = street.yaw;
-            if(street_perf::enabled && std::getenv("IV_WEST_INTERIOR")){
+            if(isIsla && street_perf::enabled && std::getenv("IV_WEST_INTERIOR")){
                 spawnPos={85.95f,-.245f,9.07f};
                 spawnYaw=-glm::half_pi<f32>();
             }
@@ -79,13 +83,13 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
             spawnYaw = glm::pi<f32>();
         }
         character.spawnOrAttach(scene, spawnPos, spawnYaw);
-        character.setWorldSystems(&destruction, &vehicles, street.active()?&people:nullptr);
+        character.setWorldSystems(&destruction, &vehicles, (street.active() && isIsla) ? &people : nullptr);
         if (street.active() && !game.propsLoaded) {
             // Preload all 3 authored firearms & kinematic VFX on Play entry (eliminates the 470-790ms mid-game hitch on first equip!)
             scene.ensureActionWeaponProps();
             game.propsLoaded = true;
         }
-        if (street.active()) {
+        if (street.active() && isIsla) {
             destruction.ensurePools(scene);
             vehicles.spawnIslaVistaVehicles(scene, physics);
             vehicles.startTraffic(scene,physics);
@@ -173,6 +177,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
 
     static play::LivePlay live;
     const bool isla = scene.activeShowcase() == ShowcaseSceneId::IslaVista;
+    const bool openWorld = isla || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest;
     if (isla) {
         static const auto root = std::filesystem::path(AETHER_SHADER_DIR).parent_path();
         live.poll(root);
@@ -315,13 +320,13 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         auto pressed=[](ImGuiKey k){ return ImGui::IsKeyPressed(k,false); };
         StreetGame::Input b;
         game.saveNotice=std::max(0.f,game.saveNotice-dt);
-        if(focused && !uiKbd && !io.WantTextInput && !game.paused() && pressed(ImGuiKey_F8)){
+        if(isla && focused && !uiKbd && !io.WantTextInput && !game.paused() && pressed(ImGuiKey_F8)){
             destruction.finishDamage(scene);
             game.saveOk=destruction.saveLayout(scene);
             game.saveNotice=2.f;
         }
         b.pause=keyPressedOnce(GLFW_KEY_ESCAPE,m_escDown) || pad.options;
-        b.map=pad.map || pressed(ImGuiKey_M) || ImGui::IsMouseClicked(ImGuiMouseButton_Middle);
+        b.map=isla && (pad.map || pressed(ImGuiKey_M) || ImGui::IsMouseClicked(ImGuiMouseButton_Middle));
         b.guide=pressed(ImGuiKey_F6);
         b.cancel=pad.slide || pressed(ImGuiKey_Backspace);
         b.accept=pad.accept || pressed(ImGuiKey_Enter);
@@ -332,7 +337,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         b.dx=io.MouseDelta.x; b.dy=io.MouseDelta.y;
         for(int i=0;i<StreetGame::choices;i++) if(pressed(ImGuiKey(ImGuiKey_1+i))) b.direct=i;
         const bool wasMenu=game.paused();
-        if (game.navigate(b)) {
+        if (game.navigate(b, isla)) {
             character.firstPerson=false;
             scene.setCharacterVisible(character.skeletonId,true);
             exitPlayMode(window,cam,&scene,&physics);
@@ -376,9 +381,9 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
         m_firstMouse = true;
     }
-    // From the street editor, a view request should reveal the avatar first.
+    // From the street / open-world editor, a view request should reveal the avatar first.
     // Consume that edge here so it cannot hide the character again this frame.
-    const bool streetView = scene.activeShowcase() == ShowcaseSceneId::IslaVista &&
+    const bool streetView = openWorld &&
         !playMode && !io.WantTextInput && (keyPressedOnce(GLFW_KEY_V, m_vDown) || pad.view);
     if (streetView) pad = {};
     if (keyPressedOnce(GLFW_KEY_F3, m_f3Down) || pad.options || streetView) {
@@ -387,7 +392,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             enterPlayMode(window, cam, scene, physics, actions);
             if (street.active()) pad = {};
         }
-        if (scene.activeShowcase() == ShowcaseSceneId::IslaVista && !playMode) {
+        if (openWorld && !playMode) {
             if (character.firstPerson) scene.setCharacterVisible(character.skeletonId, true);
             return;
         }
@@ -676,11 +681,11 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                 street_perf::append(section,street_perf::elapsed(sectionStart,end));
                 sectionStart=end;
             };
-            character.setWorldSystems(&destruction, &vehicles, street.active()?&people:nullptr);
+            character.setWorldSystems(&destruction, &vehicles, (street.active() && isla) ? &people : nullptr);
             destruction.focus(character.position);
-            if(street.active()) people.tick(scene,physics,vehicles,character.position,std::clamp(dt,0.f,.08f));
+            if(street.active() && isla) people.tick(scene,physics,vehicles,character.position,std::clamp(dt,0.f,.08f));
             timed("residents");
-            if(street.active()) props.simulate(scene,physics,std::clamp(dt,0.f,.08f));
+            if(street.active() && isla) props.simulate(scene,physics,std::clamp(dt,0.f,.08f));
             character.setWeaponAmmoEmpty(game.slot == 3 && game.ammo[3] == 0);
 
             static const bool workerEnabled=!std::getenv("IV_SERIAL_TRAFFIC") && !street_perf::baseline;
@@ -692,14 +697,14 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             const float damage=tripCar?tripCar->damage01:0.f;
             const bool wasDriving=vehicles.isDriving();
             auto trip=[&]{
-                if(!street.active()) return;
+                if(!street.active() || !isla) return;
                 if(courier.tick(std::clamp(dt,0.f,.1f),tripPos.x,tripPos.y,tripPos.z,
                     wasSeated,wasDriving,kind,tripSpeed,damage,game.down)){
                     const auto layout=street_save::path();
                     if(!layout.empty()) courier.save(layout.parent_path()/"courier.txt");
                 }
             };
-            if(street.active()){
+            if(street.active() && isla){
                 if(focused && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F7,false)) courier.toggle();
                 if(!wasSeated)trip();
             }
@@ -850,7 +855,16 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                     character.springArmDist = frame.arm;
                     character.eyeClearance = frame.clearance;
                     gamepad.liveGain = frame.rumble;
-                } else islaPlay(play::abi, &frame);
+                } else {
+                    islaPlay(play::abi, &frame);
+                    if (openWorld) {
+                        character.walkSpeed = frame.walk;
+                        character.sprintSpeed = frame.sprint;
+                        character.springArmDist = frame.arm;
+                        character.eyeClearance = frame.clearance;
+                        gamepad.liveGain = frame.rumble;
+                    }
+                }
                 ci.moveRight = frame.right;
                 ci.moveForward = frame.forward;
                 ci.lookDeltaYawDeg = frame.yaw * frame.lookScale;
@@ -872,7 +886,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                 if (!io.WantTextInput && (street.active() || !uiKbd)) {
                     const std::string vehPrompt = vehicles.hasVehicles() ? vehicles.buildPrompt(character.position) : std::string{};
                     bool enteredCar = false;
-                    if (vehicles.hasVehicles() && !vehPrompt.empty() && enter && (!street.active() || (props.sitting<0 && props.held<0))) {
+                    if (vehicles.hasVehicles() && !vehPrompt.empty() && enter && (!street.active() || !isla || (props.sitting<0 && props.held<0))) {
                         if (vehicles.tryToggleEnterExit(character.position, character.charYawRad, scene, physics, character.weaponAudio())) {
                             character.hideWeaponsAndOpticForVehicle(scene);
                             m_wasInVehicle = true;
@@ -885,11 +899,11 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                     }
                     if (!enteredCar) {
                         const i32 nearDoor = scene.findNearestInteractiveDoor(character.position, cam.forward(), 2.45f);
-                        if(street.active() && props.interact(scene,physics,character.position,cam.forward(),ci,lmb||pad.fire,
+                        if(street.active() && isla && props.interact(scene,physics,character.position,cam.forward(),ci,lmb||pad.fire,
                            game.slot==0 && game.stunt==StreetGame::None && !character.ragdollTelemetry().isKo,dt,doorPromptText)){
                             ci.wavePressed=false;
                             if(props.sitting>=0) ci.jumpPressed=ci.slidePressed=false;
-                        } else if (street.active() && vehPrompt.empty() &&
+                        } else if (street.active() && isla && vehPrompt.empty() &&
                             destruction.furniture(scene,physics,character.position,cam.forward(),ci.wavePressed,dt)){
                             doorPromptText="[E / D-right]  Push chair    [Crouch + use]  Sit";
                             ci.wavePressed=false;
@@ -1114,7 +1128,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                     }
                 }
                 if (!vehicles.isInVehicle()) {
-                    if(street.active()) props.pose(scene,physics,character.position,cam.forward(),ci,std::clamp(dt,0.f,.08f));
+                    if(street.active() && isla) props.pose(scene,physics,character.position,cam.forward(),ci,std::clamp(dt,0.f,.08f));
                     const bool westTest=testWalk && street_perf::enabled && std::getenv("IV_WEST_INTERIOR");
                     if(westTest){
                         ci.moveForward=character.position.x>84.1f?.55f:0.f;

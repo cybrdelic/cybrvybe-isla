@@ -106,7 +106,9 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         }
         return;
     }
-    if (tag == 0u || uSettings.envMapParams.z >= -1.5) return;
+    if (tag == 0u) return;
+    bool sceneAgnosticTag = (tag == 5u || tag == 6u || tag == 8u || tag == 13u || tag == 14u);
+    if (!sceneAgnosticTag && uSettings.envMapParams.z >= -1.5) return;
 
     float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, hit.normal)));
     float distFade = (1.0-smoothstep(3.5,48.0,hit.t));

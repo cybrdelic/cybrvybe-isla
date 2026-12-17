@@ -19,18 +19,34 @@ bool StreetWalk::begin(const Scene& scene, const PhysicsWorld& world, PhysicalCa
         return true;
     };
     saved = cam;
+    bool usedManifestSpawn = false;
     if (!place(cam.position)) {
         bool found = false;
-        for (const auto& preset : scene.environment().cameraPresets) {
-            if (!place(preset.position)) continue;
-            cam.applyCameraPreset(preset);
+        if (scene.environment().hasPlayerSpawn) {
+            const glm::vec3 sp = scene.environment().playerSpawnPos;
+            if (place(sp + glm::vec3(0.f, 2.5f, 0.f))) {
+                usedManifestSpawn = true;
+                found = true;
+            }
+        }
+        if (!found) {
+            for (const auto& preset : scene.environment().cameraPresets) {
+                if (!place(preset.position)) continue;
+                cam.applyCameraPreset(preset);
+                found = true;
+                break;
+            }
+        }
+        if (!found && scene.environment().hasPlayerSpawn) {
+            const auto floor = world.raycast(scene, scene.environment().playerSpawnPos + glm::vec3(0.f, 3.f, 0.f), glm::vec3(0.f, -1.f, 0.f), 10.f, true);
+            spawn = floor.hit ? floor.point : scene.environment().playerSpawnPos;
+            usedManifestSpawn = true;
             found = true;
-            break;
         }
         if (!found) return false;
     }
     // Camera measures from +X. Character heading measures from +Z.
-    yaw = glm::radians(90.f - cam.yawDeg);
+    yaw = usedManifestSpawn ? scene.environment().playerSpawnYawRad : glm::radians(90.f - cam.yawDeg);
     playing = true;
     wasAirborne = wasSliding = wasParkour = false;
     previousSpeed = cooldown = 0;

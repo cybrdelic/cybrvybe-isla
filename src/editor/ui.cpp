@@ -323,7 +323,7 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             realFps=float((renderer.completedFrames-firstFrame)/(now-sampleStart));
             sampleStart=now;firstFrame=renderer.completedFrames;
         }
-        street_hud::draw(controller,camera,visible,realFps,renderer.isDlssFGActive(),scene.eastInstalled);
+        street_hud::draw(controller,camera,visible,realFps,renderer.isDlssFGActive(),scene.eastInstalled,streetScene);
         return;
     }
     if (!visible) {

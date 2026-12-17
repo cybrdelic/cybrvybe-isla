@@ -61,6 +61,26 @@ float valueNoise3D(vec3 p) {
     return mix(nxy0, nxy1, u.z);
 }
 
+// Analytical value + gradient (vec3(val, dv/dx, dv/dy)) from the exact same 4 lattice hashes as valueNoise2D.
+vec3 valueNoise2DGrad(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    return vec3(
+        a + k1 * u.x + k2 * u.y + k3 * u.x * u.y,
+        du.x * (k1 + k3 * u.y),
+        du.y * (k2 + k3 * u.x)
+    );
+}
+
 float fbm3D(vec3 p) {
     float v = 0.0;
     float amp = 0.5;
@@ -642,20 +662,35 @@ void evaluateProceduralSurface(MaterialGPU mat, vec3 worldPos, vec2 uv, vec3 T, 
         vec3 grad3D = vec3(hx - h0, hy - h0, hz - h0) / eps;
         applySurfaceGradientNormal(surf.normal, grad3D, 0.015 * mat.normalStrength);
     } else if (ptype == 5u) {
-        // 5: Smooth Wind-Rippled Reflecting Pool Water (+ live 2D Wave PDE surface slopes & cross-capillary breeze!)
-        float eps = 0.022;
+        // 5: Smooth Wind-Rippled Water (crystal-clear flowing alpine stream when normalStrength < 0.30; reflecting pool + 2D Wave PDE otherwise)
         float tW = uSettings.time;
-        float h0 = waterHeightField(p, tW) + 0.0032 * sin(worldPos.x * 4.6 + worldPos.z * 3.1 - tW * 1.45) * cos(worldPos.z * 5.3 - worldPos.x * 2.4 + tW * 1.15);
-        float hx = waterHeightField(p + vec3(eps, 0.0, 0.0), tW) + 0.0032 * sin((worldPos.x + eps) * 4.6 + worldPos.z * 3.1 - tW * 1.45) * cos(worldPos.z * 5.3 - (worldPos.x + eps) * 2.4 + tW * 1.15);
-        float hz = waterHeightField(p + vec3(0.0, 0.0, eps), tW) + 0.0032 * sin(worldPos.x * 4.6 + (worldPos.z + eps) * 3.1 - tW * 1.45) * cos((worldPos.z + eps) * 5.3 - worldPos.x * 2.4 + tW * 1.15);
-        vec3 grad3D = vec3(hx - h0, 0.0, hz - h0) * (3.2 / eps);
-        if (uFxSim.waterSimParams.x > 1.0) {
-            float etaM;
-            vec2 pdeSlope;
-            sampleWaterWavePDE(worldPos.xz, length(worldPos - uCam.position.xyz), etaM, pdeSlope);
-            grad3D.xz += pdeSlope * 1.45;
+        if (mat.normalStrength < 0.30) {
+            float camDist = length(worldPos - uCam.position.xyz);
+            float nearFade = smoothstep(42.0, 2.5, camDist);
+            // Lively crystal-clear Yosemite snowmelt ripples flowing downstream (+X) with crisp sky/sun facets & zero DLSS-RR aliasing
+            vec2 flowA = vec2(worldPos.x * 1.45 - tW * 0.85, worldPos.z * 2.10);
+            vec2 flowB = vec2(worldPos.x * 3.10 - tW * 1.38 + 3.7, worldPos.z * 3.90 + 1.9);
+            vec2 flowC = vec2(worldPos.x * 6.20 - tW * 1.95 - 2.1, worldPos.z * 7.40 - 4.3);
+            vec3 gA = valueNoise2DGrad(flowA);
+            vec3 gB = valueNoise2DGrad(flowB);
+            vec3 gC = (nearFade > 0.05) ? valueNoise2DGrad(flowC) : vec3(0.5, 0.0, 0.0);
+            vec2 slopeXZ = gA.yz * 0.48 + gB.yz * (0.34 * (0.35 + 0.65 * nearFade)) + gC.yz * (0.18 * nearFade);
+            vec3 grad3D = vec3(slopeXZ.x, 0.0, slopeXZ.y) * max(0.50, mat.proceduralScale);
+            applySurfaceGradientNormal(surf.normal, grad3D, clamp(mat.normalStrength, 0.06, 0.28));
+        } else {
+            float eps = 0.022;
+            float h0 = waterHeightField(p, tW) + 0.0032 * sin(worldPos.x * 4.6 + worldPos.z * 3.1 - tW * 1.45) * cos(worldPos.z * 5.3 - worldPos.x * 2.4 + tW * 1.15);
+            float hx = waterHeightField(p + vec3(eps, 0.0, 0.0), tW) + 0.0032 * sin((worldPos.x + eps) * 4.6 + worldPos.z * 3.1 - tW * 1.45) * cos(worldPos.z * 5.3 - (worldPos.x + eps) * 2.4 + tW * 1.15);
+            float hz = waterHeightField(p + vec3(0.0, 0.0, eps), tW) + 0.0032 * sin(worldPos.x * 4.6 + (worldPos.z + eps) * 3.1 - tW * 1.45) * cos((worldPos.z + eps) * 5.3 - worldPos.x * 2.4 + tW * 1.15);
+            vec3 grad3D = vec3(hx - h0, 0.0, hz - h0) * (3.2 / eps);
+            if (uFxSim.waterSimParams.x > 1.0) {
+                float etaM;
+                vec2 pdeSlope;
+                sampleWaterWavePDE(worldPos.xz, length(worldPos - uCam.position.xyz), etaM, pdeSlope);
+                grad3D.xz += pdeSlope * 1.45;
+            }
+            applySurfaceGradientNormal(surf.normal, grad3D, max(0.38, mat.normalStrength));
         }
-        applySurfaceGradientNormal(surf.normal, grad3D, max(0.38, mat.normalStrength));
     } else if (ptype == 6u) {
         // 6: Velvet Cloth weave (preserves deep saturated dye)
         float weaveX = sin(uv.x * 180.0 * scale);

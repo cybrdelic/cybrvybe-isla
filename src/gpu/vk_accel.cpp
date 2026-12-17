@@ -1857,7 +1857,8 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     // With stable street topology amortize periodic rebuilds over ~4s at 60 Hz.
     // Count, layout and BLAS identity changes always force a rebuild.
     static const bool shortRefits=std::getenv("IV_SHORT_REFITS")!=nullptr;
-    const u32 dryRefits=scene.activeShowcase()==ShowcaseSceneId::IslaVista && !shortRefits?256u:128u;
+    const u32 dryRefits=(scene.activeShowcase()==ShowcaseSceneId::IslaVista ||
+                         scene.activeShowcase()==ShowcaseSceneId::SimulatureForest) && !shortRefits?256u:128u;
     const bool canRefit = (m_tlas != VK_NULL_HANDLE)
                        && m_tlasAllowsUpdate
                        && (count == m_tlasBuiltCount)

@@ -4453,6 +4453,7 @@ void Scene::stepPhysicalEmbers3D(const PhysicsWorld& physics, glm::vec3 camPos, 
             m_registry.emplace<Transform>(e, tf);
             m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
             m_registry.emplace<MeshRenderer>(e, MeshRenderer{m_emberShardMeshId, m_emberPlanckMats[4], false, false});
+            m_registry.emplace<VisualEffect>(e);
             m_emberShards[i].entity = e;
             m_emberShards[i].seed = std::fmod(static_cast<f32>(i) * 0.6180339887f + 0.271f, 1.0f);
         }

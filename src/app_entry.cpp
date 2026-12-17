@@ -2327,7 +2327,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         if (!deferStreetHud)
             ui.draw(scene, camera, physics, renderer, settings, controller, modifiers, clock.fps(), actions);
 
-        if (showAvatar && watch.enabled) {
+        if (showAvatar && (watch.enabled || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest)) {
             // Enter with the saved spawn, not the offset third-person camera.
             if (restorePlayer) controller.street=transfer.walk;
             controller.enterPlayMode(window, camera, scene, physics, actions);
@@ -2391,11 +2391,12 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             }
             s_mycelKeyPrev = mDown;
 
-            const bool nDown = forestInput && (glfwGetKey(window, GLFW_KEY_N) == GLFW_PRESS);
+            const bool nDown = forestInput && ((glfwGetKey(window, GLFW_KEY_F10) == GLFW_PRESS)
+                || (!controller.vehicles.isInVehicle() && glfwGetKey(window, GLFW_KEY_N) == GLFW_PRESS));
             if (nDown && !s_seasonKeyPrev) {
                 simulature_forest::setSeason(scene, (simulature_forest::activeSeason() + 1) % 3);
                 settings.applySceneEnvironmentFX(scene.environment());
-                controller.todNoticeText = std::string("Season: ") + simulature_forest::activeSeasonName() + "   [N] Cycle";
+                controller.todNoticeText = std::string("Season: ") + simulature_forest::activeSeasonName() + "   [F10 / N] Cycle";
                 controller.todNoticeTimer = 3.8f;
                 renderer.syncSceneResources(scene);
                 renderer.requestDlssReset();
@@ -2648,8 +2649,10 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             if (controller.street.active()) {
                 const auto tel = controller.character.ragdollTelemetry();
                 const auto p=controller.character.position;
-                if (tel.weaponShotsFired>controller.people.lastReport) controller.people.alert(p);
-                controller.people.lastReport=tel.weaponShotsFired;
+                if (scene.activeShowcase() == ShowcaseSceneId::IslaVista) {
+                    if (tel.weaponShotsFired>controller.people.lastReport) controller.people.alert(p);
+                    controller.people.lastReport=tel.weaponShotsFired;
+                }
                 if (controller.game.observe(tel.weaponShotsFired,p.x,p.y,p.z,tel.isAirborne,tel.isKo,dt))
                     controller.gamepad.play(Feedback::Pulse);
                 if (controller.game.health <= 0.f) {

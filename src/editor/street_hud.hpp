@@ -175,7 +175,7 @@ struct Canvas {
 // The HUD and pause guide share the same rows. Reserve space below the
 // radar and telemetry, leaving the projection center unchanged.
 struct Binding { const char* action; const char* keys; };
-inline void controls(Canvas& c, const GameplayController& ctl, float w, float bottom, bool guide=false) {
+inline void controls(Canvas& c, const GameplayController& ctl, float w, float bottom, bool guide=false, bool isIsla=true) {
     const bool drive = ctl.vehicles.isInVehicle();
     const Binding foot[] = {
         {"Move","LS / WASD"},{"Look","RS / Mouse"},{"Run","L3"},{"Sprint","Hold L3 / Shift"},
@@ -186,7 +186,8 @@ inline void controls(Canvas& c, const GameplayController& ctl, float w, float bo
         {"Fire","R2 / LMB"},{"Reload","L2+Square / R"},
         {"View","Touch / V"},{"Aim view","L2+R3 / V"},{"Shoulder","L2+Left / X"},{"Zoom","L2+Up / B"},
         {"Light","Up / L"},{"Trial","Down / Y"},
-        {"Map","Pause / M"},{"Pause","Options / Esc"},{"Guide / Studio","F6 / Tab"},{"Courier","F7"},{"Save","F8"},{"Strafe lock","N key"}
+        {isIsla?"Map":"Mycelium X-Ray",isIsla?"Pause / M":"M"},{"Pause","Options / Esc"},{"Guide / Studio","F6 / Tab"},
+        {isIsla?"Courier":"Season",isIsla?"F7":"F10 / N"},{isIsla?"Save":"Time of Day",isIsla?"F8":"F9"},{"Strafe lock","N key"}
     };
     const Binding car[] = {
         {"Steer","LS / A D"},{"Accelerate","R2 / W"},{"Brake / reverse","L2 / S"},
@@ -194,8 +195,8 @@ inline void controls(Canvas& c, const GameplayController& ctl, float w, float bo
         {"Orbit","RS / Mouse"},{"View","Touch / V"},{"Rear view","R3 / C"},
         {"Turn","O+Left/Right | , ."},{"Hazard","O+Down | /"},{"Lights","Right / H"},{"RAV4 lock","Up / B"},{"Handling","Left / G"},
         {"Manual","Cross / N"},{"Downshift","L1 / ["},{"Upshift","Square / ]"},
-        {"Trial","Down / T"},{"Courier","F7"},{"Save","F8"},
-        {"Map","Pause / M"},{"Pause","Options / Esc"},{"Guide / Studio","F6 / Tab"}
+        {"Trial","Down / T"},{isIsla?"Courier":"Season",isIsla?"F7":"F10"},{isIsla?"Save":"Time of Day",isIsla?"F8":"F9"},
+        {isIsla?"Map":"Mycelium X-Ray",isIsla?"Pause / M":"M"},{"Pause","Options / Esc"},{"Guide / Studio","F6 / Tab"}
     };
     const auto* entries = drive ? car : foot;
     const int count = drive ? int(sizeof car/sizeof *car) : int(sizeof foot/sizeof *foot);
@@ -216,7 +217,7 @@ inline void controls(Canvas& c, const GameplayController& ctl, float w, float bo
         c.text(x+cell-14,y,size,sea,e.keys,1.f);
     }
 }
-inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool visible,float realFps,bool generated,bool east=true){
+inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool visible,float realFps,bool generated,bool east=true,bool isIsla=true){
     const auto& g=ctl.game;
     auto* vp=ImGui::GetMainViewport();
     const float scale=std::max(.05f,std::min(vp->Size.x/760.f,vp->Size.y/560.f));
@@ -226,16 +227,17 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
     auto p=G::places[g.objective];
     char buf[100];
     if(g.screen==G::Play){
-        controls(c,ctl,w,h-5);
+        controls(c,ctl,w,h-5,false,isIsla);
         if(!visible) return;
         const float hudBottom=h-101;
         const auto* activeVeh = ctl.vehicles.isInVehicle() ? ctl.vehicles.activeVehicle() : nullptr;
         using Trial = handling::Trial;
         const auto& trial = activeVeh ? activeVeh->trial : ctl.footTrial;
         const auto& job=ctl.courier;
-        const bool navigating=job.active() || trial.phase==Trial::Ready || trial.phase==Trial::Running;
+        const bool trialNav = trial.phase==Trial::Ready || trial.phase==Trial::Running;
+        const bool navigating=(isIsla && job.active()) || trialNav;
         float markerY=1.65f;
-        if(job.active()){
+        if(isIsla && job.active()){
             const auto goal=job.target();
             p={goal.label,goal.x,goal.z};
             if(job.phase==Courier::Board){
@@ -249,13 +251,13 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
                               job.phase==Courier::Transit && job.stop>0 ? "Hold still" : goal.label;
             std::snprintf(buf,sizeof buf,"%s   %.1fs   F7 Cancel",label,std::max(0.f,120.f-job.elapsed));
             c.title(x,56,14,sand,buf,.5f);
-        } else if(job.notice>0){
+        } else if(isIsla && job.notice>0){
             if(job.phase==Courier::Complete)
                 std::snprintf(buf,sizeof buf,"Delivered  %.0f   Best %.0f   Jobs %d%s",job.score,job.best,job.completed,job.saveFailed?"  Unsaved":"");
             else std::snprintf(buf,sizeof buf,"Delivery failed   F7 Retry");
             c.title(x,56,14,sand,buf,.5f);
         }
-        if(navigating && !job.active()){
+        if(trialNav && !(isIsla && job.active())){
             const auto& gate=trial.points[trial.next];
             p={"Time trial",gate.x,gate.z};
             markerY=gate.y+1.4f;
@@ -264,7 +266,7 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
         const float speed = activeVeh
             ? std::clamp(std::hypot(activeVeh->vx, activeVeh->vz) / 48.0f, 0.0f, 1.0f)
             : (std::hypot(vel.x,vel.z)/std::max(.1f,ctl.character.sprintSpeed));
-        c.radar(84,hudBottom-86,pos,f,p,g.health,speed);
+        if(isIsla) c.radar(84,hudBottom-86,pos,f,p,g.health,speed);
         const float heading=std::atan2(f.x,-f.z)*57.29578f;
         const char* dirs[]={"N","NE","E","SE","S","SW","W","NW"};
         for(int i=0;i<72;i++){
@@ -277,7 +279,7 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
         }
         const float dx=p.x-pos.x,dz=p.z-pos.z,dist=std::hypot(dx,dz);
         const float delta=std::remainder(std::atan2(dx,-dz)*57.29578f-heading,360.f);
-        if(navigating || !g.arrived) {
+        if(navigating || (isIsla && !g.arrived)) {
             float u=x+std::clamp(delta*2.74f,-157.f,157.f);
             c.pin(u,11,ink,6);c.pin(u,11,sand,4.8f);
         }
@@ -288,14 +290,14 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
             if(generated)c.title(w-16,29,11,sea,"2x FG",1);
         }
         auto clip=camera.projMatrix()*camera.viewMatrix()*glm::vec4(p.x,markerY,p.z,1);
-        if(!g.aiming && (navigating || !g.arrived) && clip.w>.03f && std::abs(clip.x)<clip.w*.88f && std::abs(clip.y)<clip.w*.72f) {
+        if(!g.aiming && (navigating || (isIsla && !g.arrived)) && clip.w>.03f && std::abs(clip.x)<clip.w*.88f && std::abs(clip.y)<clip.w*.72f) {
             const float u=x*(1+clip.x/clip.w),v=y*(1+clip.y/clip.w);
             if(std::hypot(u-x,v-y)>36){
                 std::snprintf(buf,sizeof buf,"%.0f m",dist);
                 c.pin(u,v,ink,7); c.pin(u,v,sand,5.5f); c.title(u,v+8,12,paper,buf,.5f);
             }
         }
-        if(g.arrived && !navigating)c.title(21,hudBottom-172,13,sea,p.name);
+        if(isIsla && g.arrived && !navigating)c.title(21,hudBottom-172,13,sea,p.name);
         if(!ctl.doorPromptText.empty()) {
             const float bw = std::max(150.f, float(ctl.doorPromptText.size()) * 7.6f + 26.f);
             c.box(x - bw * 0.5f, hudBottom- 76.f, bw, 25.f, IM_COL32(10, 21, 30, 206), 6.f);
@@ -464,17 +466,20 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
         c.text(x,y+198,16,paper,"Mouse / Right stick     Release Q / L1 to equip",.5f,true);
         return;
     }
-    bool map=g.screen==G::Map,guide=g.screen==G::Guide;
+    bool map=isIsla && g.screen==G::Map,guide=g.screen==G::Guide;
     float a=x-(map?321.f:guide?352.f:174.f), b=y-(guide?222.f:177.f);
     c.line(a+28,b+12,a+56,b+12,sea,3);
-    c.text(a+26,b+22,14,sea,"ISLA VISTA     /     DEL PLAYA");
+    c.text(a+26,b+22,14,sea,isIsla?"ISLA VISTA     /     DEL PLAYA":"SIMULATURE     /     YOSEMITE FOREST");
     c.title(a+25,b+41,39,paper,map?"Waypoints":guide?"Controls":"Paused");
     if(guide){
-        controls(c,ctl,w,b+390,true);
+        controls(c,ctl,w,b+390,true,isIsla);
     }else{
-        const char* labels[]={"Resume","Map","Controls","Return to Studio"};
+        const char* islaLabels[]={"Resume","Map","Controls","Return to Studio"};
+        const char* forestLabels[]={"Resume","Controls","Return to Studio"};
+        const char** labels = isIsla ? islaLabels : forestLabels;
+        const int rowCount = map ? 3 : (isIsla ? 4 : 3);
         if(map)c.map(a+438,y+13,344,213,pos,f,g.row,true);
-        for(int i=0;i<(map?3:4);i++){
+        for(int i=0;i<rowCount;i++){
             float v=b+102.f+float(i)*49.f;
             if(i==g.row)c.line(a+23,v+30,a+32,v+10,sea,3);
             c.title(a+42,v+9,i==g.row?24.f:20.f,i==g.row?sea:paper,map?G::places[i].name:labels[i]);

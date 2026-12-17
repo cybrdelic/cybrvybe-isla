@@ -107,12 +107,12 @@ struct StreetGame {
         interrupt(); flash=0;
     }
     // Only Pause > Studio returns true. Each transition consumes the whole input frame.
-    bool navigate(const Input& b) {
+    bool navigate(const Input& b, bool allowMap = true) {
         if (paused()) { blockFire=true; queuedTap=0; }
         if (b.pause || (b.cancel && paused())) {
             if (screen==Play) { screen=Pause; row=0; }
             else if ((screen==Map || screen==Guide) && fromPause) {
-                row=screen==Map?1:2; screen=Pause;
+                row=(screen==Map)?1:(allowMap?2:1); screen=Pause;
             } else screen=Play;
         } else if (screen==Wheel) {
             if (!b.wheel) { equip(hover); screen=Play; }
@@ -124,22 +124,28 @@ struct StreetGame {
                 if (stick) mouseX=mouseY=0;
                 if (x*x+y*y>.09f) hover=direction(x,y);
             }
-        } else if (b.map || b.guide) {
-            Screen next=b.map?Map:Guide;
-            if (screen==next) { screen=fromPause?Pause:Play; row=b.map?1:2; }
+        } else if ((b.map && allowMap) || b.guide) {
+            Screen next=(b.map && allowMap)?Map:Guide;
+            if (screen==next) { screen=fromPause?Pause:Play; row=(next==Map)?1:(allowMap?2:1); }
             else { fromPause=screen==Pause; screen=next; row=objective; }
         } else if (screen==Play) {
             if (b.wheel) { screen=Wheel; hover=choice(); mouseX=mouseY=0; }
             else if (b.direct>=0 && b.direct<choices) equip(b.direct);
         } else if (screen==Guide) {
-            if (b.accept) { screen=fromPause?Pause:Play; row=2; }
+            if (b.accept) { screen=fromPause?Pause:Play; row=allowMap?2:1; }
         } else {
-            int count=screen==Map?3:4;
+            int count=screen==Map?3:(allowMap?4:3);
             row=(row+count+int(b.down)-int(b.up))%count;
             if (b.accept) {
                 if (screen==Map) { objective=row; screen=Play; arrived=false; }
-                else if (row==3) return true;
-                else { fromPause=true; screen=row==0?Play:row==1?Map:Guide; row=objective; }
+                else if (row==(allowMap?3:2)) return true;
+                else {
+                    fromPause=true;
+                    if (row==0) screen=Play;
+                    else if (allowMap && row==1) screen=Map;
+                    else screen=Guide;
+                    row=objective;
+                }
             }
         }
         return false;

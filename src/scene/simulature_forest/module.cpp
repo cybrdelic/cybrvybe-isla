@@ -523,7 +523,7 @@ void drawInspectorHud(const glm::vec3& eyePos, const glm::vec3& eyeFwd) {
     if (ImGui::Begin("Simulature Ecological Inspector", nullptr, flags)) {
         ImGui::TextColored(ImVec4(0.18f, 0.92f, 1.0f, 1.0f), "SIMULATURE v19 — WOOD WIDE WEB X-RAY");
         ImGui::Separator();
-        ImGui::Text("Season: %s   [N] Cycle", activeSeasonName());
+        ImGui::Text("Season: %s   [F10 / N] Cycle", activeSeasonName());
         ImGui::TextColored(ImVec4(0.18f, 0.92f, 1.0f, 1.0f), "Cyan Pulses: Ectomycorrhizal Carbon Trade");
         ImGui::TextColored(ImVec4(1.00f, 0.64f, 0.16f, 1.0f), "Amber Pulses: Saprotrophic Nurse-Log N/P");
         ImGui::TextColored(ImVec4(0.28f, 0.68f, 1.0f, 1.0f), "Blue Stratum: Subsurface Creek Aquifer");
@@ -546,7 +546,7 @@ void drawInspectorHud(const glm::vec3& eyePos, const glm::vec3& eyeFwd) {
             ImGui::TextDisabled("Aim at any tree within 40m to inspect its 200-yr ecology.");
         }
         ImGui::Separator();
-        ImGui::TextDisabled("[M] Toggle X-Ray   [N] Season   [F9] Time of Day");
+        ImGui::TextDisabled("[M] Toggle X-Ray   [F10/N] Season   [F9] Time of Day");
     }
     ImGui::End();
 }
@@ -592,54 +592,49 @@ void load(Scene& scene) {
         const std::string_view name(entry.name);
         if (name == "YosemiteAlpineCreek") {
             MaterialEntry water = materials::makeWater(entry.name);
-            water.gpu.baseColor = glm::vec4(0.94f, 0.98f, 0.99f, 1.0f);
+            water.gpu.baseColor = glm::vec4(0.95f, 0.99f, 1.00f, 1.0f);
             water.gpu.roughness = 0.012f;
             water.gpu.ior = 1.333f;
             water.gpu.transmission = 1.0f;
-            water.gpu.absorptionSigma = glm::vec4(0.34f, 0.12f, 0.09f, 0.0f);
-            water.gpu.proceduralScale = 4.2f;
-            water.gpu.normalStrength = 0.28f;
+            water.gpu.absorptionSigma = glm::vec4(0.24f, 0.092f, 0.064f, 0.0f);
+            water.gpu.proceduralScale = 1.65f;
+            water.gpu.normalStrength = 0.24f;
             entry.gpu = water.gpu;
-        } else if (name == "YosemiteCascadeFlow") {
-            entry.gpu.baseColor = glm::vec4(0.92f, 0.97f, 0.99f, 1.0f);
-            entry.gpu.roughness = 0.08f;
-            entry.gpu.ior = 1.333f;
-            entry.gpu.transmission = 0.36f;
-            entry.gpu.metallic = 0.0f;
-            setDetailTag(entry.gpu, 0u);
         } else if (name == "PonderosaNeedles" || name == "IncenseCedarFoliage") {
-            entry.gpu.flags = 0.25f;
+            entry.gpu.flags = 0.12f;
             entry.gpu.transmission = 0.0f;
             entry.gpu.metallic = 0.0f;
-            entry.gpu.roughness = 0.50f;
+            entry.gpu.roughness = 0.52f;
+            entry.gpu.normalStrength = 1.0f;
             setDetailTag(entry.gpu, 7u);
             ++backlitCount;
         } else if (name == "BlackOakFoliage" || name == "RiparianAlderFoliage") {
-            entry.gpu.flags = 0.30f;
+            entry.gpu.flags = 0.16f;
             entry.gpu.transmission = 0.0f;
             entry.gpu.metallic = 0.0f;
-            entry.gpu.roughness = 0.46f;
+            entry.gpu.roughness = 0.52f;
+            entry.gpu.normalStrength = 1.10f;
             setDetailTag(entry.gpu, 7u);
             ++backlitCount;
         } else if (name == "SierraMeadowGrass" || name == "RiparianSedge") {
-            entry.gpu.flags = 0.28f;
+            entry.gpu.flags = 0.14f;
             entry.gpu.transmission = 0.0f;
             entry.gpu.metallic = 0.0f;
-            entry.gpu.roughness = (name == "RiparianSedge") ? 0.56f : 0.68f;
+            entry.gpu.roughness = (name == "RiparianSedge") ? 0.62f : 0.72f;
             setDetailTag(entry.gpu, 7u);
             ++backlitCount;
         } else if (name == "YosemiteBrackenFern") {
-            entry.gpu.flags = 0.30f;
-            entry.gpu.transmission = 0.0f;
-            entry.gpu.metallic = 0.0f;
-            entry.gpu.roughness = 0.58f;
-            setDetailTag(entry.gpu, 7u);
-            ++backlitCount;
-        } else if (name == "SierraManzanita") {
-            entry.gpu.flags = 0.25f;
+            entry.gpu.flags = 0.16f;
             entry.gpu.transmission = 0.0f;
             entry.gpu.metallic = 0.0f;
             entry.gpu.roughness = 0.62f;
+            setDetailTag(entry.gpu, 7u);
+            ++backlitCount;
+        } else if (name == "SierraManzanita") {
+            entry.gpu.flags = 0.14f;
+            entry.gpu.transmission = 0.0f;
+            entry.gpu.metallic = 0.0f;
+            entry.gpu.roughness = 0.66f;
             setDetailTag(entry.gpu, 7u);
             ++backlitCount;
         } else if (name == "ForestMossCushion") {
@@ -728,6 +723,8 @@ void load(Scene& scene) {
         } else if (mname.starts_with("MicroMid/FallenPineDuff_") || mname.starts_with("FallenPineDuff_") ||
                    mname.starts_with("SierraMeadowGrass_")) {
             g_xrayHideEntities.push_back(e);
+        } else if (mname == "YosemiteAlpineCreek") {
+            mr.castShadows = false;
         } else if (mname == "WildlifeHawk") {
             mr.castShadows = true;
             g_hawkEntities.push_back(e);
@@ -769,8 +766,8 @@ void load(Scene& scene) {
     env.defaultShutterInv = 250.0f;
     env.defaultISO = 100.0f;
     env.defaultColorGrading = true;
-    env.defaultColorContrast = 1.05f;
-    env.defaultColorSaturation = 0.98f;
+    env.defaultColorContrast = 1.09f;
+    env.defaultColorSaturation = 0.96f;
     env.defaultBloomStrength = 0.012f;
     env.interactiveRenderScale = 0.67f;
 
