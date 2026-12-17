@@ -316,7 +316,13 @@ public:
     void resolveCharacterCollision(glm::vec3& playerPos, glm::vec3& playerVel, f32 radius) const;
 
 private:
-    bool loadOneVehicle(Scene& scene, const PhysicsWorld& physics, const VehicleProfile& prof, glm::vec3 spawnXZ, f32 spawnYawRad);
+    struct SharedVehiclePart {
+        u32 meshId = 0;
+        u32 materialId = 0;
+        glm::mat4 localM{1.0f};
+    };
+    std::unordered_map<std::string, std::vector<SharedVehiclePart>> m_sharedTemplates;
+    bool loadOneVehicle(Scene& scene, const PhysicsWorld& physics, const VehicleProfile& prof, glm::vec3 spawnXZ, f32 spawnYawRad, bool sharedTraffic = false);
     void stepVehicleSubstep(DrivableVehicle& v, const VehicleInput& in, f32 dt,
                             Scene& scene, const PhysicsWorld& physics, WeaponAudioEngine& audio, DestructionSystem* destruction);
     void solveVehicleObstaclesAndCrashes(DrivableVehicle& v, glm::vec3 previous,

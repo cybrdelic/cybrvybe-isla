@@ -24,49 +24,59 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 STUDIO_DIR = ROOT / "build-fast" / "published"
-OUT_ROOT = ROOT / "renders" / "kino_isla"
+OUT_ROOT = ROOT / "renders" / "kino_isla_v5"
 PREVIEW_DIR = OUT_ROOT / "preview"
 SEQ_DIR = OUT_ROOT / "frames"
-OUT_MP4 = ROOT / "renders" / "CybrVybe_IslaVista_Kino_Trailer_1080p.mp4"
+OUT_MP4 = ROOT / "renders" / "CybrVybe_IslaVista_v5_Kino_Trailer_1080p.mp4"
 AUDIO_QA = Path(r"C:\Users\alexf\.gemini\antigravity\brain\3995dd2c-3925-4cb1-9b93-0be63586c48a\scratch\audio_qa")
 
 FPS = 24
 W, H = 1920, 804  # True 2.39:1 CinemaScope active image
 
-# Astra 6.3 LOOKDEV_SPEC 6-shot Kino storyboard (world meters, Y up, 36mm horizontal gate)
+# CybrVybe Isla Vista v4.2 8-shot 30s CinemaScope Kino storyboard (world meters, Y up, 36mm gate)
+# Showcases: 53 overhauled roofs + 6570 cedar mansards, Class-A mirror-smooth Supra (parked & drifting),
+# Sea Lookout blufftop park & 4-wave Pacific Ocean, Camino Pescadero beach stairs from the sand,
+# coastal storm wet gutter reflections, glassy UCSB Lagoon + foothills, and Storke Plaza + 53m Storke Tower!
 # Format: (slug, n_frames, env_extra, kino_shot_str_or_None, preset)
 SHOTS = [
-    # 01 (00-04s): Del Playa Roofline — descending golden-hour dolly through palm parallax onto 6570 balconies & street
+    # 01 (00.0-04.0s): Del Playa Roofline — golden-hour aerial dolly across 6570 overlapping cedar shakes & overhauled roofs
     ("s01_roofline", 96, {},
-     "111.50,10.40,34.50,105.50,5.60,31.20,91.00,2.80,18.00,90.50,2.40,18.50,28.0", 32),
-    # 02 (04-07s): DEL PLAYA DR — 65mm telephoto glide onto weathered coastal street blade
-    ("s02_sign", 72, {},
-     "114.30,2.30,29.40,113.30,2.30,28.80,108.50,2.45,27.07,108.50,2.45,27.07,65.0", 32),
-    # 03 (07-11s): 6570 Architecture & Cedar Mansard — 32mm golden-hour glide across 3D overlapping cedar shakes, veranda & open sliders
-    ("s03_terrace", 96, {},
-     "102.40,3.45,25.60,93.20,3.85,25.10,95.40,4.55,14.80,91.80,4.80,14.20,32.0", 32),
-    # 04 (11-15s): 6570 Walk Edge — coastal storm wet gutter reflections + 65mm raindrop rings beside granular concrete!
-    ("s04_storm_curb", 96, {"IV_FORCE_STORM": "1"},
-     "97.20,0.58,29.60,91.80,0.58,28.65,84.50,0.38,24.80,82.00,0.38,24.40,38.0", 32),
-    # 05 (15-19s): Play driving — live red Toyota Supra 2JZ-GTE acceleration/drift down weathered Del Playa!
-    ("s05_drive", 96, {"CYBR_TEST_DRIVE": "0", "CYBR_TEST_DRIFT": "1"},
+     "108.50,11.60,37.80,101.50,9.40,35.20,89.50,6.20,17.00,87.50,5.60,16.00,28.0", 32),
+    # 02 (04.0-07.5s): Class-A Toyota Supra — low 32mm full-body mirror-smooth clearcoat showcase along Del Playa
+    ("s02_supra_hero", 84, {},
+     "97.40,1.38,35.60,100.60,1.28,34.90,103.60,0.72,32.10,103.40,0.76,32.00,32.0", 32),
+    # 03 (07.5-11.5s): Live Class-A Supra Drive — 2JZ-GTE acceleration & drift down weathered Del Playa
+    ("s03_supra_drive", 96, {"CYBR_TEST_DRIVE": "0", "CYBR_TEST_DRIFT": "1"},
      None, 32),
-    # 06 (19-23s): 6570 Afternoon after rain — residual wet asphalt glistening under 18-deg low golden sun
-    ("s06_after_rain", 96, {"IV_RESIDUAL_WET": "1"},
-     "88.94,2.17,31.61,90.14,2.42,31.83,90.40,2.85,19.75,90.40,2.85,19.75,24.0", 32),
+    # 04 (11.5-15.5s): Sea Lookout Blufftop Park -> Camino Pescadero Stairs -> 4-wave Pacific Ocean swells
+    ("s04_lookout_ocean", 96, {},
+     "32.00,10.20,46.00,24.80,9.50,50.50,20.00,-2.00,78.00,18.00,-2.30,82.00,18.0", 32),
+    # 05 (15.5-19.0s): Sandy Beach Looking Up — switchback timber stair tower & 10.2m sandstone bluffs
+    ("s05_beach_stairs", 84, {},
+     "32.00,-8.55,94.00,27.00,-8.40,91.80,21.20,-4.20,80.50,20.60,-3.60,79.80,18.0", 32),
+    # 06 (19.0-22.5s): Coastal Storm — wet gutter reflections & raindrop rings beside granular concrete
+    ("s06_storm_curb", 84, {"IV_FORCE_STORM": "1"},
+     "97.20,0.58,29.60,91.80,0.58,28.65,84.50,0.38,24.80,82.00,0.38,24.40,38.0", 32),
+    # 07 (22.5-26.0s): UCSB Campus Lagoon — sweeping coastal glide over glassy teal lagoon, footbridge, bike roundabouts & Storke Tower
+    ("s07_ucsb_lagoon", 84, {},
+     "816.00,44.00,208.00,792.00,36.00,182.00,724.00,14.00,48.00,722.00,17.00,38.00,20.0", 32),
+    # 08 (26.0-30.0s): UCSB Storke Plaza — golden-hour wide push-in framing full brick plaza, hero palms & full 53m fluted Storke Tower
+    ("s08_storke_plaza", 96, {},
+     "780.00,9.50,88.00,768.00,8.20,74.00,722.00,19.00,6.00,722.00,22.00,6.00,18.0", 32),
 ]
 
 
 def locate_studio_exe() -> Path:
     cands = [
+        ROOT / "build-fast" / "cybrvybe_engine.exe",
         ROOT / "build-fast" / "cybrvybe_studio.exe",
-        ROOT / "build-fast" / "Release" / "cybrvybe_studio.exe",
+        ROOT / "build-fast" / "Release" / "cybrvybe_engine.exe",
         STUDIO_DIR / "cybrvybe_studio.exe",
     ]
     for p in cands:
         if p.is_file():
             return p
-    raise FileNotFoundError(f"cybrvybe_studio.exe not found in {cands}")
+    raise FileNotFoundError(f"cybrvybe_engine.exe not found in {cands}")
 
 
 def run_shot(exe: Path, slug: str, n_frames: int, env_extra: dict, kino_spec: str | None,
@@ -204,19 +214,23 @@ def build_kino_soundtrack(total_sec: float, shot_bounds: list[tuple[str, float, 
         fd = min(int(0.40 * sr), ln // 4)
         env[:fd] = 0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, fd, dtype=np.float32))
         env[-fd:] = 0.5 + 0.5 * np.cos(np.linspace(0.0, math.pi, fd, dtype=np.float32))
-        if slug == "s04_storm_curb":
+        if slug == "s06_storm_curb":
             rn = rng.standard_normal(ln).astype(np.float32)
             rain_lo = np.convolve(rn, np.ones(7, dtype=np.float32) / 7.0, mode="same") * 0.20
             rain_hi = (rn - np.convolve(rn, np.ones(5, dtype=np.float32) / 5.0, mode="same")) * 0.085
             rain = rain_lo + rain_hi
             L[i0:i1] += rain * env
             R[i0:i1] += np.roll(rain, 95) * env
-        elif slug == "s05_drive":
+        elif slug == "s03_supra_drive":
             supra = load_wav_mono(AUDIO_QA / "engine_supra_i6.wav")
             if supra is not None and len(supra) > 0:
                 smooth_loop = tile_crossfade(supra, ln, fade_samples=2400)
                 L[i0:i1] += smooth_loop * 0.44 * env
                 R[i0:i1] += smooth_loop * 0.44 * env
+        elif slug in ("s04_lookout_ocean", "s05_beach_stairs"):
+            # Swell Pacific surf slightly closer on coastal bluff & sandy beach shots
+            L[i0:i1] += surf_lo[i0:i1] * 0.14 * env
+            R[i0:i1] += np.roll(surf_lo, 310)[i0:i1] * 0.14 * env
 
     # Master cosine fade in/out + two-pass EBU R128 loudnorm (-14 LUFS, -1.5 dBTP, ZERO clicks!)
     mf = min(int(0.85 * sr), n // 6)
@@ -279,9 +293,11 @@ def encode_trailer(all_frames: list[Path], shot_bounds: list[tuple[str, float, f
         )
 
     title("I S L A   V I S T A", 0.35, 3.60, 72, 26, 0.90)
-    title("DEL PLAYA DRIVE", 4.30, 6.80, 1008, 18, 0.72)
-    title("COASTAL STORM", 11.30, 14.60, 1008, 18, 0.72)
-    title("CYBRVYBE  ·  ISLA VISTA", total_sec - 1.25, total_sec - 0.05, 540, 38, 0.96)
+    title("DEL PLAYA DRIVE", 4.30, 7.20, 1008, 18, 0.72)
+    title("PACIFIC BLUFFS  &  BEACH ACCESS", 11.80, 18.60, 1008, 18, 0.72)
+    title("COASTAL STORM", 19.30, 22.10, 1008, 18, 0.72)
+    title("UC SANTA BARBARA  ·  STORKE PLAZA", 22.80, 28.40, 1008, 18, 0.74)
+    title("CYBRVYBE  ·  ISLA VISTA", total_sec - 1.35, total_sec - 0.05, 540, 38, 0.96)
 
     OUT_MP4.parent.mkdir(parents=True, exist_ok=True)
     cmd = [

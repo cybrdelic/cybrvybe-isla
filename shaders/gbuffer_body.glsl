@@ -59,7 +59,7 @@ void main() {
     HitSurface hit;
     vec2 hitDUVdx, hitDUVdy;
     bool hitHasGrad;
-    tracePrimaryRayQueryWithGrad(ro, rd, uv, 0.0012, 500.0, 0x08u, false, hit, hitDUVdx, hitDUVdy, hitHasGrad);
+    tracePrimaryRayQueryWithGrad(ro, rd, uv, 0.0012, 14000.0, 0x08u, false, hit, hitDUVdx, hitDUVdy, hitHasGrad);
 
     // =========================================================================
     // TRUE PATH-TRACED FIREARM OPTICS (AR Multi-Coated Glass + Parallax-Free
@@ -179,22 +179,22 @@ void main() {
 
         // Advance primary ray straight through the optical glass element!
         rayOrigin = hit.pos + rayDir * 0.0005;
-        tracePrimaryRayQueryWithGrad(rayOrigin, rayDir, uv, 0.00025, 500.0, 0x08u, false, hit, hitDUVdx, hitDUVdy, hitHasGrad);
+        tracePrimaryRayQueryWithGrad(rayOrigin, rayDir, uv, 0.00025, 14000.0, 0x08u, false, hit, hitDUVdx, hitDUVdy, hitHasGrad);
     }
 
     if (!hit.hit) {
-        vec4 prevClip = uCam.prevViewProj * vec4(uCam.prevPosition.xyz + rayDir * 1000.0, 1.0);
+        vec4 prevClip = uCam.prevViewProj * vec4(uCam.prevPosition.xyz + rayDir * 20000.0, 1.0);
         vec2 skyMv = (prevClip.w > 1e-4)
             ? (uv - ((prevClip.xy / prevClip.w) * 0.5 + 0.5))
             : vec2(2.0);
 
         imageStore(uGPosDepth, px, vec4(rayDir, -1.0));
-        imageStore(uNormalDepth, px, vec4(-rayDir, 1000.0));
+        imageStore(uNormalDepth, px, vec4(-rayDir, 20000.0));
         imageStore(uGGeomNormal, px, vec4(-rayDir, 1.0));
         imageStore(uAlbedo, px, vec4(opticTrans, 1.0));
         if (opticHasReticle || (passedThroughOptic && dot(rayDir,rd)<0.99995)) skyMv=vec2(2.0);
         imageStore(uMotionId, px, vec4(skyMv, 0.0, 0.0));
-        imageStore(uSpecRaw, px, vec4(passedThroughOptic ? opticAddEmis : vec3(0.0), 1000.0));
+        imageStore(uSpecRaw, px, vec4(passedThroughOptic ? opticAddEmis : vec3(0.0), 20000.0));
         return;
     }
 
@@ -237,14 +237,14 @@ void main() {
             accumPremulAlb  += w * dSurf.albedo;
             accumPremulEmis += w * dSurf.emissive;
             accumTrans      *= (1.0 - dAlpha);
-            if (accumTrans < 0.02 || hit.t >= 499.99) {
+            if (accumTrans < 0.02 || hit.t >= 13999.0) {
                 hit.hit = false;
                 break;
             }
             HitSurface nextHit;
             vec2 nDUVdx = vec2(0.0), nDUVdy = vec2(0.0);
             bool nHasGrad = false;
-            tracePrimaryRayQueryWithGrad(rayOrigin, rayDir, uv, hit.t + 0.0005, 500.0, 0x08u, (layer == 2), nextHit, nDUVdx, nDUVdy, nHasGrad);
+            tracePrimaryRayQueryWithGrad(rayOrigin, rayDir, uv, hit.t + 0.0005, 14000.0, 0x08u, (layer == 2), nextHit, nDUVdx, nDUVdy, nHasGrad);
             hit = nextHit;
             hitDUVdx = nDUVdx;
             hitDUVdy = nDUVdy;
@@ -287,7 +287,7 @@ void main() {
             surf.metallic = 0.0;
         } else {
             applyCoastalSurfaceRealism(mat, hit, V, surf);
-            if(((mat.gltfAuthored>>8u)&255u)==27u)
+            if(((mat.gltfAuthored>>8u)&255u)==39u)
                 rainMeta=vehicleLayerMeta(hit,surf.normal,V,surf.metallic,rainMeta);
         }
     }
@@ -326,7 +326,7 @@ void main() {
     imageStore(uMotionId, px, vec4(mv, packedPrevDist, packPrimaryHitMeta(hit.materialId, hit.frontFace)));
     bool reusable = primaryWater.w<0. && uSettings.envMapParams.z < -1.5 &&
         !passedThroughOptic && all(equal(surf.emissive,vec3(0.))) && rainMeta<=0. &&
-        ((mat.gltfAuthored>>8u)&255u)!=27u && isFiniteVec3(primaryWater.xyz);
+        ((mat.gltfAuthored>>8u)&255u)!=39u && isFiniteVec3(primaryWater.xyz);
     imageStore(uSpecRaw, px, reusable ? primaryWater :
         vec4(isFiniteVec3(surf.emissive) ? surf.emissive : vec3(0.0), rainMeta));
 }

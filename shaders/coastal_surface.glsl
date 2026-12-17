@@ -3,6 +3,12 @@
 float coastalFadeOut(float lo, float hi, float x) {
     return 1.0 - smoothstep(lo, hi, x);
 }
+// Rotated octaves keep capillary detail off the world grid.
+float channelChop(vec2 p) {
+    mat2 turn=mat2(.8,.6,-.6,.8);
+    return .57*valueNoise2D(p)+.29*valueNoise2D(turn*p*2.11)
+         + .14*valueNoise2D(turn*turn*p*4.37);
+}
 void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout SurfaceSample surf) {
     uint tag = (mat.gltfAuthored >> 8u) & 0xFFu;
     if (tag >= 31u && tag <= 38u) {
@@ -60,7 +66,7 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         surf.emissive+=outputRGB*(flux*seat+.026*lip+.004);
         return;
     }
-    if (tag >= 27u && tag <= 30u) {
+    if ((tag >= 28u && tag <= 30u) || tag == 39u) {
         // Coordinates follow the chassis, hinged panels and spinning wheels.
         // Fade unresolved detail over the projected pixel footprint instead
         // of injecting high frequency variance into ray reconstruction.
@@ -315,12 +321,14 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
     } else if (tag == 9u) {
         // 9: Weathered coastal cedar shakes & roof shingles (shake-to-shake warm/umber variation, vertical wood grain & lap shadows)
         vec3 wp = hit.pos;
-        float courseId = floor(wp.y * 4.8);
+        // Measure exposure along the pitch instead of stretching courses on low slopes.
+        float course = wp.y * 4.8 / max(.06, length(hit.geomN.xz));
+        float courseId = floor(course);
         float runCoord = (abs(hit.geomN.x) > abs(hit.geomN.z)) ? wp.z : wp.x;
         float shakeId  = floor(runCoord * 5.2 + fract(courseId * 0.37) * 3.1);
         float shakeRnd = valueNoise2D(vec2(shakeId * 1.73 + 2.1, courseId * 2.41 + 5.7));
         float grain    = valueNoise3D(vec3(wp.x * 28.0, wp.y * 4.5, wp.z * 28.0) + vec3(3.1, 1.4, 7.2));
-        float lapFrac  = fract(wp.y * 4.8);
+        float lapFrac  = fract(course);
         float lapShade = smoothstep(0.0, 0.16, lapFrac);
         float cav      = 1.0 - clamp(normDev * 0.62 * distFade, 0.0, 0.30);
         vec3 shakeTint = mix(vec3(0.84, 0.82, 0.86), vec3(1.14, 1.01, 0.86), shakeRnd);
@@ -540,27 +548,145 @@ void applyCoastalSurfaceRealism(MaterialGPU mat, HitSurface hit, vec3 V, inout S
         float wY = valueNoise3D(wp * 1.45 + vec3(0.0, 0.25, 0.0)) - valueNoise3D(wp * 1.45 - vec3(0.0, 0.25, 0.0));
         surf.normal = safeNormalize(surf.normal + (hit.tangent * wX + hit.bitangent * wY) * (0.006 * distFade), surf.normal);
         surf.roughness = clamp(surf.roughness, 0.015, 0.040);
-    } else if (tag == 25u) {
-        // 25: Physical dielectric Pacific coastal ocean — dual-scroll capillary waves, turquoise shoal scatter & shorebreak foam
+    } else if (tag == 40u || tag == 41u) {
+        vec2 p=hit.pos.xz;
+        float grain=valueNoise2D(p*43.)-.5;
+        float patchNoise=valueNoise2D(p*.68)-.5;
+        surf.albedo*=1.+.32*patchNoise+.21*grain;
+        if(tag==40u) surf.albedo+=vec3(.045,.013,-.006)*patchNoise;
+        surf.roughness=.85+.09*grain;
+    } else if (tag == 42u) {
+        vec2 p=hit.pos.xz;
+        float dry=smoothstep(.32,.81,.58*valueNoise2D(.19*p)+.29*valueNoise2D(.72*p+7.)
+                                      +.13*valueNoise2D(3.5*p));
+        // Keep the sward's green base under the tillers, even in drier patches.
+        surf.albedo*=mix(vec3(.90,.94,.88),vec3(1.19,1.06,1.04),dry);
+        surf.roughness+=.04*(dry-.5);
+        float bladeFade=coastalFadeOut(3.,22.,hit.t);
+        if(bladeFade>0.) {
+            vec2 uv=mat2(.8,.6,-.6,.8)*p;
+            vec2 blade=vec2(valueNoise2D(uv*vec2(103.,19.)),
+                            valueNoise2D(p*vec2(24.,86.)+11.))-.5;
+            surf.albedo*=1.+.33*(blade.x+blade.y)*bladeFade;
+            surf.normal=safeNormalize(surf.normal+.31*bladeFade*vec3(blade.x,0.,blade.y),surf.normal);
+            surf.roughness+=.06*blade.x*bladeFade;
+        }
+    } else if (tag == 43u) {
+        // 43: Santa Ynez Mountain Range — multi-band California chaparral, oak canyon draws,
+        // Sespe/Coldwater sandstone outcrops & physically smooth coastal marine-layer aerial perspective.
+        vec2 p = hit.pos.xz;
+        float h = hit.pos.y;
+        float steep = clamp(1.0 - surf.normal.y, 0.0, 1.0);
+        float macro = 0.55 * valueNoise2D(p * 0.0022) + 0.30 * valueNoise2D(p * 0.0068 + 7.3)
+                    + 0.15 * valueNoise2D(p * 0.021 + 19.1);
+        float strata = 0.5 + 0.5 * sin(h * 0.18 + 3.2 * valueNoise2D(p * 0.005));
+        float canyon = smoothstep(0.32, 0.72, valueNoise2D(p * 0.0045 + vec2(3.1, -5.4)));
+        float rockMask = smoothstep(0.18, 0.52, steep + 0.24 * (macro - 0.5) + 0.14 * strata);
+        vec3 oakDraw = vec3(0.085, 0.115, 0.058);
+        vec3 chaparral = mix(vec3(0.135, 0.155, 0.078), vec3(0.245, 0.215, 0.118), macro);
+        vec3 sandstone = mix(vec3(0.41, 0.35, 0.25), vec3(0.55, 0.46, 0.33), strata);
+        vec3 land = mix(mix(oakDraw, chaparral, canyon), sandstone, rockMask);
+        // True Santa Barbara coastal marine-haze aerial perspective with elevation & distance
+        float haze = clamp(1.0 - exp(-max(0.0, hit.t - 350.0) * 0.00024), 0.0, 0.78);
+        vec3 hazeCol = mix(vec3(0.38, 0.46, 0.55), vec3(0.52, 0.58, 0.65), smoothstep(40.0, 520.0, h));
+        surf.albedo = mix(land, hazeCol, haze);
+        surf.roughness = mix(0.95, 0.88, rockMask);
+    } else if (tag == 27u) {
+        // 27: Physically filtered Santa Barbara Channel Pacific Ocean & UCSB Campus Lagoon.
+        // Ray-footprint Nyquist Gaussian attenuation + Toksvig slope-variance-to-roughness transfer
+        // permanently eliminates periodic horizon waffle-grid moire at every distance & grazing angle.
         vec2 p = hit.pos.xz;
         float t = uSettings.time;
-        vec2 uvA = p * 0.22 + vec2(t * 0.16, -t * 0.28);
-        vec2 uvB = p * 0.58 + vec2(-t * 0.24, t * 0.19);
-        float wAx = valueNoise2D(uvA + vec2(0.18, 0.0)) - valueNoise2D(uvA - vec2(0.18, 0.0));
-        float wAz = valueNoise2D(uvA + vec2(0.0, 0.18)) - valueNoise2D(uvA - vec2(0.0, 0.18));
-        float wBx = valueNoise2D(uvB + vec2(0.22, 0.0)) - valueNoise2D(uvB - vec2(0.22, 0.0));
-        float wBz = valueNoise2D(uvB + vec2(0.0, 0.22)) - valueNoise2D(uvB - vec2(0.0, 0.22));
-        float swell = sin(p.y * 0.28 + p.x * 0.07 + t * 1.65) * 0.5 + 0.5;
-        float nearShore = 1.0 - smoothstep(105.0, 210.0, p.y);
-        float foamNoise = valueNoise2D(p * 0.35 + vec2(t * 0.08, -t * 0.22)) * 0.65
-                        + valueNoise2D(p * 1.35 + vec2(-t * 0.15, t * 0.32)) * 0.35;
-        float crestFoam = smoothstep(0.62, 0.88, swell * (0.45 + 0.85 * nearShore) * (0.55 + 0.70 * foamNoise));
+        bool lagoon = (p.x > 520.0 && p.y > 105.0 && p.y < 225.0);
+        float incidence = clamp(abs(dot(surf.normal, V)), 0.055, 1.0);
+        float footprint = 2.0 * abs(uCam.invProj[1][1]) * hit.t / max(1.0, float(uSettings.height));
+        float sigma = footprint / incidence; // projected pixel footprint in metres along the water plane
         surf.metallic = 0.0;
-        vec3 waterCol = mix(vec3(0.012, 0.042, 0.068), vec3(0.028, 0.098, 0.105), nearShore);
-        surf.albedo = mix(waterCol, vec3(0.84, 0.88, 0.90), crestFoam * 0.78);
-        surf.roughness = mix(0.042, 0.58, crestFoam * 0.78);
-        vec3 waveN = safeNormalize(surf.normal + vec3(wAx * 0.16 + wBx * 0.11, 0.0, wAz * 0.16 + wBz * 0.11), surf.normal);
-        surf.normal = safeNormalize(mix(waveN, surf.normal, crestFoam * 0.55), surf.normal);
+        vec2 slope = vec2(0.0);
+        float unresVar = 0.0;
+        if (lagoon) {
+            // Sheltered brackish-emerald UCSB Campus Lagoon: delicate capillary wind streaks, zero harsh grid
+            const vec2 dirs[4] = vec2[4](
+                vec2(0.84, 0.54), vec2(-0.42, 0.91), vec2(0.27, -0.96), vec2(-0.92, -0.39)
+            );
+            const float ks[4] = float[4](1.15, 2.03, 3.47, 5.81);
+            const float amps[4] = float[4](0.011, 0.0075, 0.0045, 0.0024);
+            const float spds[4] = float[4](0.65, 0.92, 1.28, 1.65);
+            vec2 warp = vec2(valueNoise2D(p * 0.08 + t * 0.03), valueNoise2D(p * 0.11 - t * 0.02 + 9.4)) - 0.5;
+            vec2 q = p + warp * 1.4;
+            for (int i = 0; i < 4; ++i) {
+                float k = ks[i];
+                float a = amps[i];
+                float atten = exp(-0.5 * (sigma * k * 1.15) * (sigma * k * 1.15));
+                float ph = dot(dirs[i], q) * k + t * spds[i];
+                slope += dirs[i] * (a * k * cos(ph) * atten);
+                unresVar += (a * k) * (a * k) * max(0.0, 1.0 - atten * atten);
+            }
+            float bank = length((p - vec2(722.0, 164.0)) / vec2(154.0, 37.0));
+            float edgeDark = smoothstep(0.72, 1.02, bank);
+            float patchV = valueNoise2D(p * 0.045) * 0.65 + valueNoise2D(p * 0.13 + 4.1) * 0.35;
+            vec3 deepLagoon = mix(vec3(0.010, 0.046, 0.038), vec3(0.020, 0.088, 0.064), patchV);
+            surf.albedo = mix(deepLagoon, vec3(0.018, 0.034, 0.022), edgeDark * 0.55);
+            surf.roughness = clamp(sqrt(0.038 * 0.038 + clamp(unresVar * 0.55, 0.0, 0.12)), 0.036, 0.24);
+        } else {
+            // 8 non-commensurate irrational Santa Barbara Channel wave components (WNW swell + coastal wind sea)
+            const vec2 dirs[8] = vec2[8](
+                vec2( 0.28,  0.960), vec2(-0.19,  0.982), vec2( 0.53,  0.848), vec2(-0.46,  0.888),
+                vec2( 0.77,  0.638), vec2(-0.71,  0.704), vec2( 0.14, -0.990), vec2( 0.91, -0.415)
+            );
+            const float ks[8] = float[8](0.165, 0.258, 0.412, 0.635, 0.985, 1.54, 2.41, 3.87);
+            const float amps[8] = float[8](0.210, 0.145, 0.088, 0.056, 0.034, 0.021, 0.012, 0.0068);
+            const float spds[8] = float[8](1.22,  1.54,  1.91,  2.36,  2.88,  3.52,  4.25,  5.18);
+            vec2 warp = vec2(valueNoise2D(p * 0.022 + t * 0.018), valueNoise2D(p * 0.031 - t * 0.015 + 17.3)) - 0.5;
+            vec2 q = p + warp * 6.5;
+            float swellCrest = 0.0;
+            for (int i = 0; i < 8; ++i) {
+                float k = ks[i];
+                float a = amps[i];
+                // Gaussian Nyquist filter: cleanly suppresses sub-pixel wave frequencies before they alias!
+                float atten = exp(-0.5 * (sigma * k * 1.25) * (sigma * k * 1.25));
+                float ph = dot(dirs[i], q) * k + t * spds[i];
+                float c = cos(ph);
+                slope += dirs[i] * (a * k * c * atten);
+                unresVar += (a * k) * (a * k) * max(0.0, 1.0 - atten * atten);
+                if (i < 2) swellCrest += sin(ph) * (i == 0 ? 0.62 : 0.38);
+            }
+            // Add high-frequency capillary chop strictly within footprint resolution
+            float capAtten = exp(-0.5 * (sigma * 5.2) * (sigma * 5.2));
+            if (capAtten > 0.01) {
+                vec2 cuv = p * 0.85 + vec2(0.17, -0.24) * t;
+                vec2 eps = vec2(0.16, 0.0);
+                vec2 chop = vec2(channelChop(cuv + eps) - channelChop(cuv - eps),
+                                 channelChop(cuv + eps.yx) - channelChop(cuv - eps.yx));
+                slope += chop * (0.20 * capAtten);
+            }
+            unresVar += 0.042 * (1.0 - capAtten * capAtten);
+
+            // True Del Playa -> El Embarcadero -> Campus Point shoreline distance for bathymetry & surf break
+            float coastZ = min(224.0, 86.5 + 0.13 * max(0.0, p.x) + 69.0 * smoothstep(260.0, 520.0, p.x));
+            float shoreDist = p.y - coastZ + warp.x * 5.5;
+            float shallow = 1.0 - smoothstep(2.0, 78.0, shoreDist);
+            float sandbar = 1.0 - smoothstep(0.0, 22.0, shoreDist);
+            // Organic breaking surf lines + lacy foam (smoothly fades out with distance, zero hard Z box!)
+            float foamTex = 0.55 * channelChop(p * 0.42 + vec2(0.10, 0.24) * t)
+                          + 0.45 * valueNoise2D(p * 1.15 - vec2(0.08, 0.35) * t + 5.1);
+            float breakWave = smoothstep(0.28, 0.86, sin(shoreDist * 0.34 - t * 1.45 + warp.y * 3.5) * 0.5 + 0.5 + 0.28 * swellCrest);
+            float surfBand = smoothstep(-2.0, 3.0, shoreDist) * (1.0 - smoothstep(14.0, 42.0, shoreDist));
+            float swashBand = smoothstep(-2.0, 1.5, shoreDist) * (1.0 - smoothstep(2.5, 11.0, shoreDist));
+            float foamMask = clamp(
+                smoothstep(0.46, 0.82, foamTex + 0.36 * breakWave) * surfBand * 0.85
+                + smoothstep(0.32, 0.72, foamTex + 0.25) * swashBand * 0.92,
+                0.0, 1.0) * coastalFadeOut(180.0, 620.0, hit.t);
+            vec3 pelagic = vec3(0.004, 0.023, 0.062);
+            vec3 coastalTeal = vec3(0.011, 0.088, 0.104);
+            vec3 emeraldShoal = vec3(0.028, 0.158, 0.156);
+            vec3 waterCol = mix(mix(pelagic, coastalTeal, shallow), emeraldShoal, sandbar * 0.65);
+            surf.albedo = mix(waterCol, vec3(0.84, 0.88, 0.90), foamMask * 0.82);
+            // Toksvig roughness transfer: unresolved high-freq wave slopes become silky horizon sheen!
+            float toksvigRough = sqrt(0.044 * 0.044 + clamp(unresVar * 0.38, 0.0, 0.28));
+            surf.roughness = mix(clamp(toksvigRough, 0.042, 0.44), 0.62, foamMask);
+        }
+        surf.normal = safeNormalize(surf.normal + vec3(slope.x, 0.0, slope.y), surf.normal);
     }
 }
 
@@ -571,14 +697,14 @@ float vehicleLayerMeta(HitSurface hit,vec3 N,vec3 V,float metal,float rain) {
     float pixel=2.*abs(uCam.invProj[1][1])*hit.t/
                 (max(1.,float(uSettings.height))*max(.1,abs(dot(N,V))));
     vec3 p=hit.partPos;
-    vec2 tilt=vec2(0.);
+    vec3 tilt=vec3(0.);
     float gain=0.;
     if(pixel<.018) {
-        vec2 ripple=vec2(valueNoise3D(p*73.),valueNoise3D(p*81.+2.7))-.5;
-        tilt=ripple*.014*(1.-smoothstep(.003,.018,pixel));
+        vec3 ripple=vec3(valueNoise3D(p*73.),valueNoise3D(p*81.+2.7),valueNoise3D(p*77.+9.3))-.5;
+        tilt=ripple*.0022*(1.-smoothstep(.003,.018,pixel));
         if(pixel<.004) {
-            vec2 fine=vec2(valueNoise3D(p*419.),valueNoise3D(p*468.+4.3))-.5;
-            tilt+=fine*.009*(1.-smoothstep(.0007,.004,pixel));
+            vec3 fine=vec3(valueNoise3D(p*419.),valueNoise3D(p*468.+4.3),valueNoise3D(p*439.+8.1))-.5;
+            tilt+=fine*.0012*(1.-smoothstep(.0007,.004,pixel));
             if(metal>.01) {
                 // Aggregate flake clusters. Unresolved variance decays with
                 // footprint, leaving the measured mean in the binder BRDF.
@@ -590,7 +716,7 @@ float vehicleLayerMeta(HitSurface hit,vec3 N,vec3 V,float metal,float rain) {
         }
     }
     vec3 t,b;buildONB(N,t,b);
-    vec3 slope=hit.tangent*tilt.x+hit.bitangent*tilt.y;
+    vec3 slope=tilt-N*dot(tilt,N);
     uvec2 q=uvec2(round(clamp(vec2(dot(slope,t),dot(slope,b))*2400.,-31.,31.))+31.);
     uint exposure=rain<=-1.?1u+uint(round(clamp(-rain-1.,0.,1.)*62.)):0u;
     uint flake=uint(round(15.*gain)+15.);

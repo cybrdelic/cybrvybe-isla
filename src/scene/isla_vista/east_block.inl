@@ -81,12 +81,18 @@ bool installEastBlock(Scene& scene){
         total+=num;
         std::vector<std::array<float,9>> vertices(num);
         if(!in.read((char*)vertices.data(),num*36ull))return false;
-        groups.emplace_back(std::string(name)=="Dune grass"?"G | Formation.East":key,ArchBatch{});
-        auto& bucket=groups.back().second.mat(ids.at(name));
-        bucket.indices.reserve(num*3);bucket.verts.reserve(num*3);
+        const std::string prefix=surface=="Dune grass"?"G | Formation.East":key;
+        std::map<std::pair<int,int>,size_t> cells;
         for(auto& v:vertices){
             for(auto x:v) if(!std::isfinite(x)||std::abs(x)>1000)return false;
             glm::vec3 a(v[0],v[1],v[2]),b(v[3],v[4],v[5]),c(v[6],v[7],v[8]);
+            const auto mid=(a+b+c)/3.f;
+            auto& slot=cells[{int(std::floor(mid.x/32)),int(std::floor(mid.z/32))}];
+            if(!slot || groups[slot-1].second.mat(ids.at(name)).indices.size()>=3*19000){
+                groups.emplace_back(prefix+".IVC."+std::to_string(groups.size()),ArchBatch{});
+                slot=groups.size();
+            }
+            auto& bucket=groups[slot-1].second.mat(ids.at(name));
             auto n=glm::abs(glm::cross(b-a,c-a));
             // Orthonormal metre charts on sloping and vertical surfaces.
             // Keep the measured pavement phase on flat running surfaces.
@@ -316,6 +322,7 @@ bool installEastBlock(Scene& scene){
     }
     unsigned planted=0;
     for(auto& tree:garden){
+        if(tree.z>68.f+.13f*tree.x)continue;
         auto& plant=stock[(unsigned(tree.x*71)+unsigned((tree.z+100)*83))%4];
         if(plant.parts.empty())continue;
         const float aspect=std::clamp(8.f*tree.h/plant.height,.86f,1.55f);

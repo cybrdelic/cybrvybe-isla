@@ -59,7 +59,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     : ((SPEC_FAST_PATH == 2u && useRadCache && isCacheQuery && !coldCache) ? 1u
                        : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces)));
     uint hardMaxSteps = (SPEC_FAST_PATH == 2u && useRadCache && isCacheQuery && !coldCache)
-                      ? (startWasDelta ? 2u : 1u)
+                      ? (startWasDelta ? 4u : 1u)
                       : (maxDiffuse + (startWasDelta ? 8u : 4u));
     for (uint step = 0u; step <= hardMaxSteps; ++step) {
         float rayTMin = inMedium ? 0.000008 : 0.0012;

@@ -1,6 +1,8 @@
 // Immutable shading streams migrate after the BLAS build. The old buffers
 // remain alive through the submission fence, including prior ray dispatches.
 void VkAccelManager::streamGeometry(const VkContext& ctx,VkCommandBuffer cmd,glm::vec3 eye,u32 slot,bool pressure){
+    m_streamEye = eye;
+    m_hasStreamEye = true;
     auto& retired=m_retiredPages[slot&1];
     for(auto& old:retired) destroyBuffer(ctx,old);
     retired.clear();
@@ -38,14 +40,14 @@ void VkAccelManager::streamGeometry(const VkContext& ctx,VkCommandBuffer cmd,glm
         return true;
     };
     static const bool eager=std::getenv("IV_EAGER_GEOMETRY")!=nullptr;
-    if(!pressure && !eager && !m_remoteBytes)return;
+    // Baked coastal cells also migrate during normal overlap frames.
     const float farLimit=pressure?96.f:148.f;
     for(size_t i=0;i<m_pages.size() && count<changes.size() && bytes<2097152;++i){
         auto& p=m_pages[m_pageCursor++%m_pages.size()];
         const auto offset=p.center-eye;
         const float boundary=(p.remote?farLimit-32.f:farLimit)+p.radius;
         const bool remote=glm::dot(offset,offset)>boundary*boundary;
-        if(remote==p.remote || (remote && !pressure && !eager))continue;
+        if(remote==p.remote || (remote && !pressure && !eager && !p.coast))continue;
         auto& root=m_meshes[p.mesh];
         auto& gm=p.part?root.parts[p.part-1]:root;
         auto& v=gm.vertexBuffer;auto& ib=gm.indexBuffer;

@@ -915,11 +915,10 @@ bool DestructionSystem::fractureEntity(Scene& scene,Entity source,glm::vec3 poin
     const auto startCut=street_perf::enabled?street_perf::Clock::now():street_perf::Clock::time_point{};
     if(vehicle && m_structure && !src.dynamic)
         pieces=m_structure->contactGeometry(mr.meshId,src,transform.matrix(),point,available);
-    // Never stall the main thread running synchronous CSG on high-poly uncached vehicle meshes
-    // (e.g. Lights_Head__0_lens took 32 ms inline). Allow inline split only on compact meshes <= 600 tris;
-    // otherwise synthesize lightweight physical shatter shards directly from the part's bounds in <0.05 ms.
+    // AGENTS.md hard gate: ZERO synchronous mesh_break::split() calls on the main thread for vehicles!
+    // Uncached vehicle glass/lenses synthesize lightweight physical shatter shards in <0.05 ms.
     if(pieces.empty()){
-        if(vehicle && src.indices.size() > 1800u){
+        if(vehicle){
             const unsigned nShards = std::min<unsigned>(unsigned(available), 5u);
             const glm::mat4 world = transform.matrix();
             const glm::vec3 lo = src.aabbMin, hi = src.aabbMax;
@@ -1199,13 +1198,11 @@ void DestructionSystem::step(Scene& scene, const PhysicsWorld& physics, f32 dt) 
             std::vector<mesh_break::Soup> fallen;
             if(faces.size()<=3*mesh_break::triangleBudget) fallen.push_back(std::move(faces));
             else {
-                fallen=mesh_break::split(m,registry.get<Transform>(e).matrix(),at,8);
-                if(fallen.empty()){
-                    auto record=m_broken.back();m_broken.pop_back();
-                    mr.visible=record.visible;mr.primaryVisible=record.primary;
-                    mr.secondaryVisible=record.secondary;mr.castShadows=record.shadows;
-                    continue;
-                }
+                // Never run synchronous mesh_break::split() on the main thread; leave oversized pieces intact.
+                auto record=m_broken.back();m_broken.pop_back();
+                mr.visible=record.visible;mr.primaryVisible=record.primary;
+                mr.secondaryVisible=record.secondary;mr.castShadows=record.shadows;
+                continue;
             }
             const auto slots=std::count_if(m_debris.begin(),m_debris.end(),[](const auto& p){
                 return !p.active || (p.resting && p.age>=2.f);

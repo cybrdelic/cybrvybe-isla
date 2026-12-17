@@ -153,13 +153,17 @@ private:
         glm::vec3 center;
         float radius;
         bool remote=false;
+        bool coast=false;
     };
     std::vector<StreetPage> m_pages;
     std::array<std::vector<GpuBuffer>,2> m_retiredPages;
     size_t m_pageCursor=0;
     VkDeviceSize m_remoteBytes=0;
+    glm::vec3 m_streamEye{88.f, 2.f, 30.f};
+    bool m_hasStreamEye = false;
     InstanceBatch m_interactiveBatch;
     std::vector<GpuMeshBLAS> m_meshes;
+    std::vector<f32> m_meshMaxDist;
     u32 m_syncedClearVersion = 0;
     u32 m_syncedTopologyVersion = 0;
 
@@ -183,6 +187,12 @@ private:
     u64 m_tlasRebuildTotal = 0;
     u64 m_tlasSkipTotal = 0;
     u64 m_blasRefitTotal = 0;
+    u64 m_blasRefitOcean = 0;
+    u64 m_blasRefitResident = 0;
+    u64 m_blasRefitPlayer = 0;
+    u64 m_blasRefitFoliage = 0;
+    u64 m_blasRefitVehicle = 0;
+    u64 m_blasRefitOther = 0;
 };
 
 } // namespace aether

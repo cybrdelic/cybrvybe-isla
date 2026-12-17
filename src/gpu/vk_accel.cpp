@@ -255,11 +255,33 @@ void VkAccelManager::shutdown(const VkContext& ctx) {
     m_deformTried=false;
     m_interactiveBatch={};
     if (m_tlasRebuildTotal + m_tlasRefitTotal + m_tlasSkipTotal > 0 || m_blasRefitTotal > 0) {
-        AETHER_INFO("Accel", "TLAS summary: builds=%llu, in-place refits=%llu, static skips=%llu | BLAS in-place refits=%llu",
+        AETHER_INFO("Accel", "TLAS summary: builds=%llu, in-place refits=%llu, static skips=%llu | BLAS in-place refits=%llu (ocean=%llu, resident=%llu, player=%llu, foliage=%llu, vehicle=%llu, other=%llu)",
             static_cast<unsigned long long>(m_tlasRebuildTotal),
             static_cast<unsigned long long>(m_tlasRefitTotal),
             static_cast<unsigned long long>(m_tlasSkipTotal),
-            static_cast<unsigned long long>(m_blasRefitTotal));
+            static_cast<unsigned long long>(m_blasRefitTotal),
+            static_cast<unsigned long long>(m_blasRefitOcean),
+            static_cast<unsigned long long>(m_blasRefitResident),
+            static_cast<unsigned long long>(m_blasRefitPlayer),
+            static_cast<unsigned long long>(m_blasRefitFoliage),
+            static_cast<unsigned long long>(m_blasRefitVehicle),
+            static_cast<unsigned long long>(m_blasRefitOther));
+    }
+    {
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(ctx.allocator(), budgets);
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(ctx.physicalDevice(), &mp);
+        u64 devUsage = 0, devBudget = 0;
+        for (u32 hi = 0; hi < mp.memoryHeapCount; ++hi) {
+            if (mp.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                devUsage += budgets[hi].usage;
+                devBudget += budgets[hi].budget;
+            }
+        }
+        AETHER_INFO("VRAM", "Shutdown device-local heap: usage=%.1f MiB / budget=%.1f MiB",
+            static_cast<f64>(devUsage) / (1024.0 * 1024.0),
+            static_cast<f64>(devBudget) / (1024.0 * 1024.0));
     }
     if (m_tlas) {
         vkDestroyAccelerationStructureKHR(ctx.device(), m_tlas, nullptr);
@@ -1096,6 +1118,13 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
     }
     const bool validate=street_perf::enabled && std::getenv("CYBRVYBE_VERIFY_DEFORM");
     m_meshes.resize(sceneMeshes.size());
+    m_meshMaxDist.resize(sceneMeshes.size(), 0.f);
+    for (std::size_t mi = startIdx; mi < sceneMeshes.size(); ++mi) {
+        const std::string_view mnm(sceneMeshes[mi].name);
+        if (mnm.starts_with("Micro/")) m_meshMaxDist[mi] = 36.f;
+        else if (mnm.starts_with("MicroMid/")) m_meshMaxDist[mi] = 82.f;
+        else m_meshMaxDist[mi] = 0.f;
+    }
 
     constexpr std::size_t kMaxBatchMeshes = 64u;
     constexpr VkDeviceSize kMaxBatchStagingBytes = 192ull * 1024ull * 1024ull;
@@ -1161,6 +1190,17 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
             }
             if (!pending.empty()) flushMeshBatch(ctx,pending,extra);
         }
+        // Baked district cells are already partitioned. Shared templates stay local.
+        if(street && pieces.empty() && !sceneMeshes[i].dynamic && !shared[i] && owner[i]!=INVALID_ENTITY &&
+           !std::getenv("IV_FIXED_GEOMETRY") && (sceneMeshes[i].name.starts_with("IVC/") ||
+              sceneMeshes[i].name.find(".IVC.")!=std::string::npos)){
+            const auto& mesh=sceneMeshes[i];
+            auto& reg=scene.registry();
+            const auto world=reg.get<Transform>(owner[i]).matrix();
+            const auto center=glm::vec3(world*glm::vec4(.5f*(mesh.aabbMin+mesh.aabbMax),1));
+            float radius=.5f*glm::length(mesh.aabbMax-mesh.aabbMin)*glm::length(glm::vec3(world[0]));
+            if(radius<48.f)m_pages.push_back({u32(i),0,center,radius,false,true});
+        }
         prepareMeshWork(ctx, scene, pieces.empty()?sceneMeshes[i]:pieces.front(),
                         meshSingleMat[i], m_meshes[i], batch.back(), batchStagingBytes);
         if (m_meshes[i].packedVertices) packedVbSavedBytes += static_cast<u64>(m_meshes[i].vertexCount) * (sizeof(VertexGPU) - sizeof(PackedVertexGPU));
@@ -1200,8 +1240,32 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
     m_lastTlasHash = 0;
     m_lastTlasTopoHash = 0;
     m_tlasSlotSynced = {false, false};
-    AETHER_INFO("Accel", "Built %zu BLASes (%s, total=%zu)",
-        sceneMeshes.size() - startIdx, incrementalAppend ? "incremental" : "full", m_meshes.size());
+    size_t physicalBlasCount = 0;
+    for (const auto& gm : m_meshes) {
+        if (gm.blas != VK_NULL_HANDLE) ++physicalBlasCount;
+        for (const auto& pt : gm.parts) {
+            if (pt.blas != VK_NULL_HANDLE) ++physicalBlasCount;
+        }
+    }
+    AETHER_INFO("Accel", "Built %zu BLASes (%s, total=%zu, physicalBLAS=%zu)",
+        sceneMeshes.size() - startIdx, incrementalAppend ? "incremental" : "full", m_meshes.size(), physicalBlasCount);
+    {
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(ctx.allocator(), budgets);
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(ctx.physicalDevice(), &mp);
+        u64 devUsage = 0, devBudget = 0;
+        for (u32 hi = 0; hi < mp.memoryHeapCount; ++hi) {
+            if (mp.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                devUsage += budgets[hi].usage;
+                devBudget += budgets[hi].budget;
+            }
+        }
+        AETHER_INFO("VRAM", "Post-sync device-local heap: usage=%.1f MiB / budget=%.1f MiB (remote=%.1f MiB)",
+            static_cast<f64>(devUsage) / (1024.0 * 1024.0),
+            static_cast<f64>(devBudget) / (1024.0 * 1024.0),
+            static_cast<f64>(m_remoteBytes) / (1024.0 * 1024.0));
+    }
 }
 
 #include "gpu/geometry_residency.inl"
@@ -1268,7 +1332,7 @@ void VkAccelManager::collectInstances(const Scene& scene, InstanceBatch& batch) 
                     // Keep checking their live transforms even if a writer
                     // edited the component without bumping a scene version.
                     const auto& key=batch.staticInputs[idx];
-                    if(key.meshId==mr.meshId && transforms && transforms->has(e) &&
+                    if(m_meshMaxDist[mr.meshId]==0.f && key.meshId==mr.meshId && transforms && transforms->has(e) &&
                        !std::memcmp(&key.transform,&transforms->get(e),sizeof(Transform)) &&
                        (!previous || !previous->has(e) ||
                         !std::memcmp(&outInstances[idx].model,&previous->get(e).matrix,sizeof(glm::mat4)))) {
@@ -1283,7 +1347,7 @@ void VkAccelManager::collectInstances(const Scene& scene, InstanceBatch& batch) 
             const bool hasCloth=cloth && cloth->has(e);
             range.dynamic |= dynamic || hasCloth;
             const auto& gm=m_meshes[mr.meshId];
-            const u8 mask=partitioned ? batch.masks[i] : maskFor(mr);
+            u8 mask=partitioned ? batch.masks[i] : maskFor(mr);
             const Transform* tf=nullptr;
             const PrevTransform* prev=nullptr;
             const isla_vista::Breeze* wind=nullptr;
@@ -1295,6 +1359,11 @@ void VkAccelManager::collectInstances(const Scene& scene, InstanceBatch& batch) 
                 if(transforms && transforms->has(e)) tf=&transforms->get(e);
                 if(previous && previous->has(e)) prev=&previous->get(e);
                 if(winds && winds->has(e)) wind=&winds->get(e);
+            }
+            const f32 maxD = mr.meshId < m_meshMaxDist.size() ? m_meshMaxDist[mr.meshId] : 0.f;
+            if (maxD > 0.f && mask && m_hasStreamEye && tf) {
+                const glm::vec3 d = tf->position - m_streamEye;
+                if (glm::dot(d, d) > maxD * maxD) mask = 0u;
             }
 
             // Wind changes scene.transformVersion() even for a stationary building.
@@ -1344,7 +1413,7 @@ void VkAccelManager::collectInstances(const Scene& scene, InstanceBatch& batch) 
             }
             const bool moved=prevModel!=model;
             range.motion |= moved;
-            if(!mask && mr.visible) continue;
+            if(!mask && mr.visible && maxD == 0.f) continue;
             if(key && !moved) {
                 key->transform=*tf;
                 key->meshId=mr.meshId;
@@ -1637,6 +1706,21 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
         sceneMeshes[i].gpuDirty = false;
         anyRefit = true;
         ++m_blasRefitTotal;
+        const std::string_view mnm(sceneMeshes[i].name);
+        if (mnm.find("Pacific") != std::string_view::npos || mnm.find("Channel") != std::string_view::npos || sceneMeshes[i].deform.kind == 4)
+            ++m_blasRefitOcean;
+        else if (mnm.find("resident") != std::string_view::npos || mnm.find("Resident") != std::string_view::npos)
+            ++m_blasRefitResident;
+        else if (mnm.find("crown") != std::string_view::npos || mnm.find("6570 /") != std::string_view::npos || sceneMeshes[i].deform.kind == 1)
+            ++m_blasRefitFoliage;
+        else if (mnm.starts_with("Chassis_") || mnm.starts_with("Door_"))
+            ++m_blasRefitVehicle;
+        else if (mnm.find("vitruvian") != std::string_view::npos || mnm.find("Body") != std::string_view::npos ||
+                 mnm.find("Shirt") != std::string_view::npos || mnm.find("Pants") != std::string_view::npos ||
+                 mnm.find("Hair") != std::string_view::npos || mnm.find("hs_") != std::string_view::npos)
+            ++m_blasRefitPlayer;
+        else
+            ++m_blasRefitOther;
     }
 
     flushRefits();

@@ -204,7 +204,7 @@ void main() {
         bool previousEnvNee = false;
         uint maxSteps = uSettings.maxBounces + 6u;
         for (uint bounce = 0u; bounce <= maxSteps; ++bounce) {
-            HitSurface hit = traceRayQueryStochastic(ro, rd, 0.0012, 500.0, (bounce == 0u) ? 0x08u : 0x01u, seed);
+            HitSurface hit = traceRayQueryStochastic(ro, rd, 0.0012, 14000.0, (bounce == 0u) ? 0x08u : 0x01u, seed);
 
             if (inSSS && hit.hit) {
                 float tScatter = -log(max(1e-5, 1.0 - rand01(seed))) / sssSigmaT;
@@ -257,8 +257,8 @@ void main() {
                 pathRadiance += throughput * skyRad * wEnv;
                 if (bounce == 0u && s == 0u) {
                     outAlbedo = vec3(1.0);
-                    outNormalDepth = vec4(-rd, 1000.0);
-                    vec4 prevClip = uCam.prevViewProj * vec4(uCam.prevPosition.xyz + rd * 1000.0, 1.0);
+                    outNormalDepth = vec4(-rd, 20000.0);
+                    vec4 prevClip = uCam.prevViewProj * vec4(uCam.prevPosition.xyz + rd * 20000.0, 1.0);
                     vec2 skyMv = (prevClip.w > 1e-4) ? (uv - ((prevClip.xy / prevClip.w) * 0.5 + 0.5)) : vec2(2.0);
                     outMotionId = vec4(skyMv, 0.0, 0.0);
                 }
@@ -301,7 +301,7 @@ void main() {
             previousEnvNee = authoredDome && !isPureDelta && mat.transmission < 0.01;
             if (previousEnvNee) {
                 vec3 L = sampleAuthoredEnvironment(seed);
-                if (dot(surf.normal, L) > 0.0 && dot(hit.geomN, L) > 0.0 && traceShadow(offsetPos, L, 499.0)) {
+                if (dot(surf.normal, L) > 0.0 && dot(hit.geomN, L) > 0.0 && traceShadow(offsetPos, L, 14000.0)) {
                     float bsdfPdf = 0.0;
                     vec3 f = evalOpaqueBSDF(mat, surf, V, L, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
                     float envPdf = authoredEnvironmentPdf(L);

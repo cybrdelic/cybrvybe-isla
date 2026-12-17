@@ -69,7 +69,8 @@ struct CoastalCycle {
                    scene.materials()[r.materialId].name!="Pacific water") continue;
                 auto& m=scene.meshes()[r.meshId];
                 auto world=reg.get<Transform>(e).matrix();
-                if(m.dynamic && !m.vertices.empty() && std::abs(glm::determinant(world))>1.e-8f)
+                // Cap dynamic nearshore ocean to 1 hero surface (prevents 147-BLAS refit bursts!).
+                if(m.dynamic && ocean.empty() && !m.vertices.empty() && std::abs(glm::determinant(world))>1.e-8f)
                     ocean.push_back({r.meshId,world,glm::inverse(world),m.vertices});
             }
         }
@@ -121,8 +122,8 @@ struct CoastalCycle {
             }
         }
         if(ocean.empty() || time-last<1.f/30) return;
-        // Pacific Ocean lies along +Z (Z=+88..+782); skip vertex swell only when deep inland (-Z) far from coast!
-        if(pos.z < 12.f && pos.y > 4.f) return;
+        // Skip physical nearshore ocean vertex swell when far inland or over UCSB/East away from the hero strip.
+        if((pos.z < 10.f && pos.y > 4.f) || pos.x < -90.f || pos.x > 260.f) return;
         last=time;
         const float speed=glm::length(vel);
         if(std::abs(pos.y+11)<1.05f && speed>.2f && time-lastTouch>.19f){

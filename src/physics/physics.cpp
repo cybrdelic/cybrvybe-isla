@@ -327,7 +327,9 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
         const MeshData& m = meshes[mi];
         const bool solidGroundMesh = isSolidGroundName(m.name);
         if (solidGroundMesh) meshGround[mi] = 1u;
-        if (m.indices.size() < 3 || (m.dynamic && !m.cutRevision) || (!solidGroundMesh && isPassThroughName(m.name))) {
+        // The underlying continuous deck carries the capsule across the nosings.
+        if (m.name.starts_with("IVC/tread/") || m.name.starts_with("IVC/crib/") || m.name.starts_with("IVC/cast/") ||
+            m.name.starts_with("IVC/water/") || m.indices.size() < 3 || (m.dynamic && !m.cutRevision) || (!solidGroundMesh && isPassThroughName(m.name))) {
             meshSkip[mi] = 1u;
         }
     }
@@ -2180,8 +2182,12 @@ void PhysicsWorld::moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm:
         outGrounded = false;
     }
 
-    // 4. Bulletproof under-map void-guard (rescues any fall/clip below street/floor slabs in Isla Vista!)
-    if (scene.activeShowcase() == ShowcaseSceneId::IslaVista && pos.y < -0.78f) {
+    // The surveyed beach and the recessed plaza both lie below the street rescue plane.
+    // Keep a lower void guard here, including during jumps between supported surfaces.
+    const bool coast = pos.x >= -85.f && pos.x <= 450.f && pos.z >= 70.f && pos.z <= 225.f;
+    const bool plaza = pos.x >= 714.f && pos.x <= 766.f && pos.z >= -19.f && pos.z <= 29.f;
+    const float rescueLevel = coast ? -12.f : plaza ? -4.f : -.78f;
+    if (scene.activeShowcase() == ShowcaseSceneId::IslaVista && pos.y < rescueLevel) {
         const PhysicsRayHit rescueHit = raycast(scene, {pos.x, pos.y + 4.5f, pos.z}, {0.0f, -1.0f, 0.0f}, 6.0f, true);
         if (rescueHit.hit && rescueHit.normal.y > 0.48f && rescueHit.point.y >= -0.65f) {
             pos.y = rescueHit.point.y + 0.01f;

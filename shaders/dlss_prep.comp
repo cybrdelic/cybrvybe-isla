@@ -73,7 +73,7 @@ void main() {
     vec4 gnd  = imageLoad(uGGeomNormal, px);
     vec4 alb4 = imageLoad(uAlbedo, px);
     vec4 mot  = imageLoad(uMotionId, px);
-    bool isSky = (gpos.w <= 0.0) || (nd.w > 900.0);
+    bool isSky = (gpos.w <= 0.0) || (nd.w > 18000.0);
 
     float lMax = preExposureLMax();
     float invLMax = 1.0 / lMax;
@@ -362,7 +362,7 @@ void main() {
                 opAcc   += qOp * kw;
                 domAcc  += clamp(qMD.w, 0.0, 1.0) * kw;
                 wDomAcc += kw;
-                if (qMD.w > 0.03 && qMD.z < 900.0 && !any(isnan(qMD.xy)) && !any(isinf(qMD.xy))) {
+                if (qMD.w > 0.03 && qMD.z < 18000.0 && !any(isnan(qMD.xy)) && !any(isinf(qMD.xy))) {
                     float mw = kw * qMD.w;
                     mvVolAcc += qMD.xy * mw;
                     dVolAcc  += qMD.z * mw;
@@ -582,7 +582,7 @@ void main() {
             float f0Diel = pow((mat.ior - 1.0) / max(1.01, mat.ior + 1.0), 2.0);
             vec3 f0      = isGlass ? vec3(0.95) : mix(vec3(f0Diel), baseAlb, metallic);
             uint finish=(mat.gltfAuthored>>8u)&255u;
-            bool carPaint=finish==27u || finish==28u;
+            bool carPaint=finish==39u || finish==28u;
             if(carPaint) {
                 // Match the actual pigment/binder instead of asking RR to
                 // invert a second air interface or a metal-tinted plastic.
@@ -591,7 +591,7 @@ void main() {
                     f0+=vec3(.065,.082,.088)*mix(vec3(1.),baseAlb,.52)*(metallic<.2?.095:1.);
             }
             vec3 specAlb = isGlass ? vec3(0.95) : clamp(envBRDFApprox2(f0, rough * rough, NoV), vec3(0.0), vec3(1.0));
-            if(finish==27u) {
+            if(finish==39u) {
                 float inside=sqrt(.55555556+.44444444*NoV*NoV);
                 specAlb=clamp(envBRDFApprox2(f0,rough*rough,inside),vec3(0.),vec3(1.));
             }
@@ -631,7 +631,7 @@ void main() {
                     float coatRoughBlend = (coatF0 >= 0.035)
                         ? clamp(coatWeight * 0.90, 0.0, 0.96)
                         : clamp(coatWeight * 0.22, 0.0, 0.25);
-                    if(finish==27u && coatF0>=.035){
+                    if(finish==39u && coatF0>=.035){
                         // Match measured reflected energy, including the broad
                         // flake lobe. A fixed 90% glossy guide undersmooths silver.
                         float coatY=luminance(coatAlb);
@@ -659,7 +659,7 @@ void main() {
             // Prevents 500m infinite-HDRI reflections on curved car fenders, engine castings, chrome pipes & foreheads from
             // reprojecting at planar sky parallax (~70 px/frame) instead of physical curved-surface highlight speed (~3.5 px/frame)!
             vec2 specMvPx = mvPx;
-            if (mot.z >= 0.0 && specHitT > 0.005 && guideRough < 0.56) {
+            if ((mot.z >= 0.0 || carPaint) && specHitT > 0.005 && guideRough < 0.56) {
                 float kappaSum = 0.0;
                 float kappaW   = 0.0;
                 ivec2 maxPx = ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1);
@@ -700,6 +700,16 @@ void main() {
                     vec2 virtMv = (uvPrev - uvNow) * vec2(float(uSettings.width), float(uSettings.height));
                     if (!any(isnan(virtMv)) && !any(isinf(virtMv))) {
                         float roughLock = smoothstep(0.16, 0.54, guideRough);
+                        if (mot.z < 0.0) {
+                            // Keep the object component of motion, replacing camera parallax only.
+                            vec4 prev = uCam.prevViewProj * vec4(gpos.xyz,1.);
+                            if (prev.w > 1e-4 && kappaW > 0.) {
+                                vec2 camera = (.5*prev.xy/prev.w+.5-uvNow)*vec2(uSettings.width,uSettings.height);
+                                vec2 residual = mvPx-camera;
+                                roughLock = max(roughLock,smoothstep(12.,48.,length(residual)));
+                                virtMv += residual;
+                            } else roughLock = 1.;
+                        }
                         specMvPx = mix(virtMv, mvPx, roughLock);
                     }
                 }

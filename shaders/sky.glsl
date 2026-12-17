@@ -281,12 +281,13 @@ vec3 evalSkyAtmosphere(vec3 rd,bool includeSunDisk) {
 #ifdef AETHER_BIND_MARINE_LUT
 vec3 sampleMarineSkyInd(vec3 rd, bool includeSunDisk) {
     float u = fract(atan(rd.z, rd.x) * (1.0 / TWO_PI) + 0.5);
-    float vPx = (rd.y < 0.0)
+    float vPx = (rd.y < 0.0 && uSettings.envMapParams.z >= 0.)
         ? float(MARINE_IND_H - 1)
         : (float(MARINE_IND_H - 2) * sqrt(asin(clamp(rd.y, 0.0, 1.0)) * (2.0 / PI)));
     float v = (vPx + 0.5) / float(MARINE_IND_H);
     vec4 s = textureLod(uMarineSkyInd, vec2(u, v), 0.0);
     vec3 sky = s.rgb * preExposureLMax();
+    if(uSettings.envMapParams.z<0.) sky*=mix(vec3(1.),vec3(.055,.21,.36),smoothstep(0.,.09,-rd.y));
     if (includeSunDisk) {
         vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
         if (dot(rd, sunDir) >= SUN_COS_RADIUS && rd.y >= 0.0) {

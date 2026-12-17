@@ -28,6 +28,17 @@ layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
 layout(set = 1, binding = 17, rgba32f) uniform image2D uSpecRaw;
 layout(set = 1, binding = 22, rgba32f) uniform readonly image2D uDirectSpec;
 
+// Pull the mirror direction just above the geometric horizon. Leave
+// physically occluded random microfacets to the usual hemisphere test.
+vec3 horizonNormal(vec3 n, vec3 g, vec3 v) {
+    float gv = max(0., dot(g,v));
+    float margin = min(.025, .5*gv);
+    float reflected = dot(reflect(-v,n),g);
+    if (reflected >= margin) return n;
+    float w = clamp((margin-reflected)/max(1e-6,gv-reflected),0.,1.);
+    return normalize(mix(n,g,w));
+}
+
 void main() {
     ivec2 px = AETHER_THREAD_ID;
     if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
@@ -725,6 +736,7 @@ void main() {
                                specDir, specWeight, specPdf, nextIsDelta, didRefract, enteredSSS);
                 }
             } else if (matClearcoat <= 0.01 && roughness < 0.03) {
+                surfN = horizonNormal(surfN,geomN,V);
                 specDir = reflect(-V, surfN);
                 if (dot(specDir, geomN) > 0.0) {
                     float cosV = max(0.0, dot(surfN, V));
@@ -766,6 +778,8 @@ void main() {
                 }
                 float useAlpha = pickCoat ? coatAlpha : alpha;
                 rayAlphaForDist = useAlpha;
+                surfN = horizonNormal(surfN,geomN,V);
+                if (isWaterCoat || lacquer) waterCoatN = horizonNormal(waterCoatN,geomN,V);
                 vec3 lobeN = ((isWaterCoat || lacquer) && pickCoat) ? waterCoatN : surfN;
                 vec3 T, B;
                 buildONB(lobeN, T, B);

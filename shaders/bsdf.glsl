@@ -135,7 +135,7 @@ void computeLobeProbabilities(MaterialGPU mat, float metallic, out float diffPro
 // The narrow interface is evaluated separately as neutral clear lacquer.
 bool vehicleFinish(MaterialGPU m) {
     uint id=(m.gltfAuthored>>8u)&255u;
-    return id==27u || id==28u;
+    return id==39u || id==28u;
 }
 float vehicleD(float nh,float alpha) {
     // The generic denominator floor suppresses the peak of polished paint

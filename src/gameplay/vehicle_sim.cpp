@@ -50,7 +50,7 @@ bool breakSide(Scene& scene,DestructionSystem* destruction,DrivableVehicle& v,bo
 // Deform the actual outer panel in world metres. Transport normals through
 // the inverse transpose of the displacement gradient, preserving authored seams.
 void dentPanels(Scene& scene,DrivableVehicle& v,glm::vec3 at,glm::vec3 inward,float depth,float radius){
-    if(depth<=0 || glm::length(inward)<.01f) return;
+    if(v.trafficDir!=0 || depth<=0 || glm::length(inward)<.01f) return;
     const auto push=glm::normalize(inward)*std::min(depth,.24f*radius);
     for(auto* group:{&v.bodyGroup,&v.frontCrushGroup,&v.rearCrushGroup,&v.doorFLGroup,&v.doorFRGroup}){
         for(const auto& entry:group->entries){
@@ -355,6 +355,7 @@ void VehicleManager::appendHeadlights(Scene& scene) const {
 
 void VehicleManager::clear() {
     m_vehicles.clear();
+    m_sharedTemplates.clear();
     walkers.clear();
     m_phase = SeatPhase::OnFoot;
     m_activeIdx = -1;
@@ -364,31 +365,62 @@ void VehicleManager::clear() {
     m_cachedAudio = {};
 }
 
-bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, const VehicleProfile& prof, glm::vec3 spawnXZ, f32 spawnYawRad) {
+bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, const VehicleProfile& prof, glm::vec3 spawnXZ, f32 spawnYawRad, bool sharedTraffic) {
     namespace fs = std::filesystem;
-    const fs::path repoRoot = fs::path(AETHER_SHADER_DIR).parent_path();
-    fs::path glbPath = repoRoot / prof.glbRelPath;
-    if (!fs::is_regular_file(glbPath)) {
-        glbPath = fs::path(prof.glbRelPath);
-    }
-    if (!fs::is_regular_file(glbPath)) {
-        AETHER_WARN("VehicleSim", "Vehicle GLB missing: %s", prof.glbRelPath.c_str());
-        return false;
-    }
-
     const std::size_t beforeEntities = scene.registry().view<MeshRenderer>().size();
-    const std::size_t beforeMats = scene.materials().size();
+    const bool useTemplate = sharedTraffic && m_sharedTemplates.contains(prof.id) && !m_sharedTemplates[prof.id].empty();
+    if (useTemplate) {
+        auto& reg = scene.registry();
+        for (const auto& tp : m_sharedTemplates[prof.id]) {
+            Entity e = reg.create();
+            Transform tf{};
+            tf.position = glm::vec3(tp.localM[3]);
+            glm::vec3 sx(glm::length(glm::vec3(tp.localM[0])),
+                         glm::length(glm::vec3(tp.localM[1])),
+                         glm::length(glm::vec3(tp.localM[2])));
+            tf.scale = sx;
+            glm::mat3 rotM(
+                sx.x > 1e-6f ? glm::vec3(tp.localM[0]) / sx.x : glm::vec3(1,0,0),
+                sx.y > 1e-6f ? glm::vec3(tp.localM[1]) / sx.y : glm::vec3(0,1,0),
+                sx.z > 1e-6f ? glm::vec3(tp.localM[2]) / sx.z : glm::vec3(0,0,1));
+            tf.rotation = glm::normalize(glm::quat_cast(rotM));
+            reg.emplace<Transform>(e, tf);
+            reg.emplace<PrevTransform>(e, PrevTransform{tp.localM});
+            reg.emplace<MeshRenderer>(e, MeshRenderer{tp.meshId, tp.materialId, true, true, true, true});
+        }
+    } else {
+        const fs::path repoRoot = fs::path(AETHER_SHADER_DIR).parent_path();
+        fs::path glbPath = repoRoot / prof.glbRelPath;
+        const char* lowPoly=std::getenv("IV_LOW_POLY_VEHICLES");
+        const char* legacyVeh=std::getenv("IV_LEGACY_VEHICLES");
+        if (lowPoly && std::string_view(lowPoly)=="1" && glbPath.parent_path().filename()=="vehicles") {
+            const auto lean=glbPath.parent_path().parent_path()/"vehicles_opt"/glbPath.filename();
+            if (fs::is_regular_file(lean)) glbPath=lean;
+            else AETHER_WARN("VehicleSim", "Budget asset missing, using full geometry for %s", prof.glbRelPath.c_str());
+        } else if ((!legacyVeh || std::string_view(legacyVeh)!="1") && glbPath.parent_path().filename()=="vehicles") {
+            const auto v6=glbPath.parent_path().parent_path()/"vehicles_v6"/glbPath.filename();
+            if (fs::is_regular_file(v6)) glbPath=v6;
+        }
+        if (!fs::is_regular_file(glbPath)) {
+            glbPath = fs::path(prof.glbRelPath);
+        }
+        if (!fs::is_regular_file(glbPath)) {
+            AETHER_WARN("VehicleSim", "Vehicle GLB missing: %s", prof.glbRelPath.c_str());
+            return false;
+        }
 
-    GltfImportOptions opt{};
-    opt.authoredMaterialsOnly = true;
-    opt.autoPlayAnimations = false;
-    if (!loadGltfScene(glbPath.string(), scene, glm::vec3(0.0f), 1.0f, opt)) {
-        AETHER_WARN("VehicleSim", "Failed to load vehicle GLB: %s", glbPath.string().c_str());
-        return false;
-    }
+        const std::size_t beforeMats = scene.materials().size();
 
-    // Calibrate newly added vehicle PBR materials (glossy clearcoat automotive paint, transparent glass, staticAlpha=0()!)
-    for (std::size_t mi = beforeMats; mi < scene.materials().size(); ++mi) {
+        GltfImportOptions opt{};
+        opt.authoredMaterialsOnly = true;
+        opt.autoPlayAnimations = false;
+        if (!loadGltfScene(glbPath.string(), scene, glm::vec3(0.0f), 1.0f, opt)) {
+            AETHER_WARN("VehicleSim", "Failed to load vehicle GLB: %s", glbPath.string().c_str());
+            return false;
+        }
+
+        // Calibrate newly added vehicle PBR materials (glossy clearcoat automotive paint, transparent glass, staticAlpha=0()!)
+        for (std::size_t mi = beforeMats; mi < scene.materials().size(); ++mi) {
         auto& mat = scene.materials()[mi];
         mat.gpu.gltfAlphaMode = 1u; // Strictly opaque fast-path (staticAlpha=0(), blend=0()!)
         mat.gpu.gltfAlphaFactor = 1.0f;
@@ -460,7 +492,7 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
                 g.clearcoat=1.f;
                 g.clearcoatRoughness=pearl?.044f:(solid?.032f:.036f);
                 // IDs 24 through 26 are reserved for primary optical surfaces.
-                tag(27);
+                tag(39);
             }
         } else if(ruby || finish=="amber" || finish=="signal" || finish=="ice" ||
                   finish=="crown" || finish.starts_with("Indicator.")){
@@ -476,6 +508,21 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
             g.roughness=std::clamp(g.roughness,.68f,.86f);
             g.metallic=0.f;
             if(mn.starts_with("Wheel_") || finish=="tyre" || mn.starts_with("Graphite rubber"))tag(30);
+        }
+        } // end material calibration loop
+    } // end if (useTemplate) else
+
+    if (!useTemplate && !sharedTraffic) {
+        const auto& snapView = scene.registry().view<MeshRenderer>();
+        auto& tpl = m_sharedTemplates[prof.id];
+        tpl.clear();
+        tpl.reserve(snapView.size() - beforeEntities);
+        for (std::size_t i = beforeEntities; i < snapView.size(); ++i) {
+            Entity e = snapView[i];
+            if (!scene.registry().has<MeshRenderer>(e)) continue;
+            const auto& mr = scene.registry().get<MeshRenderer>(e);
+            const glm::mat4 locM = scene.registry().has<Transform>(e) ? scene.registry().get<Transform>(e).matrix() : glm::mat4(1.0f);
+            tpl.push_back({mr.meshId, mr.materialId, locM});
         }
     }
 
@@ -511,8 +558,8 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
         if (mr.meshId >= scene.meshes().size()) continue;
         auto& mesh = scene.meshes()[mr.meshId];
         const std::string& nm = mesh.name;
-        if(nm.starts_with("Chassis_") ||
-           ((nm.starts_with("Door_FL") || nm.starts_with("Door_FR")) && nm.find("MovingPane_")==std::string::npos))
+        if(!sharedTraffic && (nm.starts_with("Chassis_") ||
+           ((nm.starts_with("Door_FL") || nm.starts_with("Door_FR")) && nm.find("MovingPane_")==std::string::npos)))
             mesh.dynamic=true;
         const glm::mat4 locM = scene.registry().has<Transform>(e) ? scene.registry().get<Transform>(e).matrix() : glm::mat4(1.0f);
         const glm::vec3 locPos(locM[3]);
@@ -655,17 +702,19 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
     for(auto& w:v.wheels)w.y=w.roadH-v.baseY;
 
     syncVehicleTransforms(scene, v);
-    // Prepare the lattice while importing, before a collision can request it.
-    for(auto* group:{&v.bodyGroup,&v.frontCrushGroup,&v.rearCrushGroup,&v.doorFLGroup,&v.doorFRGroup})
-        for(const auto& entry:group->entries){
-            auto id=scene.registry().get<MeshRenderer>(entry.entity).meshId;
-            auto& mesh=scene.meshes()[id];
-            if(mesh.dynamic && !v.panels.contains(id)){
-                auto& panel=v.panels[id];
-                panel.bind(mesh,glm::abs(scene.registry().get<Transform>(entry.entity).scale));
-                if(!std::getenv("IV_CPU_PANELS")) panel.prepareDevice(mesh);
+    // Prepare the lattice while importing, before a collision can request it (skip on shared traffic instances).
+    if (!sharedTraffic) {
+        for(auto* group:{&v.bodyGroup,&v.frontCrushGroup,&v.rearCrushGroup,&v.doorFLGroup,&v.doorFRGroup})
+            for(const auto& entry:group->entries){
+                auto id=scene.registry().get<MeshRenderer>(entry.entity).meshId;
+                auto& mesh=scene.meshes()[id];
+                if(mesh.dynamic && !v.panels.contains(id)){
+                    auto& panel=v.panels[id];
+                    panel.bind(mesh,glm::abs(scene.registry().get<Transform>(entry.entity).scale));
+                    if(!std::getenv("IV_CPU_PANELS")) panel.prepareDevice(mesh);
+                }
             }
-        }
+    }
     const auto route=handling::trialFile(prof.kind);
     if(!route.empty()) {
         std::ifstream saved(route);
@@ -723,7 +772,7 @@ void VehicleManager::startTraffic(Scene& scene,const PhysicsWorld& physics) {
         if(std::any_of(m_vehicles.begin(),m_vehicles.end(),[dir](const auto& v){return v.trafficDir==dir;})) continue;
         float x=dir>0?48.f:(eastEnabled?427.f:204.f);
         if(loadOneVehicle(scene,physics,dir>0?makeRav4Profile():makeSupraProfile(),
-            {x,0,del_playa::center(x)+dir*2.22f},dir>0?1.3927f:-1.7489f)){
+            {x,0,del_playa::center(x)+dir*2.22f},dir>0?1.3927f:-1.7489f,true)){
             auto& v=m_vehicles.back();
             v.trafficDir=dir; v.range='D'; v.engineRunning=true;
         }

@@ -350,7 +350,7 @@ u32 makeFastMat(Scene& scene, const char* name, glm::vec3 color, f32 roughness, 
     m.gpu.subsurfaceColor = glm::vec4(0.0f);
     m.gpu.roughness = roughness;
     m.gpu.metallic = metallic;
-    m.gpu.ior = 1.50f;
+    m.gpu.ior = detailTag==27u ? 1.333f : 1.50f;
     m.gpu.transmission = 0.0f;
     m.gpu.proceduralType = 0u;
     m.gpu.gltfAlphaMode = 1u; // Strictly OPAQUE -> staticAlpha=0(), blend=0()!
@@ -465,10 +465,14 @@ struct ArchBucket {
 
     void addQuad(const glm::vec3& p0, const glm::vec3& p1, const glm::vec3& p2, const glm::vec3& p3,
                  f32 uvScale = 0.5f, f32 ao0 = 1.0f, f32 ao1 = 1.0f, f32 ao2 = 1.0f, f32 ao3 = 1.0f) {
-        const f32 w = glm::length(p1 - p0) * uvScale;
-        const f32 h = glm::length(p3 - p0) * uvScale;
-        addTri(p0, p1, p2, {0.0f, 0.0f}, {w, 0.0f}, {w, h}, ao0, ao1, ao2);
-        addTri(p0, p2, p3, {0.0f, 0.0f}, {w, h}, {0.0f, h}, ao0, ao2, ao3);
+        // Shared world origin across cutouts. Vertical returns retain the
+        // same perimeter coordinate at a corner, even when winding changes.
+        auto n=glm::abs(glm::cross(p1-p0,p3-p0));
+        auto uv=[&](glm::vec3 p){
+            return uvScale*(n.y>=std::max(n.x,n.z)?glm::vec2(p.x,p.z):glm::vec2(p.x+p.z,p.y));
+        };
+        addTri(p0,p1,p2,uv(p0),uv(p1),uv(p2),ao0,ao1,ao2);
+        addTri(p0,p2,p3,uv(p0),uv(p2),uv(p3),ao0,ao2,ao3);
     }
 
     // Chamfered/beveled architectural block (real 45-deg beveled top & side edges, bottom contact AO!)
@@ -824,6 +828,15 @@ void addRoofVentStack(ArchBatch& batch, const UpgradeMaterials& M, glm::vec3 bas
     batch.mat(M.galvMetal).addCylinder(basePos, basePos + glm::vec3(0.0f, 0.14f, 0.0f), rad * 2.1f, rad * 1.15f, 14, 1.0f, 0.78f, 0.96f);
     // Vertical galvanized flue pipe
     batch.mat(M.galvMetal).addCylinder(basePos + glm::vec3(0.0f, 0.12f, 0.0f), basePos + glm::vec3(0.0f, height, 0.0f), rad, rad, 14, 1.0f, 0.86f, 0.98f);
+    // Three bent support tabs leave the annular exhaust gap open.
+    for(int i=0;i<3;++i){
+        float angle=i*(2.f*kPi/3.f);
+        glm::vec3 n(std::cos(angle),0,std::sin(angle));
+        glm::vec3 t(-n.z,0,n.x);
+        auto p=basePos+n*rad+glm::vec3(0,height-.018f,0);
+        auto q=p+n*(.44f*rad)+glm::vec3(0,.10f,0);
+        batch.mat(M.galvMetal).addQuad(p-t*.009f,p+t*.009f,q+t*.009f,q-t*.009f);
+    }
     // Conical rain cap above pipe
     batch.mat(M.galvMetal).addCylinder(basePos + glm::vec3(0.0f, height + 0.05f, 0.0f), basePos + glm::vec3(0.0f, height + 0.12f, 0.0f), rad * 2.1f, rad * 0.25f, 14, 1.0f, 0.82f, 1.0f);
 }
@@ -1413,36 +1426,35 @@ u32 findSceneMat(const Scene& scene, std::string_view name, u32 fallback) {
     return fallback;
 }
 
+#include "roof_profiles.inl"
+
 void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
     ArchBatch roofs{};
-
-    // Resolve each lot's EXACT authored exterior stucco & roof materials so NO building ever has mixed/mismatched roof or wall patches!
-    const u32 mat6570Wall  = findSceneMat(scene, "6570 ochre",            M.parapetStucco);
-    const u32 matRoofShale = findSceneMat(scene, "Roof shale",            M.roofGravel);
-    const u32 matRoofTaupe = findSceneMat(scene, "Roof taupe",            M.roofGravel);
-    const u32 matRoofSmoke = findSceneMat(scene, "Roof smoke",            M.roofGravel);
-    const u32 matRoofSien  = findSceneMat(scene, "Roof sienna",           M.roofGravel);
-    const u32 matRoofSand  = findSceneMat(scene, "Roof sand",             M.roofGravel);
-    const u32 matRoofFrost = findSceneMat(scene, "Roof frost",            M.roofGravel);
-    const u32 matRoofPearl = findSceneMat(scene, "Roof pearl",            M.roofGravel);
-    const u32 matRenderWht = findSceneMat(scene, "Render / White render", M.parapetStucco);
-    const u32 matRenderLim = findSceneMat(scene, "Render / Lime",         M.parapetStucco);
-    const u32 matRenderBrz = findSceneMat(scene, "Render / Breeze",       M.parapetStucco);
-    const u32 matRenderDun = findSceneMat(scene, "Render / Dune",         M.parapetStucco);
-    const u32 matRenderCam = findSceneMat(scene, "Render / Cameo",        M.parapetStucco);
-
-    // --- 1. LOT 6570 EAST, WEST & REAR BRIDGE — UNIFIED SEALED FLAT MEMBRANE ROOF + FULL-HEIGHT MATCHED 6570 OCHRE PARAPETS + TRUE 3D GEOMETRIC CEDAR SHAKE MANSARD! ---
+    const u32 mat6570Wall=findSceneMat(scene,"IV70 shell",M.parapetStucco);
     // Hide the flat printed cardboard '6570 / Cedar apron' AND the rigid cyan plastic balcony accordion ('Pacific dye')!
     {
         auto& regH = scene.registry();
-        const auto& meshesH = scene.meshes();
+        auto& meshesH = scene.meshes();
         const auto& matsH = scene.materials();
         for (Entity e : regH.view<MeshRenderer>()) {
             auto& mr = regH.get<MeshRenderer>(e);
             if (!mr.visible || mr.meshId >= meshesH.size()) continue;
             const std::string_view mNm(meshesH[mr.meshId].name);
             const std::string_view matNm = (mr.materialId < matsH.size()) ? std::string_view(matsH[mr.materialId].name) : std::string_view{};
-            if (mNm.find("6570 / Cedar apron") != std::string_view::npos ||
+            // Both the finish and its masonry backing include the obsolete
+            // chimney shoulders. Terminate them inside the closed fascia.
+            const bool coat=mNm.starts_with("6570 | Float coat ");
+            if ((coat && matNm=="IV70 shell") ||
+                (mNm.starts_with("6570 / custom masonry.001") && matNm=="Render / Tangerine")) {
+                auto& shell=meshesH[mr.meshId];
+                for(auto& v:shell.vertices)
+                    v.position.y=std::min(v.position.y,v.position.x<89.f?5.865f:5.925f);
+                computeBounds(shell);
+                shell.gpuDirty=true;
+            }
+            if ((coat && matNm=="IV70 flashing") ||
+                mNm.starts_with("6570 / Inferred roof returns") ||
+                mNm.find("6570 / Cedar apron") != std::string_view::npos ||
                 (mNm.find("6570 / West court and balcony seating") != std::string_view::npos && matNm == "Pacific dye")) {
                 mr.visible = false;
                 mr.primaryVisible = false;
@@ -1452,223 +1464,29 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
         }
     }
 
-    // Build TRUE 3D GEOMETRIC OVERLAPPING CEDAR SHAKE COURSES + galvanized flashing + closed sloped cheek walls
-    // Batched in IV2_CedarMansard (NOT IV2_RoofsAndHardware!) so all shakes merge into 3 static BLASes -> 0.00 ms FPS cost!
-    ArchBatch mansard{};
-    auto build3DCedarMansardWing = [&](f32 xMin, f32 xChim0, f32 xChim1, f32 xMax,
-                                       f32 zEave, f32 yEave, f32 zCrest, f32 yCrest,
-                                       int nCourses, int wingSeed) {
-        const glm::vec3 vSlope(0.0f, yCrest - yEave, zCrest - zEave);
-        const f32 slantLen = glm::length(vSlope);
-        const glm::vec3 tUp = vSlope / std::max(1e-4f, slantLen);
-        // Outward normal pointing +Y/+Z from the sloped cedar face
-        const glm::vec3 nOut = glm::normalize(glm::vec3(0.0f, -(zCrest - zEave), yCrest - yEave));
-        const u32 cedarMats[3] = {M.roofCedar, M.roofCedarSilv, M.roofCedarDark};
-
-        auto addPanel = [&](f32 xa, f32 xb, int panelId) {
-            if (xb - xa < 0.25f) return;
-            // Solid waterproof dark underlayment backing board + closed underside soffit
-            const glm::vec3 e0(xa, yEave, zEave), e1(xb, yEave, zEave);
-            const glm::vec3 c0(xa, yCrest, zCrest), c1(xb, yCrest, zCrest);
-            const glm::vec3 thick = nOut * 0.045f;
-            mansard.mat(M.darkBronze).addQuad(e0 - thick, e1 - thick, c1 - thick, c0 - thick, 0.5f, 0.65f, 0.65f, 0.80f, 0.80f);
-            mansard.mat(M.whiteTrim).addQuad(c0 - thick * 1.4f, c1 - thick * 1.4f, e1 - thick * 1.4f, e0 - thick * 1.4f, 0.5f, 0.72f, 0.72f, 0.72f, 0.72f);
-
-            // Individual 3D overlapping hand-split cedar shakes (7-9 staggered courses, real 24-28mm butt overhang!)
-            const f32 courseExp = slantLen / static_cast<f32>(nCourses);
-            const f32 shakeLen  = courseExp * 1.24f;
-            for (int ci = 0; ci < nCourses; ++ci) {
-                const f32 s0 = ci * courseExp;
-                const f32 s1 = std::min(slantLen + 0.02f, s0 + shakeLen);
-                f32 xCur = xa + ((ci % 2 == 1) ? -0.07f : 0.0f);
-                int si = 0;
-                while (xCur < xb - 0.01f) {
-                    const u32 h = static_cast<u32>((wingSeed * 73856093u) ^ (panelId * 19349663u) ^ (ci * 83492791u) ^ (si * 2654435761u));
-                    const f32 r0 = static_cast<f32>(h & 0xFFu) / 255.0f;
-                    const f32 r1 = static_cast<f32>((h >> 8) & 0xFFu) / 255.0f;
-                    const f32 r2 = static_cast<f32>((h >> 16) & 0xFFu) / 255.0f;
-                    const f32 sw = 0.145f + 0.125f * r0;
-                    const f32 sx0 = std::max(xa, xCur + 0.005f);
-                    const f32 sx1 = std::min(xb, xCur + sw - 0.005f);
-                    xCur += sw;
-                    ++si;
-                    if (sx1 - sx0 < 0.045f) continue;
-
-                    const f32 buttThk = 0.024f + 0.009f * r1;
-                    const f32 tipThk  = 0.005f;
-                    const f32 liftJit = (r2 - 0.5f) * 0.008f;
-                    const f32 buttDrop = (r0 - 0.5f) * 0.014f;
-                    const glm::vec3 baseB = glm::vec3(0.0f, yEave, zEave) + tUp * std::max(-0.025f, s0 + buttDrop);
-                    const glm::vec3 baseT = glm::vec3(0.0f, yEave, zEave) + tUp * s1;
-                    // Outward pitched top face of each cedar shake
-                    const glm::vec3 p0 = glm::vec3(sx0, baseB.y, baseB.z) + nOut * (buttThk + liftJit);
-                    const glm::vec3 p1 = glm::vec3(sx1, baseB.y, baseB.z) + nOut * (buttThk + liftJit);
-                    const glm::vec3 p2 = glm::vec3(sx1, baseT.y, baseT.z) + nOut * tipThk;
-                    const glm::vec3 p3 = glm::vec3(sx0, baseT.y, baseT.z) + nOut * tipThk;
-                    // Underside butt heel (casts crisp horizontal lap shadow onto course below!)
-                    const glm::vec3 b0 = glm::vec3(sx0, baseB.y, baseB.z) + nOut * 0.001f;
-                    const glm::vec3 b1 = glm::vec3(sx1, baseB.y, baseB.z) + nOut * 0.001f;
-
-                    const u32 cMat = cedarMats[(h >> 24) % 3u];
-                    const f32 aoBot = 0.72f + 0.12f * r1;
-                    const f32 aoTop = 0.90f + 0.10f * r2;
-                    mansard.mat(cMat).addQuad(p0, p1, p2, p3, 1.35f, aoBot, aoBot, aoTop, aoTop);
-                    mansard.mat(cMat).addQuad(b0, b1, p1, p0, 1.35f, 0.52f, 0.52f, 0.70f, 0.70f); // crisp 26mm butt step
-                    mansard.mat(cMat).addTri(p1, b1, p2, {0.0f, 0.0f}, {0.05f, 0.0f}, {0.0f, 0.25f}, 0.68f, 0.55f, 0.80f);
-                    mansard.mat(cMat).addTri(b0, p0, p3, {0.0f, 0.0f}, {0.05f, 0.0f}, {0.0f, 0.25f}, 0.55f, 0.68f, 0.80f);
-                }
-            }
-            // Galvanized metal crest cap flashing & eave drip trim (keeps '6570' house numerals cleanly unobstructed below eave!)
-            mansard.mat(M.galvMetal).addChamferedBox({xa - 0.02f, yCrest - 0.02f, zCrest - 0.10f},
-                                                     {xb + 0.02f, yCrest + 0.055f, zCrest + 0.07f}, 0.010f, 0.9f, 0.86f, 1.0f);
-            mansard.mat(M.galvMetal).addChamferedBox({xa - 0.02f, yEave - 0.020f, zEave - 0.03f},
-                                                     {xb + 0.02f, yEave + 0.022f, zEave + 0.048f}, 0.008f, 0.9f, 0.78f, 0.96f);
-        };
-        addPanel(xMin, xChim0, 1);
-        addPanel(xChim1, xMax, 2);
-
-        // Stepped galvanized chimney counter-flashing along both sides of the masonry chimney shaft!
-        for (f32 xFl : {xChim0, xChim1}) {
-            const glm::vec3 f0(xFl - 0.045f, yEave - 0.02f, zEave + 0.02f);
-            const glm::vec3 f1(xFl + 0.045f, yEave - 0.02f, zEave + 0.02f);
-            const glm::vec3 f2(xFl + 0.045f, yCrest + 0.04f, zCrest - 0.02f);
-            const glm::vec3 f3(xFl - 0.045f, yCrest + 0.04f, zCrest - 0.02f);
-            mansard.mat(M.galvMetal).addQuad(f0 + nOut * 0.042f, f1 + nOut * 0.042f, f2 + nOut * 0.042f, f3 + nOut * 0.042f, 1.2f);
-        }
-
-        // Solid tapered stucco gable cheek walls sealing BOTH lateral triangles between front mansard & main house wall (ZERO hollow gap!)
-        auto addCheekWall = [&](f32 xOut, f32 xIn) {
-            const f32 xa = std::min(xOut, xIn), xb = std::max(xOut, xIn);
-            // Rear vertical bulkhead connecting mansard crest down to deck
-            mansard.mat(mat6570Wall).addChamferedBox({xa, yEave - 0.25f, zCrest - 0.24f}, {xb, yCrest + 0.01f, zCrest + 0.04f}, 0.010f, 0.45f, 0.80f, 0.96f);
-            // Sloped triangular wedge under the mansard slope (solid both sides + soffit!)
-            const glm::vec3 bE(xa, yEave - 0.10f, zEave), bC(xa, yEave - 0.10f, zCrest), tC(xa, yCrest, zCrest);
-            const glm::vec3 bE2(xb, yEave - 0.10f, zEave), bC2(xb, yEave - 0.10f, zCrest), tC2(xb, yCrest, zCrest);
-            mansard.mat(mat6570Wall).addTri(bC, bE, tC, {0,0}, {1,0}, {0,1}, 0.82f, 0.82f, 0.96f);
-            mansard.mat(mat6570Wall).addTri(bE2, bC2, tC2, {0,0}, {1,0}, {0,1}, 0.82f, 0.82f, 0.96f);
-            mansard.mat(mat6570Wall).addQuad(bE, bE2, tC2, tC, 0.5f);
-            mansard.mat(M.whiteTrim).addQuad(bC, bC2, bE2, bE, 0.5f, 0.70f, 0.70f, 0.70f, 0.70f);
-            // Crisp galvanized rake trim edge along outer gable rake (seated cleanly flush without clipping outer cedar shakes!)
-            mansard.mat(M.galvMetal).addQuad(bE + nOut * 0.012f, bE2 + nOut * 0.012f, tC2 + nOut * 0.012f, tC + nOut * 0.012f, 1.0f);
-        };
-        addCheekWall(xMin, xMin + 0.26f);
-        addCheekWall(xMax - 0.26f, xMax);
-    };
-
-    build3DCedarMansardWing(78.023f, 81.836f, 83.243f, 87.583f, 12.28f, 5.837f, 11.08f, 6.738f, 7, 101);
-    build3DCedarMansardWing(90.797f, 95.091f, 96.534f, 100.658f, 15.46f, 5.903f, 14.28f, 7.222f, 8, 202);
-
-    // Full-height rear crest bulkheads sealing 100% of the open space behind BOTH 6570 mansard aprons!
-    mansard.mat(mat6570Wall).addChamferedBox({78.38f, 5.66f, 10.86f}, {87.26f, 6.73f, 11.14f}, 0.012f, 0.45f, 0.82f, 0.96f);
-    mansard.mat(M.galvMetal).addChamferedBox({78.34f, 6.72f, 10.82f}, {87.30f, 6.79f, 11.18f}, 0.012f, 0.65f, 0.88f, 1.0f);
-    mansard.mat(mat6570Wall).addChamferedBox({91.12f, 5.66f, 14.04f}, {100.34f, 7.21f, 14.32f}, 0.012f, 0.45f, 0.82f, 0.96f);
-    mansard.mat(M.galvMetal).addChamferedBox({91.08f, 7.20f, 14.00f}, {100.38f, 7.27f, 14.36f}, 0.012f, 0.65f, 0.88f, 1.0f);
+    ArchBatch house{};
+    cedarCourtRoof(house,M,mat6570Wall);
 
     // Recessed architectural glazed windows on 6570 East side exterior wall (X=100.32 -> breaks blank beige side slab!)
     auto addEastSideWindow = [&](f32 z0, f32 z1, f32 y0, f32 y1) {
         const f32 xW = 100.31f;
-        mansard.mat(M.darkBronze).addChamferedBox({xW - 0.02f, y0 - 0.05f, z0 - 0.05f}, {xW + 0.08f, y0 + 0.03f, z1 + 0.05f}, 0.008f, 1.0f);
-        mansard.mat(M.darkBronze).addChamferedBox({xW - 0.02f, y1 - 0.03f, z0 - 0.05f}, {xW + 0.07f, y1 + 0.05f, z1 + 0.05f}, 0.008f, 1.0f);
-        mansard.mat(M.darkBronze).addChamferedBox({xW - 0.02f, y0, z0 - 0.05f}, {xW + 0.07f, y1, z0 + 0.03f}, 0.008f, 1.0f);
-        mansard.mat(M.darkBronze).addChamferedBox({xW - 0.02f, y0, z1 - 0.03f}, {xW + 0.07f, y1, z1 + 0.05f}, 0.008f, 1.0f);
+        house.mat(M.darkBronze).addChamferedBox({xW - 0.02f, y0 - 0.05f, z0 - 0.05f}, {xW + 0.08f, y0 + 0.03f, z1 + 0.05f}, 0.008f, 1.0f);
+        house.mat(M.darkBronze).addChamferedBox({xW - 0.02f, y1 - 0.03f, z0 - 0.05f}, {xW + 0.07f, y1 + 0.05f, z1 + 0.05f}, 0.008f, 1.0f);
+        house.mat(M.darkBronze).addChamferedBox({xW - 0.02f, y0, z0 - 0.05f}, {xW + 0.07f, y1, z0 + 0.03f}, 0.008f, 1.0f);
+        house.mat(M.darkBronze).addChamferedBox({xW - 0.02f, y0, z1 - 0.03f}, {xW + 0.07f, y1, z1 + 0.05f}, 0.008f, 1.0f);
         const f32 zm = 0.5f * (z0 + z1);
-        mansard.mat(M.darkBronze).addChamferedBox({xW + 0.01f, y0 + 0.02f, zm - 0.022f}, {xW + 0.055f, y1 - 0.02f, zm + 0.022f}, 0.005f, 1.2f);
-        mansard.mat(M.stormWindowGlz).addChamferedBox({xW + 0.015f, y0 + 0.025f, z0 + 0.025f}, {xW + 0.038f, y1 - 0.025f, z1 - 0.025f}, 0.002f, 0.5f);
+        house.mat(M.darkBronze).addChamferedBox({xW + 0.01f, y0 + 0.02f, zm - 0.022f}, {xW + 0.055f, y1 - 0.02f, zm + 0.022f}, 0.005f, 1.2f);
+        house.mat(M.stormWindowGlz).addChamferedBox({xW + 0.015f, y0 + 0.025f, z0 + 0.025f}, {xW + 0.038f, y1 - 0.025f, z1 - 0.025f}, 0.002f, 0.5f);
     };
     addEastSideWindow(5.10f, 6.75f, 1.04f, 2.24f);
     addEastSideWindow(10.30f, 11.95f, 1.04f, 2.24f);
     addEastSideWindow(5.10f, 6.75f, 4.10f, 5.26f);
     addEastSideWindow(10.30f, 11.95f, 4.10f, 5.26f);
-    mansard.flushStatic(scene, "IV2_CedarMansard");
+    house.flushStatic(scene,"IV2_CedarCourt");
 
-    // West Wing (X[78.42..87.22], Z[-3.05..11.12], deck Y=5.86, clean skylight cutout X[84.18..86.12], Z[5.18..6.82])
-    roofs.mat(M.roofGravel).addChamferedBox({78.44f, 5.66f, -3.05f}, {87.20f, 5.86f,  5.18f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    roofs.mat(M.roofGravel).addChamferedBox({78.44f, 5.66f,  5.18f}, {84.18f, 5.86f,  6.82f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    roofs.mat(M.roofGravel).addChamferedBox({86.12f, 5.66f,  5.18f}, {87.20f, 5.86f,  6.82f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    roofs.mat(M.roofGravel).addChamferedBox({78.44f, 5.66f,  6.82f}, {87.20f, 5.86f, 11.10f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    // Raised matching ochre parapets tying cleanly into the 6.73m cedar mansard crest (ZERO pink-salmon color clash, ZERO open rear void!)
-    addBeveledParapetRing(roofs, mat6570Wall, M.galvMetal, 78.40f, 87.24f, -3.08f, 11.14f, 5.84f, 0.84f, 0.24f, false);
-    addSkylightAssembly(roofs, M, 84.18f, 86.12f, 5.18f, 6.82f, 5.86f, true);
-    addRooftopHvacUnit(roofs, M, {81.2f, 5.86f, 0.4f});
-    addRoofVentStack(roofs, M, {79.6f, 5.86f, 2.2f}, 0.72f);
-    addRoofVentStack(roofs, M, {85.6f, 5.86f, -1.2f}, 0.58f, 0.055f);
-    // Corner cast-iron roof drain scupper & gravel-stop membrane seam strips
-    roofs.mat(M.darkBronze).addChamferedBox({78.85f, 5.84f, -2.55f}, {79.22f, 5.89f, -2.18f}, 0.008f, 1.2f);
-    for (f32 sz : {0.8f, 4.2f, 8.2f}) {
-        roofs.mat(M.darkBronze).addChamferedBox({78.66f, 5.855f, sz}, {86.98f, 5.872f, sz + 0.045f}, 0.003f, 1.0f);
-    }
-
-    // Rear connector bridge roof sealing the back hall between West & East wings (same unified M.roofGravel + mat6570Wall!)
-    roofs.mat(M.roofGravel).addChamferedBox({87.16f, 5.66f, -7.95f}, {91.22f, 5.86f, -2.55f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    addBeveledParapetRing(roofs, mat6570Wall, M.galvMetal, 87.14f, 91.24f, -7.98f, -2.52f, 5.84f, 0.54f, 0.22f, true);
-
-    // East Wing (X[91.16..100.30], Z[-7.95..14.24], deck Y=5.86, clean skylight cutout X[91.83..93.62], Z[4.58..6.37])
-    roofs.mat(M.roofGravel).addChamferedBox({91.18f, 5.66f, -7.95f}, {100.28f, 5.86f,  4.58f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    roofs.mat(M.roofGravel).addChamferedBox({93.62f, 5.66f,  4.58f}, {100.28f, 5.86f,  6.37f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    roofs.mat(M.roofGravel).addChamferedBox({91.18f, 5.66f,  4.58f}, {91.83f,  5.86f,  6.37f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    roofs.mat(M.roofGravel).addChamferedBox({91.18f, 5.66f,  6.37f}, {100.28f, 5.86f, 14.22f}, 0.010f, 0.34f, 0.84f, 1.0f);
-    // Raised matching ochre parapets tying cleanly into the 7.21m East cedar mansard crest!
-    addBeveledParapetRing(roofs, mat6570Wall, M.galvMetal, 91.14f, 100.32f, -7.98f, 14.26f, 5.84f, 1.02f, 0.24f, false);
-    addSkylightAssembly(roofs, M, 91.83f, 93.62f, 4.58f, 6.37f, 5.86f, true);
-    addRooftopHvacUnit(roofs, M, {96.8f, 5.86f, 1.5f});
-    addRooftopHvacUnit(roofs, M, {94.4f, 5.86f, -3.8f});
-    addRoofVentStack(roofs, M, {98.5f, 5.86f, 4.2f}, 0.74f);
-    addRoofVentStack(roofs, M, {92.6f, 5.86f, -1.6f}, 0.62f, 0.055f);
-    roofs.mat(M.darkBronze).addChamferedBox({99.45f, 5.84f, -7.45f}, {99.82f, 5.89f, -7.08f}, 0.008f, 1.2f);
-    for (f32 sz : {-4.0f, 0.6f, 7.6f, 11.2f}) {
-        roofs.mat(M.darkBronze).addChamferedBox({91.42f, 5.855f, sz}, {100.06f, 5.872f, sz + 0.045f}, 0.003f, 1.0f);
-    }
-
-    // --- 2. LOT 6574 (Single-story coastal bungalow — matched 100% to 6574's authored Roof shale material!) ---
-    {
-        const f32 x0 = 61.12f, x1 = 73.38f, xm = 0.5f * (x0 + x1);
-        const f32 z0 = -8.76f, z1 = 9.52f;
-        const f32 yEave = 2.52f, yRidge = 3.34f;
-        auto addGableSlope = [&](f32 xa, f32 xb, f32 ya, f32 yb) {
-            const f32 th = 0.20f;
-            const glm::vec3 t00(xa, ya, z0), t10(xb, yb, z0), t11(xb, yb, z1), t01(xa, ya, z1);
-            const glm::vec3 b00(xa, ya - th, z0), b10(xb, yb - th, z0), b11(xb, yb - th, z1), b01(xa, ya - th, z1);
-            roofs.mat(matRoofShale).addQuad(t01, t11, t10, t00, 0.45f);
-            roofs.mat(M.whiteTrim).addQuad(b00, b10, b11, b01, 0.50f, 0.74f, 0.74f, 0.74f, 0.74f);
-            roofs.mat(M.whiteTrim).addQuad(b01, b11, t11, t01, 0.60f);
-            roofs.mat(M.whiteTrim).addQuad(b10, b00, t00, t10, 0.60f);
-        };
-        addGableSlope(x0 - 0.28f, xm, yEave, yRidge);
-        addGableSlope(xm, x1 + 0.28f, yRidge, yEave);
-        roofs.mat(matRoofShale).addChamferedBox({xm - 0.16f, yRidge - 0.04f, z0 - 0.10f}, {xm + 0.16f, yRidge + 0.09f, z1 + 0.10f}, 0.025f, 0.6f);
-        addRoofVentStack(roofs, M, {xm + 1.8f, yRidge - 0.24f, -2.5f}, 0.65f);
-        addRoofVentStack(roofs, M, {xm - 2.1f, yRidge - 0.28f,  3.2f}, 0.55f, 0.055f);
-    }
-
-    // --- 3. ALL OTHER OPEN LOTS (6552..6583) — EACH BUILDING USES ITS OWN AUTHORED ROOF & EXTERIOR STUCCO MATERIAL! ---
-    struct FlatRoofSpec { f32 x0, x1, z0, z1, yDeck, parapetH; u32 roofMat; u32 wallMat; bool addHvac; bool addSkylight; };
-    const FlatRoofSpec kFlatRoofs[] = {
-        {184.90f, 206.32f,  17.17f,  34.70f, 5.95f, 0.34f, matRoofSand,  matRenderWht, true,  true }, // 6552
-        {170.62f, 179.56f, -12.36f,  -1.92f, 6.08f, 0.36f, matRoofSand,  matRenderWht, true,  false}, // 6556
-        {151.71f, 163.98f,   1.27f,  12.99f, 6.72f, 0.36f, matRoofSien,  matRenderWht, true,  true }, // 6560
-        {153.04f, 167.78f, -12.37f,   0.01f, 6.62f, 0.34f, matRoofSmoke, matRenderWht, true,  false}, // 6562
-        {122.04f, 149.61f, -52.81f, -38.54f, 8.50f, 0.38f, matRoofTaupe, matRenderLim, true,  true }, // 6565
-        {106.24f, 117.84f, -51.57f, -26.17f, 5.42f, 0.38f, matRoofShale, matRenderBrz, true,  true }, // 6567
-        { 90.27f, 102.46f, -52.03f, -26.05f, 5.54f, 0.34f, matRoofFrost, matRenderDun, true,  false}, // 6571
-        { 76.37f,  88.70f, -52.24f, -26.10f, 5.49f, 0.34f, matRoofFrost, matRenderCam, true,  false}, // 6573
-        { 61.21f,  73.33f, -53.21f, -26.42f, 5.39f, 0.34f, matRoofPearl, matRenderDun, true,  false}, // 6583
-    };
-    for (const auto& r : kFlatRoofs) {
-        // Watertight roof deck using THAT building's exact authored Roof material (zero mismatched materials on same roof!)
-        roofs.mat(r.roofMat).addChamferedBox({r.x0 + 0.08f, r.yDeck - 0.22f, r.z0 + 0.08f},
-                                             {r.x1 - 0.08f, r.yDeck, r.z1 - 0.08f}, 0.012f, 0.34f, 0.80f, 1.0f);
-        addBeveledParapetRing(roofs, r.wallMat, M.galvMetal, r.x0, r.x1, r.z0, r.z1, r.yDeck, r.parapetH, 0.22f, true);
-        const f32 cx = 0.5f * (r.x0 + r.x1);
-        const f32 cz = 0.5f * (r.z0 + r.z1);
-        if (r.addHvac) {
-            addRooftopHvacUnit(roofs, M, {cx + (r.x1 - r.x0) * 0.16f, r.yDeck, cz - (r.z1 - r.z0) * 0.14f});
-        }
-        if (r.addSkylight) {
-            addSkylightAssembly(roofs, M, cx - 1.1f, cx + 0.5f, cz + 0.8f, cz + 2.2f, r.yDeck, false);
-        }
-        addRoofVentStack(roofs, M, {r.x0 + 1.8f, r.yDeck, r.z0 + 2.2f}, 0.68f);
-        addRoofVentStack(roofs, M, {r.x1 - 2.0f, r.yDeck, r.z1 - 2.6f}, 0.54f, 0.052f);
-    }
+    ArchBatch district;
+    for(const auto& r:roofEnvelopes) completeRoof(scene,district,M,r);
+    district.flushStatic(scene,"IV2_DistrictRoof");
 
     // --- 4. ARCHITECTURAL HARDWARE, GUTTERS, SCONCES & COASTAL STREET DETAILS ON 6570 ---
     // Simpson galvanized post base shoes & upper beam saddle brackets on Veranda 0 & Veranda 1 posts!
@@ -1709,7 +1527,7 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
     roofs.flushStatic(scene, "IV2_RoofsAndHardware");
 
     // --- 5. CLOSE THE FAR WEST DEL PLAYA HORIZON VISTA USING REAL INSTANCED BOTANICAL TREES FROM block.gltf! ---
-    // Clones actual high-detail Street crown & Shore canopy botanical trees (0 extra BLASes, 0 blocky primitives!)
+    // Reuse the three street crowns. Specimen palms are placed by the coast bake.
     // so looking west down Del Playa terminates in lush authentic Santa Barbara coastal foliage!
     {
         auto& regT = scene.registry();
@@ -1723,7 +1541,6 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
             "T | Street crown 1",
             "T | Street crown 3",
             "T | Street crown 5",
-            "20 \xc2\xb7 Shore canopy / 7505",
             "20 \xc2\xb7 Shore canopy / 7510",
         };
         for (const auto& pref : srcPrefixes) {
@@ -1736,6 +1553,8 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
                 if (m.dynamic) continue;
                 if (std::string_view(m.name).find(pref) == std::string_view::npos) continue;
                 const Transform tf = regT.get<Transform>(e);
+                // Street crown mesh names are shared by many distinct trees.
+                if (!tpl.parts.empty() && glm::distance(tf.position,tpl.parts.front().second.position)>.001f) continue;
                 const glm::mat4 wm = tf.matrix();
                 const glm::vec3 c0 = glm::vec3(wm * glm::vec4(m.aabbMin, 1.0f));
                 const glm::vec3 c1 = glm::vec3(wm * glm::vec4(m.aabbMax, 1.0f));
@@ -1757,12 +1576,8 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
                 { 26.5f,  14.5f, -0.50f,  68.f, 1.18f, 0},
                 { 22.0f,  23.0f, -0.52f, 145.f, 1.26f, 1},
                 { 28.0f,  32.0f, -0.52f, 290.f, 1.12f, 2},
-                { 36.5f,  33.5f, -0.50f,  40.f, 1.05f, 3},
-                { 44.0f,  35.0f, -0.48f, 175.f, 1.02f, 4},
-                { 18.0f,  17.5f, -0.55f, 315.f, 1.30f, 2},
-                { 16.0f,  28.5f, -0.55f,  92.f, 1.28f, 0},
-                { 32.0f,   8.0f, -0.48f, 195.f, 1.12f, 4},
-                { 24.0f,   6.0f, -0.50f,  15.f, 1.20f, 3},
+                { 12.0f,  17.5f, -0.55f, 315.f, 1.30f, 2},
+                { 12.5f,  28.5f, -0.55f,  92.f, 1.28f, 0},
             };
             std::vector<std::pair<MeshRenderer, Transform>> clones;
             for (const auto& inst : kWestGrove) {
@@ -1788,7 +1603,7 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
         }
     }
 
-    AETHER_INFO("IslaVistaUpgrade", "Pass B: Built 3D overlapping cedar mansards + sealed 11 open lots + real botanical west horizon");
+    AETHER_INFO("IslaVistaUpgrade", "Pass B: Built cedar court hips, district roofs and west grove");
 }
 
 // =============================================================================
@@ -2684,7 +2499,7 @@ void upgradeExistingMaterialsAndBakeAO(Scene& scene, const PbrLibrary& lib) {
     upgradeAllPalmTrees(scene);
 
     // 1. Bind crisp 2K normal & roughness micro-detail onto low-res 512x512 recycled exterior material families
-    //    (strictly matched by material class: NEVER put cedar shingle normals onto flat mineral/gravel Roof * materials!)
+    //    (Dedicated membrane decks use IV2_RoofGravel.)
     auto& mats = scene.materials();
     const auto& texs = scene.textures();
     std::size_t upgradedMats = 0;
@@ -2747,13 +2562,6 @@ void upgradeExistingMaterialsAndBakeAO(Scene& scene, const PbrLibrary& lib) {
             entry.gpu.normalTex = lib.cedar.normal;
             entry.gpu.mrTex = lib.cedar.mr;
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.65f);
-            ++upgradedMats;
-        } else if (name.substr(0, 5) == "Roof " && lib.roofGravel.normal >= 0) {
-            // Flat/membrane coastal roofs get seamless mineral-gravel normal/roughness & Tag 21 (NOT cedar shingles!)
-            entry.gpu.normalTex = lib.roofGravel.normal;
-            entry.gpu.mrTex = lib.roofGravel.mr;
-            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.35f);
-            entry.gpu.gltfAuthored = (entry.gpu.gltfAuthored & 0xFFFF00FFu) | (21u << 8u);
             ++upgradedMats;
         } else if ((name == "Tile IV" || name == "Travertine") && lib.tile.normal >= 0) {
             entry.gpu.normalTex = lib.tile.normal;
@@ -2819,24 +2627,11 @@ void upgradeExistingMaterialsAndBakeAO(Scene& scene, const PbrLibrary& lib) {
             const glm::vec3 wp = glm::vec3(world * glm::vec4(v.position, 1.0f));
             const glm::vec3 wn = glm::normalize(normM * v.normal);
             f32 ao = 1.0f;
-            // Ground-contact architectural AO along base of walls/columns (-0.34m -> +0.28m)
-            if (std::abs(wn.y) < 0.55f && wp.y > -0.45f && wp.y < 0.30f) {
-                const f32 h = std::clamp((wp.y + 0.32f) / 0.58f, 0.0f, 1.0f);
-                ao *= (0.78f + 0.22f * std::sqrt(h));
-            }
-            // Downward-facing soffit & under-balcony bounce occlusion
-            if (wn.y < -0.45f) {
-                ao *= 0.84f;
-            }
-            // Under-balcony wall darkening band (tucked right beneath 2F deck soffits Y=2.40..2.85)
-            if (std::abs(wn.y) < 0.45f && wp.y > 2.25f && wp.y < 2.86f) {
-                const f32 t = std::clamp((2.86f - wp.y) / 0.56f, 0.0f, 1.0f);
-                ao *= (0.86f + 0.14f * t);
-            }
-            // Under-eave wall darkening band (Y=5.25..5.85)
-            if (std::abs(wn.y) < 0.45f && wp.y > 5.20f && wp.y < 5.88f) {
-                const f32 t = std::clamp((5.88f - wp.y) / 0.62f, 0.0f, 1.0f);
-                ao *= (0.88f + 0.12f * t);
+            // Subtle coastal splash/damp contact patina strictly along the bottom 25 cm wall-to-slab seam.
+            // Real RT GI already computes under-balcony & under-eave shadows; avoid artificial horizontal stripes.
+            if (std::abs(wn.y) < 0.55f && wp.y > -0.45f && wp.y < 0.02f) {
+                const f32 h = std::clamp((wp.y + 0.34f) / 0.34f, 0.0f, 1.0f);
+                ao *= (0.91f + 0.09f * std::sqrt(h));
             }
             v.color.r *= ao;
             v.color.g *= ao;
@@ -2851,6 +2646,7 @@ void upgradeExistingMaterialsAndBakeAO(Scene& scene, const PbrLibrary& lib) {
 }
 
 #include "east_block.inl"
+#include "coastal_expansion.inl"
 } // namespace
 
 void upgradeWorld(Scene& scene) {
@@ -2858,6 +2654,19 @@ void upgradeWorld(Scene& scene) {
     const PbrLibrary lib = loadPbrLibrary(scene);
     const UpgradeMaterials mats = createUpgradeMaterials(scene, lib);
 
+    auto& plants=scene.registry();
+    for(auto e:plants.view<MeshRenderer>()){
+        auto& mr=plants.get<MeshRenderer>(e);
+        if(mr.meshId>=scene.meshes().size())continue;
+        const auto& label=scene.meshes()[mr.meshId].name;
+        if(!plants.has<Transform>(e) || !label.starts_with("T | Street crown")) continue;
+        auto p=plants.get<Transform>(e).position;
+        // Inland envelope of the irregular cliff, including the west return.
+        if((p.x>14.f && p.x<24.f && p.z>23.f) || p.z>std::clamp(68.f+.13f*p.x,61.f,101.f) ||
+           (p.z>52.f && p.x>13.f && p.x<29.f) ||
+           (p.z>67.f && std::abs(p.x+16.f)<7.f) ||
+           (p.z>64.f && std::abs(p.x-223.f)<7.f)) mr.visible=false;
+    }
     cleanupGroundOverlapsAndSkirts(scene, mats);
     sealAllRoofsAndAddArchDetails(scene, mats);
     perform6570ApertureSurgeryAndDoors(scene, mats);
@@ -2882,12 +2691,43 @@ void upgradeWorld(Scene& scene) {
         }
         AETHER_INFO("District","Repaired %zu architectural meshes, culled %zu coincident or collapsed triangles",finished,dropped);
     }
-    if (std::getenv("IV_ENABLE_EAST_BLOCK")) {
+    // Honor AGENTS.md & unify with street_life.hpp/vehicle_sim.cpp: keep Del Playa East quarantined
+    // behind IV_ENABLE_EAST_BLOCK until photo-matched streaming cells replace del_playa_east.ivm.
+    if (std::getenv("IV_ENABLE_EAST_BLOCK") && !std::getenv("IV_DISABLE_EAST_BLOCK")) {
         if(!installEastBlock(scene)) AETHER_ERROR("District","East block unavailable, keeping original road end");
     } else {
-        AETHER_INFO("District","East block deferred (set IV_ENABLE_EAST_BLOCK=1 to load unmatched east survey)");
+        AETHER_INFO("District","East block quarantined by default (set IV_ENABLE_EAST_BLOCK=1 to opt in)");
     }
     upgradeExistingMaterialsAndBakeAO(scene, lib);
+    if(!installCoast(scene)) AETHER_ERROR("District","Missing or invalid coast.ivc. Run scripts/bake_coast.py");
+    else {
+        // The cooked glTF can retain the literal JSON escape for the middle dot.
+        // Match the two source trees by their ASCII suffixes, never the 6570 clones.
+        for(auto e:plants.view<MeshRenderer>()){
+            auto& mr=plants.get<MeshRenderer>(e);
+            if(mr.meshId>=scene.meshes().size())continue;
+            const auto& name=scene.meshes()[mr.meshId].name;
+            if(name.starts_with("G | Gravel") || name.ends_with(" Shore canopy / 7500") ||
+               name.ends_with(" Shore canopy / 7501"))
+                mr.visible=mr.primaryVisible=mr.secondaryVisible=mr.castShadows=false;
+        }
+        // The two crowns also have loose collars in one block-wide, world-space mesh.
+        for(auto& mesh:scene.meshes()){
+            if(mesh.name!="T | Palm collars")continue;
+            auto& ids=mesh.indices;
+            size_t kept=0;
+            for(size_t i=0;i+2<ids.size();i+=3){
+                const auto& p=mesh.positionAt(ids[i]);
+                if((std::abs(p.x-26.7f)<1.f && std::abs(p.z-66.2f)<1.f) ||
+                   (std::abs(p.x-16.2f)<1.f && std::abs(p.z-36.f)<1.2f))continue;
+                for(size_t j=0;j<3;++j)ids[kept++]=ids[i+j];
+            }
+            if(kept!=ids.size()){
+                ids.resize(kept);
+                mesh.gpuDirty=true;
+            }
+        }
+    }
 
     // Optional deterministic verification mode: open all interactive doors cleanly for interior/balcony capture checks
     const char* openDoorsEnv = std::getenv("CYBR_TEST_OPEN_DOORS");

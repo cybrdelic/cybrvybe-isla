@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <string_view>
+#include "scene/isla_vista/micro_craft.inl"
 
 namespace aether::isla_vista {
 
@@ -122,6 +123,8 @@ void load(Scene& scene) {
         else if (name == "6570 wax" || name == "6570 tip" || name == "6570 shade" ||
                  name == "Myrtle" || name == "Salt sage" || name == "Sheath" ||
                  name == "Wax" || name == "Sage" || name == "Lime tip") back = 0.19f;
+        else if (name.starts_with("Flora_Petal") || name.starts_with("Flora_Bloom")) back = 0.38f;
+        else if (name.starts_with("Flora_Leaf") || name.starts_with("Flora_Stem") || name.starts_with("Flora_Grass")) back = 0.30f;
         if (back != 0.f) {
             entry.gpu.flags = back;
             entry.gpu.transmission = 0.f;
@@ -132,9 +135,10 @@ void load(Scene& scene) {
         if (name == "Iron" || name == "Edge" || name == "Umber" ||
             name == "Galv" || name == "Galvanized" || name == "Zinc" || name == "Aluminium" || name == "Aluminium.001" ||
             name == "Stainless" || name == "Stainless.001" || name == "IV70 track" || name == "IV70 flashing" ||
-            name == "Bronze drip" || name == "Brass" || name == "Verdigris" || name == "Anodized white") {
-            // Oxidized cast-iron manholes (Edge/Iron/Umber), galvanized flashing, window tracks & weathered coastal metal (Tag 15)
-            const bool isCast = (name == "Iron" || name == "Edge" || name == "Umber");
+            name == "Bronze drip" || name == "Brass" || name == "Verdigris" || name == "Anodized white" ||
+            name == "HW_GalvSteel" || name == "HW_CastIron" || name == "HW_Brass" || name == "HW_Stainless") {
+            // Oxidized cast-iron manholes (Edge/Iron/Umber), galvanized flashing, window tracks & weathered coastal hardware (Tag 15)
+            const bool isCast = (name == "Iron" || name == "Edge" || name == "Umber" || name == "HW_CastIron");
             if (isCast) {
                 entry.gpu.baseColor = glm::vec4(0.18f, 0.17f, 0.165f, 0.0f);
                 entry.gpu.metallic = 0.72f;
@@ -199,7 +203,7 @@ void load(Scene& scene) {
             entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.86f, 0.44f, 0.82f);
             setDetailTag(entry.gpu, 12u);
         } else if (pavingMix(name) || name == "Drain pan" || name == "6570 broom" || name == "6570 rolled" || name == "Kerb" ||
-                   name == "Concrete" || name == "Wheel stop" || name == "Walk") {
+                   name == "Concrete" || name == "Wheel stop" || name == "Walk" || name == "HW_Concrete") {
             entry.gpu.metallic=0.f;
             // Sun-weathered dusty cool-grey coastal concrete & curbs (curb-lip bevel wear + gutter runoff in Tag 1).
             entry.gpu.baseColor.r *= 0.84f;
@@ -245,10 +249,10 @@ void load(Scene& scene) {
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.75f);
             setDetailTag(entry.gpu, 9u);
         } else if (name.substr(0, 5) == "Roof ") {
-            // Flat / low-slope mineral membrane coastal roofs (unified Tag 21 — NEVER cedar-shake Tag 9!)
+            // Pitched finishes use shake courses. Flat replacement decks use IV2_RoofGravel.
             entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.92f, 0.62f, 0.96f);
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.35f);
-            setDetailTag(entry.gpu, 21u);
+            setDetailTag(entry.gpu, 9u);
         } else if (name.substr(0, 8) == "Palm 70 " || name == "Palm fibre") {
             // Silvery-tan ringed California Queen Palm trunks ONLY (never stamp palm rings onto sawn lumber or broadleaf bark!)
             desatColor(entry.gpu.baseColor, 0.56f, 1.18f);
@@ -266,13 +270,13 @@ void load(Scene& scene) {
             entry.gpu.roughness = std::clamp(entry.gpu.roughness * 0.90f, 0.56f, 0.95f);
             entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.55f);
             setDetailTag(entry.gpu, 0u);
-        } else if (name == "Pacific water" || name == "Swash" || name == "Shoal") {
-            // Fix broken metallic ocean (was m=0.32, r=0.24) -> true dielectric coastal water with capillary waves (Tag 25)
+        } else if (name == "Pacific water" || name == "Swash" || name == "Shoal" || name == "Froth") {
+            // Fix broken metallic ocean (was m=0.32, r=0.24) -> true dielectric coastal water with capillary waves (Tag 27)
             entry.gpu.metallic = 0.0f;
             entry.gpu.ior = 1.333f;
             entry.gpu.roughness = 0.052f;
-            entry.gpu.baseColor = glm::vec4(0.018f, 0.062f, 0.082f, 0.0f);
-            setDetailTag(entry.gpu, 25u);
+            entry.gpu.baseColor = glm::vec4(0.018f, 0.062f, 0.082f, 1.0f);
+            setDetailTag(entry.gpu, 27u);
         } else if(name=="Sea glass.001"){
             entry.gpu.transmission=.94f;
             entry.gpu.ior=1.49f;
@@ -321,10 +325,21 @@ void load(Scene& scene) {
 
     // Comprehensive Isla Vista geometry, roof sealing, openable doors, 6570 walk-in interior & 2K PBR/AO upgrade!
     upgradeWorld(scene);
+    // Keep strictly ONE primary nearshore hero ocean mesh dynamic (never fan out 146 East/IVC cells -> 147 BLAS refits/tick!).
+    u32 dynamicOceanCount = 0u;
     for(auto e:scene.registry().view<MeshRenderer>()){
         auto& r=scene.registry().get<MeshRenderer>(e);
-        if(r.materialId<scene.materials().size() && scene.materials()[r.materialId].name=="Pacific water")
-            scene.meshes()[r.meshId].dynamic=true;
+        if(r.meshId>=scene.meshes().size() || r.materialId>=scene.materials().size()) continue;
+        if(scene.materials()[r.materialId].name=="Pacific water"){
+            auto& m = scene.meshes()[r.meshId];
+            const bool isPartitioned = (m.name.find(".IVC.") != std::string::npos) || m.name.starts_with("IVC/");
+            if(!isPartitioned && dynamicOceanCount == 0u){
+                m.dynamic=true;
+                ++dynamicOceanCount;
+            } else {
+                m.dynamic=false;
+            }
+        }
     }
     const auto dir = glm::normalize(first.target - first.position);
     env.defaultCamPos = first.position;
@@ -631,6 +646,7 @@ void load(Scene& scene) {
         placeKitAsset("iv_street_sign_dp.glb",        signSites,    false);
         placeKitAsset("iv_coastal_bench_bollard.glb", benchSites,   false);
     }
+    installMicroCraftKits(scene, props);
     // Append only to preserve saved camera and tour indices.
     env.cameraPresets.push_back({"6570 Front lawn", {95.3f,1.65f,26.2f}, {95.3f,.45f,20.f}, 20.f,11.f,0.f,0.f,20.25f});
     env.cameraPresets.push_back({"6570 Lifeguard yard", {83.45f,1.6f,-4.45f}, {79.75f,1.68f,-11.3f}, 22.f,11.f,0.f,0.f,20.25f});

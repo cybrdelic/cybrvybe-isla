@@ -12,9 +12,9 @@ vec3 coastalSky(vec3 rd, vec3 sunDir) {
     float az = dot(rd.xz,sunDir.xz) / max(1e-7,length(rd.xz)*length(sunDir.xz));
     vec2 p = vec2(127.0 * acos(clamp(az,-1.0,1.0))/PI,
                   94.0 * sqrt(asin(clamp(rd.y,0.0,1.0)) * (2.0/PI)));
-    if (rd.y < 0.0) p.y = 95.0;
+    vec3 haze=mix(vec3(1.),vec3(.055,.21,.36),smoothstep(0.,.09,-rd.y));
     return mix(coastalTile(floor(k),p),coastalTile(min(31.0,floor(k)+1.0),p),fract(k))
-         * uSettings.envMapParams.x;
+         * haze * uSettings.envMapParams.x;
 }
 
 float skyHash21(vec2 p) {
