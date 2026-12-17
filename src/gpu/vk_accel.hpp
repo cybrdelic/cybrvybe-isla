@@ -136,6 +136,7 @@ public:
                                          std::vector<InstanceGPU>& outInstances, InstanceBatch* prepared=nullptr,
                                          u32 frameSlot=0u, bool dualSlot=false);
     void streamGeometry(const VkContext& ctx,VkCommandBuffer cmd,glm::vec3 eye,u32 slot,bool pressure);
+    void setStreamEye(const glm::vec3& eye) { m_streamEye = eye; m_hasStreamEye = true; }
     void shutdown(const VkContext& ctx);
 
     VkAccelerationStructureKHR tlas() const { return m_tlas; }

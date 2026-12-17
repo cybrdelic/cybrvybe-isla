@@ -1579,6 +1579,19 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                     } else {
                         std::printf("ERR usage_xray_<0|1>\n");
                     }
+                } else if (cmd == "season") {
+                    int sidx = 0;
+                    if (iss >> sidx) {
+                        bool ok = simulature_forest::setSeason(scene, sidx);
+                        if (ok) {
+                            settings.applySceneEnvironmentFX(scene.environment());
+                            renderer.syncSceneResources(scene);
+                            renderer.resetCacheAndExposure(camera.computeManualEV100());
+                        }
+                        std::printf("%s season %d %s\n", ok ? "OK" : "ERR", simulature_forest::activeSeason(), simulature_forest::activeSeasonName());
+                    } else {
+                        std::printf("ERR usage_season_<0|1|2>\n");
+                    }
                 } else if (cmd == "reload") {
                     bool ok = renderer.reloadShaders();
                     f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
@@ -2356,22 +2369,38 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             camera.focalLengthMm=camera.sensorHeightMm*(index==4?.82f:index==0?1.88f:1.22f);
             camera.markMoved();
         }
-        if(!deferStreetHud) ImGui::Render();
+        if(!deferStreetHud) {
+            if (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest)
+                simulature_forest::drawInspectorHud(camera.position, camera.forward());
+            ImGui::Render();
+        }
         street_perf::split("input");
         const bool menuPaused = controller.street.active() && controller.game.paused();
         const bool winFocused = (glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0);
-        // Live Subsurface Mycelium & Root X-Ray toggle (`M` key) in Simulature Yosemite Forest!
+        // Live Subsurface Mycelium & Root X-Ray toggle (`M` key) & Season/Atmosphere cycle (`N` key) in Simulature Yosemite Forest!
         {
             static bool s_mycelKeyPrev = false;
-            const bool mDown = winFocused && !ImGui::GetIO().WantTextInput
-                && scene.activeShowcase() == ShowcaseSceneId::SimulatureForest
-                && (glfwGetKey(window, GLFW_KEY_M) == GLFW_PRESS);
+            static bool s_seasonKeyPrev = false;
+            const bool forestInput = winFocused && !ImGui::GetIO().WantTextInput
+                && scene.activeShowcase() == ShowcaseSceneId::SimulatureForest;
+            const bool mDown = forestInput && (glfwGetKey(window, GLFW_KEY_M) == GLFW_PRESS);
             if (mDown && !s_mycelKeyPrev) {
                 simulature_forest::setMyceliumXRay(scene, !simulature_forest::isMyceliumXRayEnabled());
                 renderer.syncSceneResources(scene);
                 renderer.requestDlssReset();
             }
             s_mycelKeyPrev = mDown;
+
+            const bool nDown = forestInput && (glfwGetKey(window, GLFW_KEY_N) == GLFW_PRESS);
+            if (nDown && !s_seasonKeyPrev) {
+                simulature_forest::setSeason(scene, (simulature_forest::activeSeason() + 1) % 3);
+                settings.applySceneEnvironmentFX(scene.environment());
+                controller.todNoticeText = std::string("Season: ") + simulature_forest::activeSeasonName() + "   [N] Cycle";
+                controller.todNoticeTimer = 3.8f;
+                renderer.syncSceneResources(scene);
+                renderer.requestDlssReset();
+            }
+            s_seasonKeyPrev = nDown;
         }
         controller.character.weaponAudio().setMuted(menuPaused || !controller.playMode || !winFocused);
         if (!menuPaused) totalTime += dt;
@@ -2600,8 +2629,13 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         bool physChanged = !menuPaused && physics.step(scene, dt, totalTime);
         if (!menuPaused) {
             scene.stepDynamicEffects(totalTime, dt);
+            const f32 forestDt = (!settings.restirDIEnabled && !controller.playMode && !camera.movedSinceLastFrame()) ? 0.0f : dt;
+            simulature_forest::update(scene, camera.position, camera.forward(), forestDt, totalTime,
+                                      winFocused && !daemonMode && !headless);
             if (controller.vehicles.hasVehicles())
                 controller.vehicles.appendHeadlights(scene);
+        } else if (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest) {
+            simulature_forest::update(scene, camera.position, camera.forward(), 0.0f, totalTime, false);
         }
         bool anyDynamicMotion = physChanged || modifiersActive
                              || !scene.fireProjectiles().empty() || !scene.fireForces().empty() || !scene.heroDroplets().empty();
@@ -2635,6 +2669,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         if(deferStreetHud){
             if(controller.playMode && controller.street.active())
                 ui.draw(scene,camera,physics,renderer,settings,controller,modifiers,clock.fps(),actions);
+            if (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest)
+                simulature_forest::drawInspectorHud(camera.position, camera.forward());
             ImGui::Render();
         }
         if(street_perf::enabled && std::getenv("IV_POSE_VIEW")){
@@ -2912,6 +2948,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
 #ifdef _WIN32
     playThread.update(false);
 #endif
+    simulature_forest::shutdown();
     renderer.shutdown();
     glfwDestroyWindow(window);
     glfwTerminate();

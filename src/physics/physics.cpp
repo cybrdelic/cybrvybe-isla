@@ -299,7 +299,9 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
             "seedling", "twosided", "translucent", "mosscluster", "mi_moss", "berries",
             "curtain", "drape", "fabric", "cloth", "eyelash",
             "duff", "needle", "litter", "pinecone", "mushroom", "conk", "sedge", "rush",
-            "lichen", "mycel", "sapling", "wildflower", "creekfoam", "undergroundroot", "forestmoss"
+            "lichen", "mycel", "sapling", "wildflower", "creekfoam", "undergroundroot", "forestmoss",
+            "surfaceroot", "rivercobble", "campgravel", "bough", "wildlife", "subsurfacebedrock",
+            "subsurfacewatertable", "cascadeflow", "micro/", "micromid/"
         };
         // Keep chair, deck chair and armchair solid even in multiword material
         // names. Imported hair cards can carry a prefix (for example VitHair).
@@ -353,7 +355,8 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
         }
     }
 
-    m_staticInstances.reserve(mrCount);
+    const bool isSimForest = (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
+    m_staticInstances.reserve(isSimForest ? std::min<std::size_t>(mrCount, 2048u) : mrCount);
     for (Entity e : reg.view<MeshRenderer>()) {
         if (reg.has<RigidBody>(e) || reg.has<ClothBody>(e) || reg.has<SkinnedMesh>(e)) continue;
         if (scene.isInteractiveDoorEntity(e)) continue;
@@ -376,6 +379,8 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
             && (!meshSkip[mr.meshId] || allowGroundCollider)
             && (!mesh.alphaTested || allowGlassCollider || (allowGroundCollider && (mr.materialId >= mats.size() || mats[mr.materialId].gpu.gltfAlphaMode <= 1u)))
             && (mr.materialId >= mats.size() || !matSkip[mr.materialId] || allowGroundCollider);
+        // Performance fast-path for SimulatureForest: skip tens of thousands of pass-through canopy boughs & flora BEFORE 4x4 matrix inversion!
+        if (isSimForest && !solid) continue;
 
         glm::mat4 world = reg.has<Transform>(e) ? reg.get<Transform>(e).matrix() : glm::mat4(1.0f);
         f32 sx = glm::length(glm::vec3(world[0]));

@@ -3,6 +3,7 @@
 #include "gameplay/vehicle_sim.hpp"
 #include "gameplay/street_life.hpp"
 #include "scene/isla_vista/breeze.hpp"
+#include "scene/simulature_forest/module.hpp"
 #include "core/log.hpp"
 
 #include <algorithm>
@@ -4102,13 +4103,29 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
             const bool landing=m_wasAirborneAnim && !isSeatedOrAir && m_prevAirVelY<-.8f;
             const int foot=m_footContact.tick(tel.leftFootGrfN,tel.rightFootGrfN,safeDt,
                                                !isSeatedOrAir,spdXZ,landing);
-            if(foot>=0 && scene.activeShowcase()==ShowcaseSceneId::IslaVista){
+            if(foot>=0 && (scene.activeShowcase()==ShowcaseSceneId::IslaVista || scene.activeShowcase()==ShowcaseSceneId::SimulatureForest)){
                 const int joint=foot==0?m_lFootJoint:m_rFootJoint;
                 const auto at=joint>=0 ? jointWorldPos(joint) : position;
                 const auto hit=physics.raycast(scene,at+glm::vec3(0,.15f,0),glm::vec3(0,-1,0),.54f,true);
                 if(hit.hit && hit.normal.y>.55f) {
                     unsigned material=0;
-                    if(hit.entity!=INVALID_ENTITY && scene.registry().has<MeshRenderer>(hit.entity)){
+                    if(scene.activeShowcase()==ShowcaseSceneId::SimulatureForest){
+                        f32 creekDist = 999.0f;
+                        const f32 waterY = simulature_forest::creekWaterHeightWorld(hit.point.x, hit.point.z, creekDist);
+                        if(creekDist < 3.4f && hit.point.y < waterY + 0.08f) {
+                            material = 5; // Alpine stream water splash!
+                        } else if(hit.entity!=INVALID_ENTITY && scene.registry().has<MeshRenderer>(hit.entity)) {
+                            const auto mid=scene.registry().get<MeshRenderer>(hit.entity).materialId;
+                            if(mid<scene.materials().size()){
+                                const auto& surface=scene.materials()[mid].name;
+                                if(surface.find("Timber")!=std::string::npos || surface.find("Bark")!=std::string::npos || surface.find("Deadwood")!=std::string::npos) material=1; // Wood bridge/logs
+                                else if(surface.find("Granite")!=std::string::npos) material=7; // Granite boulders/gravel
+                                else material=4; // Soft Sierra pine-duff & forest earth
+                            }
+                        } else {
+                            material = 4;
+                        }
+                    } else if(hit.entity!=INVALID_ENTITY && scene.registry().has<MeshRenderer>(hit.entity)){
                         const auto mid=scene.registry().get<MeshRenderer>(hit.entity).materialId;
                         if(mid<scene.materials().size()){
                             const auto& mat=scene.materials()[mid].gpu;

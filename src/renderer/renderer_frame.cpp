@@ -2374,7 +2374,14 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
         isla_vista::stepBreeze(scene,totalTime,dt,camera.position,&camFwd);
     }
     if (!overlap) street_perf::split("wind");
-    m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, cmd, scene, instances, overlap ? &staged : nullptr, slot, wantPipeline);
+    const bool forestStaged = !overlap && !street_perf::baseline && scene.activeShowcase() == ShowcaseSceneId::SimulatureForest;
+    if (forestStaged) {
+        m_accel.setStreamEye(camera.position);
+        m_accel.collectInstances(scene, staged);
+    }
+    const bool useStaged = overlap || forestStaged;
+    const bool dualStaged = wantPipeline || forestStaged;
+    m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, cmd, scene, instances, useStaged ? &staged : nullptr, slot, dualStaged);
     street_perf::split("instances");
 
     if(overlap) m_accel.streamGeometry(m_ctx,cmd,camera.position,slot,m_localPressure);
@@ -2384,15 +2391,15 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
         destroyBuffer(m_ctx, m_instanceSSBO[slot]);
         m_instanceSSBO[slot] = createBuffer(m_ctx, m_instanceCap[slot] * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
     }
-    const bool forceFullMeta = growMetadata || !overlap || !m_instanceSlotSynced[slot];
-    const bool alreadyUploaded = !forceFullMeta && staged.valid && staged.allStaticUnchanged && (!wantPipeline || !staged.prevAnyChanged);
+    const bool forceFullMeta = growMetadata || !useStaged || !m_instanceSlotSynced[slot];
+    const bool alreadyUploaded = !forceFullMeta && staged.valid && staged.allStaticUnchanged && (!dualStaged || !staged.prevAnyChanged);
     if (!alreadyUploaded && !instances.empty()) {
-        const auto written = staged.upload(m_instanceSSBO[slot].mapped, instances, forceFullMeta, wantPipeline);
+        const auto written = staged.upload(m_instanceSSBO[slot].mapped, instances, forceFullMeta, dualStaged);
         if(street_perf::enabled) street_perf::append("metadataBytes", double(written));
         vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO[slot].allocation, 0, instances.size() * sizeof(InstanceGPU));
     }
-    m_instanceSlotSynced[slot] = (overlap && staged.valid);
-    if (overlap && staged.valid) {
+    m_instanceSlotSynced[slot] = (useStaged && staged.valid);
+    if (useStaged && staged.valid) {
         staged.commitSlotChanges();
     }
 
