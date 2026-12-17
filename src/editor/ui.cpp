@@ -327,16 +327,39 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
     }
     if (controller.playMode) {
         const auto& player=controller.character;
-        // Suppress the legacy editor center crosshair whenever in Street Play or 1st-person optical ADS (ZERO double overlays!)
-        if (!controller.street.active() && !(player.firstPerson && player.adsAlpha() > 0.25f)) {
-            auto* crosshair=ImGui::GetForegroundDrawList();
-            crosshair->AddCircle(vp->GetCenter(),7,IM_COL32(255,255,255,175),20,1.5f);
-            crosshair->AddCircleFilled(vp->GetCenter(),2,accent);
+        auto* fg = ImGui::GetForegroundDrawList();
+        // Suppress the legacy editor center crosshair whenever in Street Play, driving, or 1st-person optical ADS
+        if (!controller.street.active() && !controller.vehicles.isInVehicle() && !(player.firstPerson && player.adsAlpha() > 0.25f)) {
+            fg->AddCircle(vp->GetCenter(),7,IM_COL32(255,255,255,175),20,1.5f);
+            fg->AddCircleFilled(vp->GetCenter(),2,accent);
+        }
+        // Scene-agnostic interactive vehicle prompt & compact speedometer HUD (works in ANY scene with drivable vehicles!)
+        if (!controller.doorPromptText.empty()) {
+            const ImVec2 sz = ImGui::CalcTextSize(controller.doorPromptText.c_str());
+            const float px = vp->Pos.x + (vp->Size.x - sz.x) * 0.5f;
+            const float py = vp->Pos.y + vp->Size.y - 96.0f;
+            fg->AddRectFilled({px - 14.f, py - 7.f}, {px + sz.x + 14.f, py + sz.y + 7.f}, IM_COL32(14, 18, 22, 208), 7.f);
+            fg->AddRect({px - 14.f, py - 7.f}, {px + sz.x + 14.f, py + sz.y + 7.f}, IM_COL32(255, 210, 130, 175), 7.f, 0, 1.2f);
+            fg->AddText({px, py}, IM_COL32(255, 244, 218, 255), controller.doorPromptText.c_str());
+        }
+        if (const auto* av = controller.vehicles.isInVehicle() ? controller.vehicles.activeVehicle() : nullptr) {
+            const float kmh = std::hypot(av->vx, av->vz) * 3.6f;
+            char hudBuf[160];
+            const char* gearStr = (av->range == 'R') ? "R" : (av->range == 'P') ? "P" : (av->range == 'N') ? "N" : nullptr;
+            char gearBuf[8];
+            if (!gearStr) { std::snprintf(gearBuf, sizeof(gearBuf), "D%d", av->gear + 1); gearStr = gearBuf; }
+            std::snprintf(hudBuf, sizeof(hudBuf), "%s   |   %.0f km/h   |   %s   |   %.0f RPM   |   [W/S] Gas/Brake  [A/D] Steer  [Space] Handbrake  [H] Lights  [V] View  [E] Horn  [F] Exit",
+                          av->profile.displayName.c_str(), kmh, gearStr, av->rpm);
+            const ImVec2 sz = ImGui::CalcTextSize(hudBuf);
+            const float px = vp->Pos.x + (vp->Size.x - sz.x) * 0.5f;
+            const float py = vp->Pos.y + vp->Size.y - 44.0f;
+            fg->AddRectFilled({px - 14.f, py - 7.f}, {px + sz.x + 14.f, py + sz.y + 7.f}, IM_COL32(12, 16, 20, 215), 7.f);
+            fg->AddText({px, py}, IM_COL32(240, 246, 252, 255), hudBuf);
         }
         if (ImGui::IsKeyPressed(ImGuiKey_F6,false)) fullPlayGuide=!fullPlayGuide;
         if (fullPlayGuide)
             play_hints::draw(player.firstPerson,player.isRagdollRunning(),player.enableParkour,player.hasWaveClip);
-        else if (showPlayHints) play_hints::compact();
+        else if (showPlayHints && !controller.vehicles.isInVehicle()) play_hints::compact();
         return;
     }
 
@@ -382,6 +405,7 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         {"Engine Showcases", "Motion Sandbox",          ShowcaseSceneId::MotionSandbox},
         {"Engine Showcases", "Jungle Ruins",            ShowcaseSceneId::JungleRuins},
         {"Engine Showcases", "Isla Vista - Del Playa",  ShowcaseSceneId::IslaVista},
+        {"Engine Showcases", "Simulature - Yosemite Forest", ShowcaseSceneId::SimulatureForest},
         {"Engine Showcases", "Spectrocity Gems",        ShowcaseSceneId::SpectrocityGems},
         {"Engine Showcases", "Firearms Studio",         ShowcaseSceneId::FirearmsStudio},
         {"Engine Showcases", "Automotive Showroom",     ShowcaseSceneId::AutomotiveShowroom},

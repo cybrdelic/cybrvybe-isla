@@ -258,6 +258,8 @@ public:
 
     std::vector<glm::vec3> walkers;
     void startTraffic(Scene&,const PhysicsWorld&);
+    void spawnVehicles(Scene& scene, const PhysicsWorld& physics, const std::vector<SceneVehicleSpawn>& specs);
+    void spawnFromSceneManifest(Scene& scene, const PhysicsWorld& physics);
     void spawnIslaVistaVehicles(Scene& scene, const PhysicsWorld& physics);
     void clear();
 

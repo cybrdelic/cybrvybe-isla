@@ -45,6 +45,12 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
                 spawnYaw=-glm::half_pi<f32>();
             }
             character.firstPerson = false;
+        } else if (scene.environment().hasPlayerSpawn) {
+            spawnPos = scene.environment().playerSpawnPos;
+            spawnYaw = scene.environment().playerSpawnYawRad;
+            const PhysicsRayHit ground = physics.raycast(scene, {spawnPos.x, spawnPos.y + 3.0f, spawnPos.z}, {0.0f, -1.0f, 0.0f}, 8.0f, true);
+            if (ground.hit) spawnPos.y = ground.point.y + 0.04f;
+            character.firstPerson = false;
         } else if (scene.activeShowcase() == ShowcaseSceneId::MotionSandbox) {
             spawnPos = glm::vec3(-3.0f, 0.0f, 0.0f);
             spawnYaw = glm::half_pi<f32>(); // facing +X down the central circle plaza & parkour obstacle course
@@ -86,6 +92,9 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
             people.start(scene,physics,character.skeletonId);
             destruction.beginLayout(scene);
             props.bind(scene);
+        } else if (!scene.environment().vehicleSpawns.empty()) {
+            destruction.ensurePools(scene);
+            vehicles.spawnFromSceneManifest(scene, physics);
         }
         if (scene.meshes().size() != prevMeshes) {
             actions.sceneGeometryAdded = true;
@@ -670,7 +679,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             character.setWeaponAmmoEmpty(game.slot == 3 && game.ammo[3] == 0);
 
             static const bool workerEnabled=!std::getenv("IV_SERIAL_TRAFFIC") && !street_perf::baseline;
-            const bool wasSeated=street.active() && vehicles.isInVehicle();
+            const bool wasSeated = vehicles.isInVehicle();
             const auto* tripCar=wasSeated?vehicles.activeVehicle():nullptr;
             const glm::vec3 tripPos=tripCar?glm::vec3(tripCar->x,tripCar->baseY+tripCar->h,tripCar->z):character.position;
             const auto kind=tripCar?int(tripCar->profile.kind):-1;
@@ -678,6 +687,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             const float damage=tripCar?tripCar->damage01:0.f;
             const bool wasDriving=vehicles.isDriving();
             auto trip=[&]{
+                if(!street.active()) return;
                 if(courier.tick(std::clamp(dt,0.f,.1f),tripPos.x,tripPos.y,tripPos.z,
                     wasSeated,wasDriving,kind,tripSpeed,damage,game.down)){
                     const auto layout=street_save::path();
@@ -688,8 +698,8 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                 if(focused && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F7,false)) courier.toggle();
                 if(!wasSeated)trip();
             }
-            if (street.active() && vehicles.isInVehicle()) {
-                footTrial.tick({},0,0,false,false);
+            if (vehicles.isInVehicle()) {
+                if (street.active()) footTrial.tick({},0,0,false,false);
                 if (!m_wasInVehicle) {
                     character.hideWeaponsAndOpticForVehicle(scene);
                     m_wasInVehicle = true;
@@ -853,11 +863,11 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                 }
                 if (street.active() && pad.aim && pad.parkour) { ci.swapShoulder=true; ci.toggleParkour=false; }
 
-                const bool enter = street.active() && (keyPressedOnce(GLFW_KEY_F,m_fDown) || pad.enter);
+                const bool enter = vehicles.hasVehicles() && (keyPressedOnce(GLFW_KEY_F,m_fDown) || pad.enter);
                 if (!io.WantTextInput && (street.active() || !uiKbd)) {
-                    const std::string vehPrompt = street.active() ? vehicles.buildPrompt(character.position) : std::string{};
+                    const std::string vehPrompt = vehicles.hasVehicles() ? vehicles.buildPrompt(character.position) : std::string{};
                     bool enteredCar = false;
-                    if (street.active() && !vehPrompt.empty() && enter && props.sitting<0 && props.held<0) {
+                    if (vehicles.hasVehicles() && !vehPrompt.empty() && enter && (!street.active() || (props.sitting<0 && props.held<0))) {
                         if (vehicles.tryToggleEnterExit(character.position, character.charYawRad, scene, physics, character.weaponAudio())) {
                             character.hideWeaponsAndOpticForVehicle(scene);
                             m_wasInVehicle = true;
@@ -1111,7 +1121,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                         street_perf::append("westInside",p.x>78.68f && p.x<86.98f && p.y>-.33f && p.y<.25f && p.z>1.80f && p.z<11.02f);
                         street_perf::append("westX",p.x);
                     }
-                    if(street.active() && !character.useActiveRagdoll)
+                    if(vehicles.hasVehicles() && !character.useActiveRagdoll)
                         vehicles.resolveCharacterCollision(character.position,character.velocity,character.capsuleRadius);
                     if (street.active()) {
                         const auto pos=character.position;
@@ -1135,6 +1145,10 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                         },workerEnabled && !vehicles.vehicles().empty());
                         timed("vehicle");
                         destruction.step(scene, physics, dt); timed("damageAndPose");
+                    } else if (vehicles.hasVehicles()) {
+                        vehicles.update(scene, physics, character.weaponAudio(), &destruction, VehicleInput{}, cam,
+                                        character.position, character.charYawRad, false, 0.0f, 0.0f, dt);
+                        destruction.step(scene, physics, dt);
                     }
                 }
             } else {
@@ -1158,12 +1172,12 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             }
 
             // LMB: Launch physical crystal/gold orb projectile
-            if (!street.active() && lmb && !m_lmbDown) {
+            if (!street.active() && !vehicles.isInVehicle() && lmb && !m_lmbDown) {
                 launchProjectile(cam, scene, actions);
             }
 
             // RMB: Spring-grab physics objects
-            if (!street.active() && rmb && !m_rmbDown) {
+            if (!street.active() && !vehicles.isInVehicle() && rmb && !m_rmbDown) {
                 PhysicsRayHit hit = physics.raycast(scene, cam.position, cam.forward(), 30.0f);
                 if (hit.hit) {
                     physics.grabbedEntity = hit.entity;

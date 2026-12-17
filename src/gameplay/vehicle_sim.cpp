@@ -323,6 +323,16 @@ VehicleProfile makeWillysProfile() {
     return p;
 }
 
+VehicleProfile makeVehicleProfile(u8 kind) {
+    switch (kind) {
+    case 0u: return makeSupraProfile();
+    case 1u: return makeRav4Profile();
+    case 2u: return makeWillysProfile();
+    case 4u: return makeNovaProfile();
+    default: return makeWillysProfile();
+    }
+}
+
 } // namespace
 
 void VehicleManager::appendHeadlights(Scene& scene) const {
@@ -535,9 +545,12 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
     v.z = spawnXZ.z;
     v.yaw = spawnYawRad;
 
-    // Ground snap on Isla Vista asphalt!
-    const PhysicsRayHit g0 = physics.raycast(scene, {v.x, 2.5f, v.z}, {0.0f, -1.0f, 0.0f}, 6.0f, true);
-    v.baseY = g0.hit ? g0.point.y : -0.44f;
+    // Ground snap on any road or undulating terrain (cast slightly above hint height first to stay below tree canopies/overhangs!)
+    PhysicsRayHit g0 = physics.raycast(scene, {v.x, spawnXZ.y + 3.0f, v.z}, {0.0f, -1.0f, 0.0f}, 8.0f, true);
+    if (!g0.hit) {
+        g0 = physics.raycast(scene, {v.x, spawnXZ.y + 24.0f, v.z}, {0.0f, -1.0f, 0.0f}, 60.0f, true);
+    }
+    v.baseY = g0.hit ? g0.point.y : ((std::abs(spawnXZ.y) > 1e-4f) ? spawnXZ.y : -0.44f);
 
     // Partition all spawned entities into clean articulated groups!
     const auto& view = scene.registry().view<MeshRenderer>();
@@ -726,15 +739,12 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
     return true;
 }
 
-void VehicleManager::spawnIslaVistaVehicles(Scene& scene, const PhysicsWorld& physics) {
-    if (!m_vehicles.empty()) return;
-    // Park the drivable vehicles along Del Playa near 6570.
-    // clear of preset 17 (6570 reference facade) and preset 32 walk/momentum check paths!
-    // Road tangent along (88,31)->(119,35) is (+0.992, 0, +0.128) -> facing West is yaw = -1.44 rad!
-    loadOneVehicle(scene, physics, makeSupraProfile(),  {103.8f, 0.0f, 32.1f}, -1.7489f); // Toyota Supra 27 right outside 6570 East!
-    loadOneVehicle(scene, physics, makeRav4Profile(),   {110.8f, 0.0f, 33.0f}, -1.7489f); // Toyota RAV4-47 parked behind Supra!
-    loadOneVehicle(scene, physics, makeWillysProfile(), { 72.0f, 0.0f, del_playa::center(72.0f) + 3.45f}, 1.3927f); // 1944 Willys MB parked cleanly curbside facing East!
-    loadOneVehicle(scene, physics, makeNovaProfile(),   {117.8f, 0.0f, 34.25f}, -1.7489f);
+void VehicleManager::spawnVehicles(Scene& scene, const PhysicsWorld& physics, const std::vector<SceneVehicleSpawn>& specs) {
+    if (!m_vehicles.empty() || specs.empty()) return;
+    for (const auto& s : specs) {
+        loadOneVehicle(scene, physics, makeVehicleProfile(s.kind), s.pos, s.yawRad);
+    }
+    if (m_vehicles.empty()) return;
     std::vector<DynamicVehicleOBB> obbs;
     obbs.reserve(m_vehicles.size());
     for (std::size_t vi = 0; vi < m_vehicles.size(); ++vi) {
@@ -764,6 +774,21 @@ void VehicleManager::spawnIslaVistaVehicles(Scene& scene, const PhysicsWorld& ph
     physics.setDynamicVehicleOBBs(std::move(obbs));
     scene.rebuildEmissiveLights();
     scene.bumpTopologyVersion();
+}
+
+void VehicleManager::spawnFromSceneManifest(Scene& scene, const PhysicsWorld& physics) {
+    spawnVehicles(scene, physics, scene.environment().vehicleSpawns);
+}
+
+void VehicleManager::spawnIslaVistaVehicles(Scene& scene, const PhysicsWorld& physics) {
+    // Park the drivable vehicles along Del Playa near 6570,
+    // clear of preset 17 (6570 reference facade) and preset 32 walk/momentum check paths!
+    spawnVehicles(scene, physics, {
+        {0u, {103.8f, 0.0f, 32.1f}, -1.7489f},                                 // Toyota Supra 27 right outside 6570 East!
+        {1u, {110.8f, 0.0f, 33.0f}, -1.7489f},                                 // Toyota RAV4-47 parked behind Supra!
+        {2u, { 72.0f, 0.0f, del_playa::center(72.0f) + 3.45f}, 1.3927f},       // 1944 Willys MB parked cleanly curbside facing East!
+        {4u, {117.8f, 0.0f, 34.25f}, -1.7489f},                                // NOVA 80-X V12
+    });
 }
 
 void VehicleManager::startTraffic(Scene& scene,const PhysicsWorld& physics) {
@@ -2044,8 +2069,8 @@ void VehicleManager::update(Scene& scene,
                     if (mid < scene.materials().size()) {
                         const u32 tag = (scene.materials()[mid].gpu.gltfAuthored >> 8u) & 0xFFu;
                         const auto& name=scene.materials()[mid].name;
-                        if(tag==12u) {
-                            w.offRoad=true; w.roadGrip=.72f; w.surfaceRoughness=.92f; w.rollingScale=2.3f;
+                        if(tag==12u || name=="YosemiteForestFloor") {
+                            w.offRoad=true; w.roadGrip=(name=="YosemiteForestFloor")?.78f:.72f; w.surfaceRoughness=(name=="YosemiteForestFloor")?.68f:.92f; w.rollingScale=(name=="YosemiteForestFloor")?1.55f:2.3f;
                         } else if(tag==1u) {
                             w.roadGrip=.94f; w.surfaceRoughness=.34f; w.rollingScale=1.08f;
                         } else if(tag==4u && (name=="6570 repair" || name=="Cold patch" || name=="Chip seal")) {

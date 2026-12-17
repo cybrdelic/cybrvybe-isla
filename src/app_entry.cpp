@@ -488,6 +488,7 @@ bool runSelfTest() {
 
 ShowcaseSceneId parseSceneArg(const std::string& s) {
     if (s == "isla-vista" || s == "isla_vista") return ShowcaseSceneId::IslaVista;
+    if (s == "simulature-forest" || s == "simulature_forest" || s == "simulature" || s == "yosemite" || s == "forest") return ShowcaseSceneId::SimulatureForest;
     if (s == "cornell") return ShowcaseSceneId::Cornell;
     if (s == "calibration") return ShowcaseSceneId::Calibration;
     if (s == "sponza_base" || s == "sponza-base") return ShowcaseSceneId::SponzaBase;
@@ -568,6 +569,7 @@ const char* showcaseTitle(ShowcaseSceneId id) {
     case ShowcaseSceneId::SponzaIvy:          return "Intel Sponza + Ivy Growth";
     case ShowcaseSceneId::JungleRuins:        return "Intel Jungle Ruins";
     case ShowcaseSceneId::IslaVista:          return "Isla Vista - Del Playa";
+    case ShowcaseSceneId::SimulatureForest:   return "Simulature - Yosemite Forest";
     case ShowcaseSceneId::SpectrocityGems:    return "Spectrocity Gems Studio";
     case ShowcaseSceneId::FirearmsStudio:     return "CYBR-Geo Firearms Studio";
     case ShowcaseSceneId::AutomotiveShowroom: return "5-Car Automotive Showroom";
@@ -1486,6 +1488,10 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
 
         if (daemonMode && !privateSession && !agentShell && sceneId==ShowcaseSceneId::IslaVista) LiveSession::beforeOfflineRender();
         populateScene();
+        if (!scene.environment().vehicleSpawns.empty()) {
+            VehicleManager manifestVehicles;
+            manifestVehicles.spawnFromSceneManifest(scene, physics);
+        }
         finalizeSceneCameraAndScale();
     if (initialCamPreset >= 0 && initialCamPreset < static_cast<int>(scene.environment().cameraPresets.size())) {
         camera.applyCameraPreset(scene.environment().cameraPresets[initialCamPreset]);
@@ -1858,6 +1864,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     const std::string initialTitle = (!gltfPath.empty() && !sceneExplicit)
         ? std::filesystem::path(gltfPath).filename().string()
         : showcaseTitle(sceneId);
+    GameplayController controller;
     std::atomic<bool> uploadComplete{false};
     std::future<void> prepareCollisions;
     loadSceneAsyncWithSplash(window, renderer, scene, initialTitle, [&]() {
@@ -1865,6 +1872,9 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         else {
             populateScene();
             settleScenePhysicsIfDynamic(scene, physics, 64);
+        }
+        if (!scene.environment().vehicleSpawns.empty()) {
+            controller.vehicles.spawnFromSceneManifest(scene, physics);
         }
         // Static positions, indices, transforms and materials are complete.
         // The GPU uploader uses separate scratch storage and texture pixels.
@@ -1944,7 +1954,6 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     camera.autoExposure = forceGameFx;
     renderer.resetCacheAndExposure(camera.computeManualEV100());
 
-    GameplayController controller;
     if (transfer.restore) {
         camera = transfer.camera;
         controller.gamepad.strength = transfer.strength;
@@ -2438,6 +2447,9 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             loadSceneAsyncWithSplash(window, renderer, scene, showcaseTitle(target), [&]() {
                 scene.loadShowcase(target);
                 settleScenePhysicsIfDynamic(scene, physics, 64);
+                if (!scene.environment().vehicleSpawns.empty()) {
+                    controller.vehicles.spawnFromSceneManifest(scene, physics);
+                }
             });
             if (glfwWindowShouldClose(window)) break;
             camera.applySceneDefaults(scene.environment());
@@ -2476,6 +2488,9 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             loadSceneAsyncWithSplash(window, renderer, scene, showcaseTitle(current), [&]() {
                 scene.loadShowcase(current);
                 settleScenePhysicsIfDynamic(scene, physics, 64);
+                if (!scene.environment().vehicleSpawns.empty()) {
+                    controller.vehicles.spawnFromSceneManifest(scene, physics);
+                }
             });
             if (glfwWindowShouldClose(window)) break;
             camera.applySceneDefaults(scene.environment());
@@ -2505,7 +2520,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         bool physChanged = !menuPaused && physics.step(scene, dt, totalTime);
         if (!menuPaused) {
             scene.stepDynamicEffects(totalTime, dt);
-            if (controller.playMode && controller.street.active())
+            if (controller.vehicles.hasVehicles())
                 controller.vehicles.appendHeadlights(scene);
         }
         bool anyDynamicMotion = physChanged || modifiersActive

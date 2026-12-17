@@ -61,7 +61,8 @@ enum class ShowcaseSceneId : u32 {
     KinoWillysRods = 35,      // Willys MB: Crankshaft, Connecting Rods & Valve Springs (3 cams)
     KinoWillysRails = 36,     // Willys MB: Boxed Double-Drop Ladder Frame & Rivets (2 cams)
     MotionSandbox = 37,       // Unity/UE-Style Prototype Parkour & Motion Sandbox Arena
-    IslaVista = 38
+    IslaVista = 38,
+    SimulatureForest = 39     // Simulature v17 Ecological Yosemite Ponderosa Forest (Crown Shyness + God Rays + Drivable Vehicles)
 };
 
 struct AssetCatalogEntry {
@@ -128,6 +129,12 @@ struct TextureData {
     glm::vec3 sampleLinearUV(f32 u, f32 v) const;
 };
 
+struct SceneVehicleSpawn {
+    u8 kind = 2u;             // 0 = Supra 2JZ-GTE, 1 = RAV4 4WD, 2 = 1944 Willys MB 4x4, 4 = NOVA 80-X V12
+    glm::vec3 pos{0.0f};      // World XZ + approximate ground Y hint (for under-canopy ground raycast)
+    f32 yawRad = 0.0f;
+};
+
 struct SceneEnvironment {
     glm::vec3 sunDir{0.52f, 0.42f, 0.74f};
     f32 sunIntensity = 85000.0f; // lux-scale solar intensity
@@ -185,6 +192,12 @@ struct SceneEnvironment {
     f32 defaultBloomStrength = 0.014f;
 
     std::vector<CameraPreset> cameraPresets;
+
+    // Declarative scene gameplay manifest (lets ANY scene opt into on-foot spawn + drivable fleet with zero engine boilerplate!)
+    bool hasPlayerSpawn = false;
+    glm::vec3 playerSpawnPos{0.0f, 0.0f, 2.0f};
+    f32 playerSpawnYawRad = 3.14159265f;
+    std::vector<SceneVehicleSpawn> vehicleSpawns;
 };
 
 class Scene {

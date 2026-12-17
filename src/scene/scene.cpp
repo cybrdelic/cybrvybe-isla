@@ -2,6 +2,7 @@
 #include "scene/scene.hpp"
 #include "scene/door_clearance.hpp"
 #include "scene/isla_vista/module.hpp"
+#include "scene/simulature_forest/module.hpp"
 #include "scene/gltf_loader.hpp"
 #include "physics/physics.hpp"
 #include "core/job_system.hpp"
@@ -1348,6 +1349,7 @@ void Scene::loadShowcase(ShowcaseSceneId id) {
     else if (id == ShowcaseSceneId::SponzaIvy) buildSponza(false, true, true);
     else if (id == ShowcaseSceneId::JungleRuins) buildJungleRuins();
     else if (id == ShowcaseSceneId::IslaVista) isla_vista::load(*this);
+    else if (id == ShowcaseSceneId::SimulatureForest) simulature_forest::load(*this);
     else if (id == ShowcaseSceneId::SpectrocityGems) buildSpectrocityGems();
     else if (id == ShowcaseSceneId::FirearmsStudio) buildFirearmsStudio();
     else if (id == ShowcaseSceneId::AutomotiveShowroom) buildAutomotiveShowroom();
