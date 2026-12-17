@@ -60,12 +60,12 @@ const char* applyOutdoorTimeOfDayPreset(SceneEnvironment& env, int presetIdx) {
         env.cloudCover = 0.24f;
         env.cloudScale = 1.35f;
         env.cloudOpacity = 0.68f;
-        env.fogDensity = 0.0052f;
-        env.fogHeightFalloff = 0.080f;
-        env.godRayStrength = 1.10f;
+        env.fogDensity = 0.0056f;
+        env.fogHeightFalloff = 0.078f;
+        env.godRayStrength = 1.32f;
         env.hgG = 0.74f;
-        env.exposureEV100 = 14.15f;
-        env.defaultExpComp = 1.15f;
+        env.exposureEV100 = 13.70f;
+        env.defaultExpComp = 1.22f;
         return "01 Golden Morning (Raking Sun)";
     case 1: // High Sierra Alpine Noon (crystal-clear blue alpine sky + shimmering creek reflections!)
         env.sunDir = glm::normalize(glm::vec3(0.45f, 0.76f, 0.46f));

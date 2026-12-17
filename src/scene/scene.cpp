@@ -1763,8 +1763,8 @@ void Scene::spawnCampfireRingFixture(glm::vec3 floorPos, f32 emissiveNits) {
     // Authentic ground-level Yosemite river-stone campfire ring + crossed charred logs + glowing coals + 3D CFD fire!
     MaterialEntry stoneMat{};
     stoneMat.name = "CampfireRiverStone";
-    stoneMat.gpu.baseColor = glm::vec4(0.24f, 0.23f, 0.21f, 1.0f);
-    stoneMat.gpu.roughness = 0.86f;
+    stoneMat.gpu.baseColor = glm::vec4(0.062f, 0.056f, 0.049f, 1.0f);
+    stoneMat.gpu.roughness = 0.94f;
     stoneMat.gpu.metallic = 0.0f;
     u32 stoneId = addMaterial(stoneMat);
 
