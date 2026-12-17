@@ -562,6 +562,13 @@ public:
     u32 textureVersion() const { return m_textureVersion; }
     void bumpTopologyVersion() { ++m_topologyVersion; ++m_transformVersion; }
     void bumpTransformVersion() { ++m_transformVersion; }
+    std::vector<Entity> dirtyStaticColliders;
+    u32 dirtyStaticColliderRevision = 0;
+    void markStaticColliderDirty(Entity e) {
+        dirtyStaticColliders.push_back(e);
+        ++dirtyStaticColliderRevision;
+        ++m_visualVersion;
+    }
 
     bool materialsDirty() const { return m_materialsDirty; }
     void markMaterialsDirty() { ++activeMaterialRevision; m_materialsDirty = true; }

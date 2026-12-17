@@ -6,16 +6,16 @@
 
 namespace aether {
 // Binding 17 after the fire emitter range (MAX_PARTICLE_EMITTERS = 24).
-// Layout: [0]=header, [1..16]=spatial batch bounds, [17..272]=256 skidmark segments, [273..368]=96 volumetric/fx clouds.
+// Layout: [0]=header, [1..16]=spatial batch bounds, [17..272]=256 skidmark segments, [273..400]=128 volumetric/fx clouds.
 // Cloud mode in cloud.extra.w:
 //   0 = velocity-aligned curling tire smoke (with optional red brake-glow in cloud.params.w)
 //   1 = incandescent ballistic crash/scrape sparks
 //   2 = exhaust backfire flame burst (Supra 2JZ / Nova V8)
 //   3 = crash plaster/road impact dust cloud
-//   4 = under-hood damaged radiator steam
+//   4 = under-hood damaged radiator steam / severed copper pipe water mist
 // ZERO impact on fastDryRR / m_hasActiveParticleSources!
 struct TireTraces {
-    static constexpr unsigned batches = 16, batchSize = 16, capacity = batches * batchSize, clouds = 96;
+    static constexpr unsigned batches = 16, batchSize = 16, capacity = batches * batchSize, clouds = 128;
     static constexpr unsigned start = 1 + batches, vapor = start + capacity, words = vapor + clouds;
     std::array<ParticleEmitterGPU, words> gpu{};
     struct Contact { glm::vec3 last{}; float delay{}; bool valid{}; glm::vec3 lastEmission{}; float lastTime = -10.f; };
@@ -43,14 +43,14 @@ struct TireTraces {
     }
 
     void emitSparkBurst(glm::vec3 pos, glm::vec3 normal, glm::vec3 vehVel, float severity) {
-        const int n = std::clamp(int(4 + severity * 5.0f), 4, 8);
+        const int n = std::clamp(int(6 + severity * 6.0f), 6, 12);
         for (int k = 0; k < n; ++k) {
             const float a = float((puff + k * 7) % 19) * 0.331f;
             const float b = float((puff + k * 11) % 13) * 0.242f;
-            glm::vec3 dir = normal * (2.2f + 3.4f * severity)
-                          + glm::vec3(std::cos(a) * 3.8f, 1.4f + 2.8f * std::abs(std::sin(b)), std::sin(a) * 3.8f)
-                          + vehVel * 0.35f;
-            pushCloud(pos + normal * 0.04f, dir * 0.055f, dir, 0.85f + 0.45f * severity, 1.0f, float(k), 1.0f, 1.0f, 0.42f + 0.22f * std::abs(std::cos(a)));
+            glm::vec3 dir = normal * (2.8f + 4.2f * severity)
+                          + glm::vec3(std::cos(a) * 3.4f, 1.2f + 2.6f * std::abs(std::sin(b)), std::sin(a) * 3.4f)
+                          + vehVel * 0.30f;
+            pushCloud(pos + normal * 0.025f, dir * 0.042f, dir, 0.90f + 0.45f * severity, 1.0f, float(k), 1.0f, 1.0f, 0.24f + 0.18f * std::abs(std::cos(a)));
         }
     }
 
@@ -63,6 +63,32 @@ struct TireTraces {
         pushCloud(pos, glm::vec3(0.0f, steam ? 0.18f : 0.10f, 0.0f), driftVel,
                   std::clamp(strength, 0.15f, 1.0f), steam ? 1.35f : 0.45f,
                   0.14f * float(int(puff % 7) - 3), 0.0f, steam ? 4.0f : 3.0f, steam ? 1.85f : 2.15f);
+    }
+
+    // Compact realistic plaster/gypsum/concrete impact dust plume (0.25-0.75m, drag-damped, 0 penalty to fastDryRR!)
+    void emitPlasterDustBurst(glm::vec3 pos, glm::vec3 normal, float severity) {
+        const int n = std::clamp(int(2 + severity * 2.5f), 2, 4);
+        for (int k = 0; k < n; ++k) {
+            const float a = float((puff + k * 5) % 17) * 0.369f;
+            glm::vec3 spread(std::cos(a) * 0.32f, 0.14f + 0.12f * float(k), std::sin(a) * 0.32f);
+            glm::vec3 drift = normal * (0.48f + 0.52f * severity) + spread * (0.45f + 0.40f * severity);
+            pushCloud(pos + normal * (0.025f + 0.020f * float(k)),
+                      glm::vec3(0.0f, 0.06f, 0.0f), drift,
+                      std::clamp(0.32f + 0.42f * severity, 0.22f, 0.85f),
+                      0.25f, 0.14f * float(int(puff % 7) - 3), 0.0f, 3.0f, 0.65f + 0.38f * severity);
+        }
+    }
+
+    // Pressurized severed-pipe water mist jet (uses steam/mist mode=4!)
+    void emitWaterMistJet(glm::vec3 pos, glm::vec3 normal, float severity) {
+        const int n = std::clamp(int(2 + severity * 3.0f), 2, 4);
+        for (int k = 0; k < n; ++k) {
+            const float a = float((puff + k * 7) % 13) * 0.483f;
+            glm::vec3 drift = normal * (1.45f + 0.90f * severity) + glm::vec3(std::cos(a) * 0.35f, 0.55f, std::sin(a) * 0.35f);
+            pushCloud(pos + normal * 0.05f, glm::vec3(0.0f, 0.16f, 0.0f), drift,
+                      std::clamp(0.42f + 0.38f * severity, 0.30f, 0.90f),
+                      1.10f, 0.12f * float(int(puff % 5) - 2), 0.0f, 4.0f, 1.55f);
+        }
     }
 
     void sample(unsigned i, glm::vec3 p, float watts, float width, float dt, bool grounded,

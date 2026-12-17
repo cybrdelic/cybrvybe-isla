@@ -160,24 +160,40 @@ bool ActiveRagdollBridge::stepAndApplyPose(
     double rayTime=0,sweepTime=0;
     int rays=0,sweeps=0;
     const auto begin=enabled?Clock::now():Clock::time_point{};
+    if (++m_probeGen == 0) {
+        for (auto& e : m_probeMemo) e.gen = 0;
+        m_probeGen = 1;
+    }
+    const u32 curGen = m_probeGen;
+    auto probe = [&](glm::vec3 a, glm::vec3 b, float length, float height) -> cybr::motion::RayHit {
+        auto bits = [](float f) { uint32_t k; std::memcpy(&k, &f, 4); return k; };
+        uint32_t hash = bits(length) ^ bits(height);
+        for (int k = 0; k < 3; ++k) hash = (hash * 16777619u ^ bits(a[k])) * 16777619u ^ bits(b[k]);
+        hash ^= hash >> 16; hash *= 0x85ebca6bu; hash ^= hash >> 13;
+        auto& record = m_probeMemo[hash & 511u];
+        if (record.gen == curGen && record.a == a && record.b == b && record.length == length && record.height == height) {
+            return record.value;
+        }
+        const auto t = enabled ? Clock::now() : Clock::time_point{};
+        PhysicsRayHit h = (height >= 0.0f)
+            ? physics.sweepCamera(scene, a, b, length, height)
+            : physics.raycast(scene, a, b, length, true, nullptr, 0, false, false, true, b.y < -.9999f);
+        if (enabled) {
+            if (height >= 0.0f) { ++sweeps; sweepTime += elapsed(t, Clock::now()); }
+            else { ++rays; rayTime += elapsed(t, Clock::now()); }
+        }
+        record.a = a;
+        record.b = b;
+        record.length = length;
+        record.height = height;
+        record.value = cybr::motion::RayHit{h.hit, h.distance, h.point, h.normal, h.doorIndex >= 0, h.penetration};
+        record.gen = curGen;
+        return record.value;
+    };
     cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {
-        const auto t=enabled?Clock::now():Clock::time_point{};
-        PhysicsRayHit h = physics.raycast(scene, origin, dir, maxDist, true,nullptr,0,false,false,true,dir.y<-.9999f);
-        if(enabled){++rays;rayTime+=elapsed(t,Clock::now());}
-        cybr::motion::RayHit out{};
-        out.hit      = h.hit;
-        out.distance = h.distance;
-        out.point    = h.point;
-        out.normal   = h.normal;
-        out.door=h.doorIndex>=0;
-        return out;
+        return probe(origin, dir, maxDist, -1.0f);
     };
-    rayFn.capsule=[&](glm::vec3 start,glm::vec3 end,float radius,float height){
-        const auto t=enabled?Clock::now():Clock::time_point{};
-        const auto h=physics.sweepCamera(scene,start,end,radius,height);
-        if(enabled){++sweeps;sweepTime+=elapsed(t,Clock::now());}
-        return cybr::motion::RayHit{h.hit,h.distance,h.point,h.normal,h.doorIndex>=0,h.penetration};
-    };
+    rayFn.capsule = probe;
 
     if (!m_session.update(dt, cmd, rayFn, m_poseScratch)) {
         AETHER_WARN("ActiveRagdoll", "cybr::motion update failed: %s", m_session.lastError().c_str());

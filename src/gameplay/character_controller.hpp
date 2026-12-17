@@ -284,7 +284,7 @@ private:
     VehicleMetrics m_carMetrics{};
     bool m_propMetricsReady = false;
 public:
-    void invalidatePropArt() { m_propMetricsReady=false; m_rifleWasVisible=false; }
+    void invalidatePropArt() { m_propMetricsReady=false; m_rifleWasVisible=false; m_flashParked=false; for (auto& fx : m_effects) { fx.lineParked=fx.burstParked=fx.fragmentParked=false; } }
 private:
     glm::vec3 m_animationPivot{};
     f32  m_coverCornerLeanSmooth = 0.38f;
@@ -368,6 +368,7 @@ private:
     bool m_pistolWasVisible  = false;
     i32 m_prevShotsFired = 0;
     bool m_shotFiredPending = false;
+    f32  m_shotPitchKickRad = 0.0f;
     f32 m_muzzleFlashTimer = 0.0f;
     f32 m_recoilKickM = 0.0f;
     f32 m_recoilFlipRad = 0.0f;
@@ -395,8 +396,11 @@ private:
     f32 m_viewSwayY = 0.0f;
     f32 m_reticleSpread = 0.0f;
     f32 m_hitMarkerTimer = 0.0f;
+    bool m_flashParked = false;
+    u32 m_vfxParkClearVer = ~0u;
     struct EffectState {
         bool fresh=true;
+        bool lineParked=false, burstParked=false, fragmentParked=false;
         float angle=0;
         f32 m_tracerTimer = 0.0f;
         f32 m_tracerDur = 0.060f;

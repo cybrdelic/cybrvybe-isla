@@ -20,7 +20,7 @@ struct StreetProps {
     glm::vec3 aimPoint{};
     struct Thrown {int i;glm::vec3 v;float life;};
     std::vector<Thrown> flight;
-    u32 lit=0;
+    u32 lit=UINT32_MAX;
     void bind(Scene& s){
         *this={};
         auto& r=s.registry();
@@ -38,7 +38,7 @@ struct StreetProps {
                              mr.materialId,mr.meshId,mr.visible});
             if(kind==Screen){
                 for(u32 i=0;i<s.materials().size();++i) if(s.materials()[i].name=="Living room display") lit=i;
-                if(!lit){
+                if(lit==UINT32_MAX){
                     auto mat=s.materials()[mr.materialId];
                     mat.name="Living room display";
                     mat.gpu.emissive={.36f,.63f,1,280};
@@ -93,11 +93,11 @@ struct StreetProps {
                 f.v-=1.25f*std::min(0.f,glm::dot(f.v,hit.normal))*hit.normal;
                 f.v*=.69f;
                 if(hit.normal.y>.65f && glm::length(f.v)<.22f){
-                    move(s,i,p);r.remove<VisualEffect>(i.e);s.bumpTransformVersion();return true;
+                    move(s,i,p);r.remove<VisualEffect>(i.e);s.markStaticColliderDirty(i.e);return true;
                 }
             }
             if(f.life>12 || p.y< -25){
-                move(s,i,i.center+i.home.position);r.remove<VisualEffect>(i.e);s.bumpTransformVersion();return true;
+                move(s,i,i.center+i.home.position);r.remove<VisualEffect>(i.e);s.markStaticColliderDirty(i.e);return true;
             }
             move(s,i,p);return false;
         });
@@ -148,8 +148,12 @@ struct StreetProps {
             held=pick;age=0;
             r.emplace<VisualEffect>(i.e,VisualEffect{});
         } else if(i.kind==Tap) mr.visible=!mr.visible;
-        else mr.materialId=mr.materialId==lit?i.material:lit;
-        s.bumpTransformVersion();
+        else {
+            mr.materialId=mr.materialId==lit?i.material:lit;
+            s.rebuildEmissiveLights();
+            ++s.activeMaterialRevision;
+        }
+        s.markStaticColliderDirty(i.e);
         return true;
     }
     void pose(Scene& s,const PhysicsWorld& physics,glm::vec3 feet,glm::vec3 look,CharacterInput& ci,float dt){

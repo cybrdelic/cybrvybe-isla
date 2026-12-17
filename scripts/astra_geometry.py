@@ -104,9 +104,7 @@ def grove():
                 print(i,si,name,tf[:3,3].round(2),V(item['aabb']).round(2).ravel())
     print('v4 clone count',total)
     return dict(count=total,sector=records)
-if __name__=='__main__':
-    result=dict(grove=grove(),palm=palms(),rays=rays())
-    (QA/'scene.json').write_text(json.dumps(result,indent=2))
+
 
 
 
@@ -131,3 +129,8 @@ def glazing():
     print([(k,v[1:3],np.round(v[3],2).tolist()) for k,v in out.items()][:10])
     return out
 
+
+if __name__=='__main__':
+    result=dict(grove=grove(),palm=palms(),rays=rays())
+    (QA/'scene.json').write_text(json.dumps(result,indent=2))
+    (QA/'glass.json').write_text(json.dumps(glazing(),indent=2))

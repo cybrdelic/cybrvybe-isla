@@ -1,5 +1,9 @@
 #include "core/street_perf.hpp"
+#include "core/engine_config.hpp"
+#include "core/spike_watchdog.hpp"
 #include "app_entry.hpp"
+#include "app/cli_options.hpp"
+#include "app/self_tests.hpp"
 #include "core/job_system.hpp"
 #include "core/log.hpp"
 #include "core/timer.hpp"
@@ -42,686 +46,6 @@
 #include <windows.h>
 #endif
 
-namespace {
-
-using namespace aether;
-
-bool runSelfTest() {
-    AETHER_INFO("SelfTest", "=== Running CYBRVYBE Engine Self-Test ===");
-
-    // 1. JobSystem test
-    {
-        JobSystem jobs(4);
-        std::vector<int> data(256, 0);
-        jobs.parallelFor(0, data.size(), [&](std::size_t i) { data[i] = static_cast<int>(i * 2); });
-        for (std::size_t i = 0; i < data.size(); ++i) {
-            if (data[i] != static_cast<int>(i * 2)) return false;
-        }
-        AETHER_INFO("SelfTest", "JobSystem parallelFor passed");
-    }
-
-    // 2. Physical Camera ISO 2720 EV100 + Camera Rig calibration test
-    {
-        PhysicalCamera cam;
-        cam.fStop = 16.0f;
-        cam.shutterSpeedInv = 125.0f;
-        cam.iso = 100.0f;
-        const f32 sunny16EV = cam.computeManualEV100();
-        if (std::abs(sunny16EV - 14.96578f) > 0.02f) {
-            AETHER_ERROR("SelfTest", "Sunny-16 EV100 calibration mismatch: got %.4f", sunny16EV);
-            return false;
-        }
-        cam.setMode(CameraMode::Orbit);
-        cam.setMode(CameraMode::Drone);
-        cam.setMode(CameraMode::Play);
-        AETHER_INFO("SelfTest", "PhysicalCamera ISO 2720 EV100 (%.2f) & Orbit/Drone/Play modes passed", sunny16EV);
-    }
-
-    // 3. Scene + Procedural Mesh + ECS + Physics test
-    {
-        Scene scene;
-        scene.loadShowcase(ShowcaseSceneId::Courtyard);
-        if (scene.meshes().empty() || scene.materials().empty() || scene.emissiveTris().empty()) {
-            AETHER_ERROR("SelfTest", "Scene showcase failed to populate meshes/materials/emissive lights");
-            return false;
-        }
-        for (const auto& m : scene.meshes()) {
-            if (m.vertices.empty() || m.indices.empty()) return false;
-            for (const auto& v : m.vertices) {
-                if (!std::isfinite(v.normal.x) || !std::isfinite(v.tangent.x)) {
-                    AETHER_ERROR("SelfTest", "Non-finite vertex attributes in mesh %s", m.name.c_str());
-                    return false;
-                }
-            }
-        }
-        // Verify UVSphere outward triangle winding consistency
-        {
-            MeshData sph = procedural::createUVSphere(1.0f, 16, 12);
-            for (std::size_t i = 0; i + 2 < sph.indices.size(); i += 3) {
-                const auto& v0 = sph.vertices[sph.indices[i]];
-                const auto& v1 = sph.vertices[sph.indices[i + 1]];
-                const auto& v2 = sph.vertices[sph.indices[i + 2]];
-                glm::vec3 gn = glm::cross(v1.position - v0.position, v2.position - v0.position);
-                if (glm::dot(gn, gn) < 1e-10f) continue;
-                glm::vec3 vn = v0.normal + v1.normal + v2.normal;
-                if (glm::dot(gn, vn) < 0.0f) {
-                    AETHER_ERROR("SelfTest", "UVSphere triangle %zu has inverted winding", i / 3);
-                    return false;
-                }
-            }
-        }
-
-        PhysicsWorld physics;
-        for (int i = 0; i < 15; ++i) {
-            physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
-        }
-
-        // Verify static triangle-mesh BVH collision in an isolated clean scene (sphere bounces cleanly off static wall)
-        {
-            Scene bvhScene;
-            bvhScene.loadShowcase(ShowcaseSceneId::Cornell); // clean room with open center
-            PhysicsWorld bvhPhys;
-            u32 wallMesh = bvhScene.addMesh(procedural::createBox({2.0f, 2.0f, 0.25f}));
-            u32 wallMat = bvhScene.addMaterial(materials::makeMatte("TestWall", {0.7f, 0.7f, 0.7f}, 0.6f));
-            Entity wall = bvhScene.registry().create();
-            Transform wTf{};
-            wTf.position = glm::vec3(0.0f, 1.5f, -1.5f);
-            bvhScene.registry().emplace<Transform>(wall, wTf);
-            bvhScene.registry().emplace<PrevTransform>(wall, PrevTransform{wTf.matrix()});
-            bvhScene.registry().emplace<MeshRenderer>(wall, MeshRenderer{wallMesh, wallMat, true, true});
-
-            Entity proj = bvhScene.spawnPhysicsSphere({0.0f, 1.5f, 0.0f}, {0.0f, 0.5f, -12.0f}, 0.25f, bvhScene.goldBallMaterialId(), 2.0f);
-            for (int f = 0; f < 16; ++f) {
-                bvhPhys.step(bvhScene, 1.0f / 60.0f, static_cast<f32>(f) / 60.0f);
-            }
-            const auto& pTf = bvhScene.registry().get<Transform>(proj);
-            const auto& pRb = bvhScene.registry().get<RigidBody>(proj);
-            if (!(pTf.position.z > -1.25f && pRb.velocity.z > 0.5f)) {
-                AETHER_ERROR("SelfTest", "Static mesh BVH sphere collision failed (z=%.3f, vz=%.3f)", pTf.position.z, pRb.velocity.z);
-                return false;
-            }
-            PhysicsRayHit staticHit = bvhPhys.raycast(bvhScene, {0.0f, 1.5f, 1.0f}, {0.0f, 0.0f, -1.0f}, 20.0f, true);
-            if (!staticHit.hit || staticHit.entity != wall) {
-                AETHER_ERROR("SelfTest", "Static mesh BVH raycast failed");
-                return false;
-            }
-
-            // Verify spatial-hash broadphase (>64 bodies) still resolves Plane-vs-Box collisions cleanly
-            for (int si = 0; si < 70; ++si) {
-                f32 fx = -2.0f + static_cast<f32>(si % 10) * 0.4f;
-                f32 fz = -2.0f + static_cast<f32>(si / 10) * 0.4f;
-                bvhScene.spawnPhysicsSphere({fx, 1.2f, fz}, {0.0f, 0.0f, 0.0f}, 0.12f, bvhScene.glassBallMaterialId(), 1.0f);
-            }
-            Entity testBox = bvhScene.spawnPhysicsBox({0.0f, 0.6f, 1.2f}, {0.25f, 0.25f, 0.25f}, bvhScene.goldBallMaterialId(), 2.0f);
-            for (int f = 0; f < 45; ++f) {
-                bvhPhys.step(bvhScene, 1.0f / 60.0f, static_cast<f32>(f) / 60.0f);
-            }
-            const f32 boxY = bvhScene.registry().get<Transform>(testBox).position.y;
-            if (!std::isfinite(boxY) || boxY < 0.15f) {
-                AETHER_ERROR("SelfTest", "Spatial-hash >64-body Plane-vs-Box collision failed (boxY=%.3f)", boxY);
-                return false;
-            }
-        }
-        AETHER_INFO("SelfTest", "ECS + Procedural Meshes + Static BVH / Rigid / XPBD Physics passed");
-    }
-
-    // 4. Skeletal Animation Hierarchy & 4-Bone Linear Blend Skinning (LBS) unit test
-    {
-        SkeletonData skel{};
-        skel.name = "TestRig";
-        skel.joints.resize(2);
-        skel.joints[0].name = "Root";
-        skel.joints[0].parentIndex = -1;
-        skel.joints[0].bindTranslation = glm::vec3(0.0f, 0.0f, 0.0f);
-        skel.joints[1].name = "Tip";
-        skel.joints[1].parentIndex = 0;
-        skel.joints[1].bindTranslation = glm::vec3(0.0f, 1.0f, 0.0f);
-        skel.evaluate(UINT32_MAX, 0.0f, true);
-        for (auto& j : skel.joints) j.inverseBindMatrix = glm::inverse(j.worldMatrix);
-
-        AnimationClip clip{};
-        clip.name = "Bend90";
-        clip.duration = 1.0f;
-        AnimationChannel ch{};
-        ch.targetJoint = 1;
-        ch.path = AnimationPath::Rotation;
-        ch.interp = AnimationInterp::Linear;
-        ch.times = {0.0f, 1.0f};
-        ch.quatValues = {
-            glm::quat(1.0f, 0.0f, 0.0f, 0.0f),
-            glm::angleAxis(glm::half_pi<f32>(), glm::vec3(0.0f, 0.0f, 1.0f)) // +90 deg around Z
-        };
-        clip.channels.push_back(std::move(ch));
-        skel.clips.push_back(std::move(clip));
-
-        // Vertex sitting at (0, 2, 0) bound 100% to bone 1 (pivot at (0, 1, 0)):
-        // Rotating bone 1 by +90 deg around Z moves local offset (0, 1, 0) -> (-1, 0, 0), world pos -> (-1, 1, 0).
-        MeshData m{};
-        m.dynamic = true;
-        VertexGPU v{};
-        v.position = glm::vec3(0.0f, 2.0f, 0.0f);
-        v.normal = glm::vec3(1.0f, 0.0f, 0.0f);
-        v.tangent = glm::vec4(0.0f, 1.0f, 0.0f, 1.0f);
-        m.vertices.push_back(v);
-        std::vector<glm::vec3> bindP = {v.position};
-        std::vector<glm::vec3> bindN = {v.normal};
-        std::vector<glm::vec4> bindT = {v.tangent};
-        std::vector<glm::uvec4> jts = {glm::uvec4(1u, 0u, 0u, 0u)};
-        std::vector<glm::vec4> wts = {glm::vec4(1.0f, 0.0f, 0.0f, 0.0f)};
-
-        skel.evaluate(0u, 1.0f, false);
-        applyLinearBlendSkinning(skel, bindP, bindN, bindT, jts, wts, m);
-        glm::vec3 expectedPos(-1.0f, 1.0f, 0.0f);
-        glm::vec3 expectedNrm(0.0f, 1.0f, 0.0f);
-        if (glm::length(m.vertices[0].position - expectedPos) > 1e-4f ||
-            glm::length(m.vertices[0].normal - expectedNrm) > 1e-4f || !m.gpuDirty) {
-            AETHER_ERROR("SelfTest", "Skeletal 4-bone LBS mismatch: pos=(%.3f,%.3f,%.3f) nrm=(%.3f,%.3f,%.3f)",
-                m.vertices[0].position.x, m.vertices[0].position.y, m.vertices[0].position.z,
-                m.vertices[0].normal.x, m.vertices[0].normal.y, m.vertices[0].normal.z);
-            return false;
-        }
-
-        // Verify cross-fade animation blending (evaluateBlended midpoint between 0 deg and +90 deg = +45 deg)
-        AnimationClip clipIdle{};
-        clipIdle.name = "IdleZero";
-        clipIdle.duration = 1.0f;
-        AnimationChannel chIdle{};
-        chIdle.targetJoint = 1;
-        chIdle.path = AnimationPath::Rotation;
-        chIdle.interp = AnimationInterp::Linear;
-        chIdle.times = {0.0f, 1.0f};
-        chIdle.quatValues = {glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::quat(1.0f, 0.0f, 0.0f, 0.0f)};
-        clipIdle.channels.push_back(std::move(chIdle));
-        skel.clips.push_back(std::move(clipIdle));
-
-        skel.evaluateBlended(1u, 0.0f, true, 0u, 1.0f, false, 0.5f);
-        applyLinearBlendSkinning(skel, bindP, bindN, bindT, jts, wts, m);
-        const f32 c45 = std::sqrt(0.5f);
-        glm::vec3 expectedBlendPos(-c45, 1.0f + c45, 0.0f);
-        if (glm::length(m.vertices[0].position - expectedBlendPos) > 1e-3f) {
-            AETHER_ERROR("SelfTest", "Skeletal cross-fade blend mismatch: pos=(%.3f,%.3f,%.3f)",
-                m.vertices[0].position.x, m.vertices[0].position.y, m.vertices[0].position.z);
-            return false;
-        }
-
-        // Verify Character Capsule-vs-Static-BVH grounding & gravity settling
-        {
-            Scene capScene;
-            capScene.loadShowcase(ShowcaseSceneId::Cornell);
-            PhysicsWorld capPhys;
-            // Open front floor in Cornell box (away from center wax sphere at z=0.55)
-            glm::vec3 capPos(0.0f, 0.85f, 1.65f);
-            glm::vec3 capVel(0.0f, 0.0f, 0.0f);
-            bool capGrounded = false;
-            for (int step = 0; step < 60; ++step) {
-                capPhys.moveCharacterCapsule(capScene, capPos, capVel, 0.34f, 1.72f, 1.0f / 60.0f, capGrounded);
-            }
-            if (!capGrounded || std::abs(capPos.y) > 0.02f || std::abs(capVel.y) > 0.02f) {
-                AETHER_ERROR("SelfTest", "Character capsule grounding failed: y=%.3f vy=%.3f grounded=%d",
-                    capPos.y, capVel.y, capGrounded ? 1 : 0);
-                return false;
-            }
-        }
-        AETHER_INFO("SelfTest", "Skeletal Animation, 4-Bone LBS Cross-Fade Blending & Character Capsule BVH passed");
-    }
-
-    // 4b. Asset Spawner & Base-Center 3D Placement Pivot Normalization / Ray-Picking test
-    {
-        Scene spScene;
-        spScene.loadShowcase(ShowcaseSceneId::Cornell);
-        int relicCat = Scene::findCatalogAssetBySlug("prop_torus_relic");
-        if (relicCat < 0 || Scene::assetCatalog().size() < 25) {
-            AETHER_ERROR("SelfTest", "Asset catalog missing expected entries");
-            return false;
-        }
-        int g0 = spScene.spawnCatalogAsset(relicCat, {1.15f, 0.42f, -0.35f}, 45.0f, 1.25f);
-        if (g0 < 0 || spScene.placedAssets().size() != 1) {
-            AETHER_ERROR("SelfTest", "spawnCatalogAsset failed");
-            return false;
-        }
-        // Verify base-center ground contact pivot (localBoundsMin.y == 0)
-        if (std::abs(spScene.placedAssets()[g0].localBoundsMin.y) > 1e-4f) {
-            AETHER_ERROR("SelfTest", "PlacedAssetGroup base-center ground pivot failed (minY=%.4f)",
-                spScene.placedAssets()[g0].localBoundsMin.y);
-            return false;
-        }
-        // Verify 3D ray picking hits the placed asset at its relocated world position
-        int picked = spScene.pickPlacedAsset({1.15f, 0.72f, 2.0f}, {0.0f, 0.0f, -1.0f}, 10.0f);
-        if (picked != g0) {
-            AETHER_ERROR("SelfTest", "pickPlacedAsset failed (expected %d, got %d)", g0, picked);
-            return false;
-        }
-        int g1 = spScene.duplicatePlacedAsset(g0, {-1.8f, 0.0f, 0.0f});
-        if (g1 < 0 || spScene.placedAssets().size() != 2) {
-            AETHER_ERROR("SelfTest", "duplicatePlacedAsset failed");
-            return false;
-        }
-        spScene.removePlacedAsset(g0);
-        if (spScene.placedAssets().size() != 1) {
-            AETHER_ERROR("SelfTest", "removePlacedAsset failed");
-            return false;
-        }
-
-        // Verify SpawnerTemplate VRAM/mesh deduplication (even after removing all placed instances!)
-        spScene.clearPlacedAssets();
-        const std::size_t meshesAfterFirstLoad = spScene.meshes().size();
-        int g2 = spScene.spawnCatalogAsset(relicCat, {-0.75f, 0.0f, 0.25f}, 15.0f, 2.5f);
-        if (g2 < 0 || spScene.meshes().size() != meshesAfterFirstLoad) {
-            AETHER_ERROR("SelfTest", "SpawnerTemplate failed to reuse existing BLASes (meshes %zu -> %zu)",
-                meshesAfterFirstLoad, spScene.meshes().size());
-            return false;
-        }
-
-        // Verify PhysicsWorld static BVH dynamically tracks moved & scaled (2.5x) placed assets at long range (14m)
-        PhysicsWorld spPhys;
-        PhysicsRayHit hitOld = spPhys.raycast(spScene, {1.15f, 0.72f, 14.0f}, {0.0f, 0.0f, -1.0f}, 14.1f, true);
-        if (hitOld.hit && std::find(spScene.placedAssets()[g2].entities.begin(),
-                                    spScene.placedAssets()[g2].entities.end(), hitOld.entity) != spScene.placedAssets()[g2].entities.end()) {
-            AETHER_ERROR("SelfTest", "PhysicsWorld hit stale position of deleted placed asset");
-            return false;
-        }
-        PhysicsRayHit hitNew = spPhys.raycast(spScene, {-0.75f, 0.35f, 14.0f}, {0.0f, 0.0f, -1.0f}, 15.0f, true);
-        if (!hitNew.hit || std::find(spScene.placedAssets()[g2].entities.begin(),
-                                     spScene.placedAssets()[g2].entities.end(), hitNew.entity) == spScene.placedAssets()[g2].entities.end()) {
-            AETHER_ERROR("SelfTest", "PhysicsWorld failed to hit 2.5x scaled placed asset at (-0.75, 0.35, 0.25)");
-            return false;
-        }
-        spScene.placedAssets()[g2].position = glm::vec3(0.85f, 0.0f, 4.5f);
-        spScene.updatePlacedAssetTransform(g2, true);
-        PhysicsRayHit hitMoved = spPhys.raycast(spScene, {0.85f, 0.35f, 18.0f}, {0.0f, 0.0f, -1.0f}, 18.0f, true);
-        if (!hitMoved.hit || std::find(spScene.placedAssets()[g2].entities.begin(),
-                                       spScene.placedAssets()[g2].entities.end(), hitMoved.entity) == spScene.placedAssets()[g2].entities.end()) {
-            AETHER_ERROR("SelfTest", "PhysicsWorld failed to track moved placed asset without bumpTopologyVersion()");
-            return false;
-        }
-
-        // Verify spawning & deleting fire brazier compacts particleEmitters cleanly (zero leaked emitter slots)
-        int bzCat = Scene::findCatalogAssetBySlug("fx_fire_brazier");
-        if (bzCat >= 0) {
-            const std::size_t emBefore = spScene.particleEmitters().size();
-            int gBz = spScene.spawnCatalogAsset(bzCat, {0.0f, 0.0f, 0.0f}, 0.0f, 1.0f);
-            if (gBz < 0 || spScene.particleEmitters().size() <= emBefore) {
-                AETHER_ERROR("SelfTest", "Fire brazier spawn did not register particle emitter");
-                return false;
-            }
-            spScene.removePlacedAsset(gBz);
-            if (spScene.particleEmitters().size() != emBefore) {
-                AETHER_ERROR("SelfTest", "removePlacedAsset leaked fire brazier particle emitter (%zu vs %zu)",
-                    spScene.particleEmitters().size(), emBefore);
-                return false;
-            }
-        }
-        AETHER_INFO("SelfTest", "Asset Spawner (%zu catalog items), Template Deduplication, Emitter Compaction & Dynamic Scaled BVH passed",
-            Scene::assetCatalog().size());
-    }
-
-    // 4c. UV-Textured Emissive NEE Culling, Mirrored Negative-Scale Outward Normals, Solid Glass vs Gobo Colliders & Camera Isolation test
-    {
-        Scene emScene;
-        emScene.clear();
-        // 4x4 RGBA8 emissive atlas: left half (x=0,1) pitch black, right half (x=2,3) bright orange
-        TextureData td{};
-        td.name = "HalfLitEmissiveAtlas";
-        td.width = 4;
-        td.height = 4;
-        td.srgb = false;
-        td.format = TextureFormat::RGBA8;
-        td.pixels.resize(4 * 4 * 4, 0);
-        for (u32 y = 0; y < 4; ++y) {
-            for (u32 x = 2; x < 4; ++x) {
-                std::size_t off = (y * 4 + x) * 4;
-                td.pixels[off + 0] = 255;
-                td.pixels[off + 1] = 128;
-                td.pixels[off + 2] = 0;
-                td.pixels[off + 3] = 255;
-            }
-        }
-        i32 texId = emScene.addTexture(std::move(td));
-        // Simulate Renderer::syncSceneResources retaining 16x16 thumbnail and freeing raw CPU pixels!
-        emScene.mutableTextures()[static_cast<std::size_t>(texId)].ensureLinearThumb();
-        std::vector<u8>().swap(emScene.mutableTextures()[static_cast<std::size_t>(texId)].pixels);
-
-        MaterialEntry emMat{};
-        emMat.name = "TexturedEmissiveSign";
-        emMat.gpu.emissive = glm::vec4(1.0f, 1.0f, 1.0f, 500.0f);
-        emMat.gpu.emissiveTex = texId;
-        u32 emMatId = emScene.addMaterial(std::move(emMat));
-
-        MeshData quad{};
-        quad.name = "SplitUvQuad";
-        // Tri 0: dark left half (u in [0.05, 0.35]); Tri 1: lit right half (u in [0.65, 0.95]), facing +Z locally
-        quad.vertices = {
-            {{-1.0f, 0.0f, 0.0f}, 0.05f, {0,0,1}, 0.1f, {1,0,0,1}, {1,1,1,1}},
-            {{ 0.0f, 0.0f, 0.0f}, 0.35f, {0,0,1}, 0.1f, {1,0,0,1}, {1,1,1,1}},
-            {{-0.5f, 1.0f, 0.0f}, 0.20f, {0,0,1}, 0.9f, {1,0,0,1}, {1,1,1,1}},
-            {{ 0.0f, 0.0f, 0.0f}, 0.65f, {0,0,1}, 0.1f, {1,0,0,1}, {1,1,1,1}},
-            {{ 1.0f, 0.0f, 0.0f}, 0.95f, {0,0,1}, 0.1f, {1,0,0,1}, {1,1,1,1}},
-            {{ 0.5f, 1.0f, 0.0f}, 0.80f, {0,0,1}, 0.9f, {1,0,0,1}, {1,1,1,1}},
-        };
-        quad.indices = {0, 1, 2, 3, 4, 5};
-        computeBounds(quad);
-        u32 quadMeshId = emScene.addMesh(std::move(quad));
-
-        Entity mirEnt = emScene.registry().create();
-        Transform mirTf{};
-        mirTf.scale = glm::vec3(-1.0f, 1.0f, 1.0f); // negative-determinant mirrored transform!
-        emScene.registry().emplace<Transform>(mirEnt, mirTf);
-        emScene.registry().emplace<PrevTransform>(mirEnt, PrevTransform{mirTf.matrix()});
-        emScene.registry().emplace<MeshRenderer>(mirEnt, MeshRenderer{quadMeshId, emMatId, true, true});
-        emScene.rebuildEmissiveLights();
-
-        if (emScene.emissiveTris().size() != 1u) {
-            AETHER_ERROR("SelfTest", "UV-textured rebuildEmissiveLights failed to cull unlit black triangle (got %zu tris, expected 1)",
-                emScene.emissiveTris().size());
-            return false;
-        }
-        const auto& et = emScene.emissiveTris()[0];
-        glm::vec3 emN = glm::cross(glm::vec3(et.v1) - glm::vec3(et.v0), glm::vec3(et.v2) - glm::vec3(et.v0));
-        if (emN.z <= 0.0f || et.emission.g <= 0.0f || et.emission.b > 1e-2f) {
-            AETHER_ERROR("SelfTest", "Mirrored textured EmissiveTriGPU normal/color mismatch (emN.z=%.3f rgb=%.1f,%.1f,%.1f)",
-                emN.z, et.emission.r, et.emission.g, et.emission.b);
-            return false;
-        }
-
-        // Verify shadow-only gobo (!primaryVisible) is non-solid, while alphaTested transmissive glTF glass IS solid!
-        MeshData pane = procedural::createBox({1.0f, 1.0f, 0.1f});
-        pane.alphaTested = true;
-        u32 paneMesh = emScene.addMesh(std::move(pane));
-        MaterialEntry glassMat = materials::makeGlass("TestGltfWindshield", {0.95f, 0.98f, 1.0f}, 0.02f, 1.50f);
-        glassMat.gpu.gltfAlphaMode = 1u;
-        u32 glassMatId = emScene.addMaterial(std::move(glassMat));
-        u32 goboMatId = emScene.addMaterial(materials::makeMatte("TestVenetianGobo", {0.1f, 0.1f, 0.1f}, 0.8f));
-
-        Entity goboEnt = emScene.registry().create();
-        Transform goboTf{{0.0f, 0.0f, 2.0f}};
-        emScene.registry().emplace<Transform>(goboEnt, goboTf);
-        emScene.registry().emplace<PrevTransform>(goboEnt, PrevTransform{goboTf.matrix()});
-        emScene.registry().emplace<MeshRenderer>(goboEnt, MeshRenderer{paneMesh, goboMatId, true, true, false, false});
-
-        Entity glassEnt = emScene.registry().create();
-        Transform glassTf{{0.0f, 0.0f, -2.0f}};
-        emScene.registry().emplace<Transform>(glassEnt, glassTf);
-        emScene.registry().emplace<PrevTransform>(glassEnt, PrevTransform{glassTf.matrix()});
-        emScene.registry().emplace<MeshRenderer>(glassEnt, MeshRenderer{paneMesh, glassMatId, true, false, true, true});
-
-        PhysicsWorld gPhys;
-        PhysicsRayHit gHit = gPhys.raycast(emScene, {0.0f, -0.5f, 5.0f}, {0.0f, 0.0f, -1.0f}, 20.0f, true);
-        if (!gHit.hit || gHit.entity != glassEnt) {
-            AETHER_ERROR("SelfTest", "Gobo/Glass collider filter failed (hit=%d entity=%u expected=%u)",
-                gHit.hit ? 1 : 0, gHit.entity, glassEnt);
-            return false;
-        }
-
-        // Verify PhysicalCamera preset isolation & close-up 0.55m Orbit re-entry
-        PhysicalCamera pCam;
-        SceneEnvironment defEnv{};
-        defEnv.defaultSensorHeightMm = 24.0f;
-        pCam.applySceneDefaults(defEnv);
-        pCam.lensShiftUpNdc = 0.30f;
-        pCam.applyCameraPreset({"Macro20", {0, 1, 1}, {0, 1, 0.45f}, 85.0f, 2.0f, 0.55f, 0.0f, 20.25f});
-        if (std::abs(pCam.sensorHeightMm - 20.25f) > 1e-3f || std::abs(pCam.lensShiftUpNdc) > 1e-5f) {
-            AETHER_ERROR("SelfTest", "Camera preset sensorHeight/lensShift apply failed");
-            return false;
-        }
-        pCam.applyCameraPreset({"StandardDefaultSensor", {0, 1, 3}, {0, 1, 0}, 50.0f, 4.0f, 0.55f, 0.0f, 0.0f});
-        if (std::abs(pCam.sensorHeightMm - 24.0f) > 1e-3f) {
-            AETHER_ERROR("SelfTest", "Camera preset failed to restore default 24mm sensor height (got %.2f)", pCam.sensorHeightMm);
-            return false;
-        }
-        pCam.updateBasis(1920, 1080);
-        pCam.setMode(CameraMode::Drone);
-        pCam.focusDistance = 0.55f;
-        pCam.setMode(CameraMode::Orbit);
-        if (std::abs(pCam.orbitDistance - 0.55f) > 1e-3f) {
-            AETHER_ERROR("SelfTest", "Close-up Orbit re-entry clamped focusDistance (got %.3f, expected 0.550)", pCam.orbitDistance);
-            return false;
-        }
-        AETHER_INFO("SelfTest", "UV-Textured Emissive Culling, Mirrored Normals, Glass/Gobo Colliders & Camera Preset Isolation passed");
-    }
-
-    // 5. GLSL 4.60 -> SPIR-V 1.6 compilation test (all Realtime + Post-FX + DLSS Prep shaders)
-    if (!Renderer::runShaderCompileSelfTest()) {
-        return false;
-    }
-
-    AETHER_INFO("SelfTest", "=== All Self-Tests Passed ===");
-    return true;
-}
-
-ShowcaseSceneId parseSceneArg(const std::string& s) {
-    if (s == "isla-vista" || s == "isla_vista") return ShowcaseSceneId::IslaVista;
-    if (s == "simulature-forest" || s == "simulature_forest" || s == "simulature" || s == "yosemite" || s == "forest") return ShowcaseSceneId::SimulatureForest;
-    if (s == "cornell") return ShowcaseSceneId::Cornell;
-    if (s == "calibration") return ShowcaseSceneId::Calibration;
-    if (s == "sponza_base" || s == "sponza-base") return ShowcaseSceneId::SponzaBase;
-    if (s == "sponza_ivy" || s == "sponza-ivy" || s == "ivy") return ShowcaseSceneId::SponzaIvy;
-    if (s == "jungle_ruins" || s == "jungle-ruins" || s == "pyramid" || s == "jungle") return ShowcaseSceneId::JungleRuins;
-    if (s == "gems" || s == "spectrocity" || s == "spectrocity_gems") return ShowcaseSceneId::SpectrocityGems;
-    if (s == "firearms" || s == "guns" || s == "armory") return ShowcaseSceneId::FirearmsStudio;
-    if (s == "cars" || s == "automotive" || s == "showroom" || s == "vehicles") return ShowcaseSceneId::AutomotiveShowroom;
-    if (s == "sandbox" || s == "obstacle" || s == "parkour" || s == "motion_sandbox" || s == "motion-sandbox") return ShowcaseSceneId::MotionSandbox;
-    if (s == "kino_archive" || s == "kino-archive" || s == "deakins" || s == "wallace") return ShowcaseSceneId::KinoDeakinsArchive;
-    if (s == "kino_rain" || s == "kino-rain" || s == "noir_alley" || s == "noir-alley") return ShowcaseSceneId::KinoNoirRainAlley;
-    if (s == "kino_venetian" || s == "kino-venetian" || s == "noir_office" || s == "venetian") return ShowcaseSceneId::KinoVenetianNoir;
-    if (s == "kino_fire" || s == "kino-fire" || s == "sanctuary" || s == "fire_sanctuary") return ShowcaseSceneId::KinoFireSanctuary;
-
-    // Codex 01a26228 — 8 Sculta Human Performance Kino Scenes
-    if (s == "kino_be_breach" || s == "kino_human_breach" || s == "be_01" || s == "the_breach") return ShowcaseSceneId::KinoHumanBreach;
-    if (s == "kino_be_train" || s == "kino_be_night_train" || s == "kino_human_train" || s == "be_02" || s == "night_train") return ShowcaseSceneId::KinoHumanNightTrain;
-    if (s == "kino_be_after_hours" || s == "kino_human_after_hours" || s == "be_03" || s == "after_hours") return ShowcaseSceneId::KinoHumanAfterHours;
-    if (s == "kino_be_call" || s == "kino_be_the_call" || s == "kino_human_call" || s == "be_04" || s == "the_call") return ShowcaseSceneId::KinoHumanTheCall;
-    if (s == "kino_be_underpass" || s == "kino_human_underpass" || s == "be_05" || s == "underpass") return ShowcaseSceneId::KinoHumanUnderpass;
-    if (s == "kino_be_below_deck" || s == "kino_human_below_deck" || s == "be_06" || s == "below_deck") return ShowcaseSceneId::KinoHumanBelowDeck;
-    if (s == "kino_be_challenge" || s == "kino_human_challenge" || s == "be_07" || s == "challenge") return ShowcaseSceneId::KinoHumanChallenge;
-    if (s == "kino_be_first_light" || s == "kino_human_first_light" || s == "be_08" || s == "first_light") return ShowcaseSceneId::KinoHumanFirstLight;
-
-    // Codex 01a261e9 — 8 Toyota RAV4 & 2AZ-FE Kino Scene Suites
-    if (s == "kino_rav4_feature" || s == "rav4_feature" || s == "rav4_eventide") return ShowcaseSceneId::KinoRav4Feature;
-    if (s == "kino_rav4_noir" || s == "rav4_noir") return ShowcaseSceneId::KinoRav4Noir;
-    if (s == "kino_rav4_premiere" || s == "rav4_premiere") return ShowcaseSceneId::KinoRav4Premiere;
-    if (s == "kino_rav4_loft" || s == "rav4_loft") return ShowcaseSceneId::KinoRav4Loft;
-    if (s == "kino_rav4_atlas" || s == "rav4_atlas" || s == "2az_atlas") return ShowcaseSceneId::KinoRav4Atlas;
-    if (s == "kino_rav4_fine" || s == "rav4_fine" || s == "rav4_foundry") return ShowcaseSceneId::KinoRav4Fine;
-    if (s == "kino_rav4_bench" || s == "rav4_bench") return ShowcaseSceneId::KinoRav4Bench;
-    if (s == "kino_rav4_garage" || s == "rav4_garage" || s == "rav4_service") return ShowcaseSceneId::KinoRav4Garage;
-
-    // Codex 01a261e9 — 7 Willys MB & Go-Devil L134 Kino Scene Suites
-    if (s == "kino_willys_vigil" || s == "willys_vigil" || s == "willys_blue") return ShowcaseSceneId::KinoWillysVigil;
-    if (s == "kino_willys_horizon" || s == "willys_horizon" || s == "willys_salt") return ShowcaseSceneId::KinoWillysHorizon;
-    if (s == "kino_willys_timber" || s == "willys_timber" || s == "willys_pine") return ShowcaseSceneId::KinoWillysTimber;
-    if (s == "kino_willys_chassis" || s == "willys_chassis" || s == "willys_rolling") return ShowcaseSceneId::KinoWillysChassis;
-    if (s == "kino_willys_motor" || s == "willys_motor" || s == "godevil") return ShowcaseSceneId::KinoWillysMotor;
-    if (s == "kino_willys_rods" || s == "willys_rods") return ShowcaseSceneId::KinoWillysRods;
-    if (s == "kino_willys_rails" || s == "willys_rails") return ShowcaseSceneId::KinoWillysRails;
-    if (s == "sponza" || s == "sponza_curtains" || s == "sponza-curtains") return ShowcaseSceneId::Sponza;
-    return ShowcaseSceneId::Courtyard;
-}
-
-bool parseVec3(const std::string& s, glm::vec3& out) {
-    std::size_t c1 = s.find(',');
-    std::size_t c2 = (c1 == std::string::npos) ? std::string::npos : s.find(',', c1 + 1);
-    if (c1 == std::string::npos || c2 == std::string::npos) return false;
-    try {
-        out = glm::vec3(std::stof(s.substr(0, c1)),
-                        std::stof(s.substr(c1 + 1, c2 - c1 - 1)),
-                        std::stof(s.substr(c2 + 1)));
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-void showGuiError(const char* msg) {
-#ifdef _WIN32
-    if (GetConsoleWindow() == nullptr) {
-        MessageBoxA(nullptr, msg, "CYBRVYBE Engine — Startup Error", MB_OK | MB_ICONERROR);
-    }
-#else
-    (void)msg;
-#endif
-}
-
-const char* showcaseTitle(ShowcaseSceneId id) {
-    switch (id) {
-    case ShowcaseSceneId::Courtyard:   return "Sunlit Courtyard";
-    case ShowcaseSceneId::Cornell:     return "Cornell Box";
-    case ShowcaseSceneId::Calibration: return "Calibration Studio";
-    case ShowcaseSceneId::Sponza:      return "Full-Fledged Sponza (Main + Curtains + Ivy)";
-    case ShowcaseSceneId::SponzaBase:  return "Intel Sponza Architecture (3.7M tris)";
-    case ShowcaseSceneId::SponzaIvy:          return "Intel Sponza + Ivy Growth";
-    case ShowcaseSceneId::JungleRuins:        return "Intel Jungle Ruins";
-    case ShowcaseSceneId::IslaVista:          return "Isla Vista - Del Playa";
-    case ShowcaseSceneId::SimulatureForest:   return "Simulature - Yosemite Forest";
-    case ShowcaseSceneId::SpectrocityGems:    return "Spectrocity Gems Studio";
-    case ShowcaseSceneId::FirearmsStudio:     return "CYBR-Geo Firearms Studio";
-    case ShowcaseSceneId::AutomotiveShowroom: return "5-Car Automotive Showroom";
-    case ShowcaseSceneId::KinoDeakinsArchive: return "Kino: Blade Runner 2049 Water Archive";
-    case ShowcaseSceneId::KinoNoirRainAlley:  return "Kino: Midnight Neon Rain Alley (1969 Charger)";
-    case ShowcaseSceneId::KinoVenetianNoir:   return "Kino: Venetian Blind Noir Office";
-    case ShowcaseSceneId::KinoFireSanctuary:  return "Kino: Sanctuary of Fire & Moon";
-    case ShowcaseSceneId::KinoHumanBreach:    return "Kino Human 01: The Breach (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanNightTrain:return "Kino Human 02: Night Train (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanAfterHours:return "Kino Human 03: After Hours (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanTheCall:   return "Kino Human 04: The Call (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanUnderpass: return "Kino Human 05: Underpass (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanBelowDeck: return "Kino Human 06: Below Deck (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanChallenge: return "Kino Human 07: Challenge (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanFirstLight:return "Kino Human 08: First Light (Codex 01a26228)";
-    case ShowcaseSceneId::KinoRav4Feature:    return "Kino RAV4: Eventide, Surge & Cinder Sets";
-    case ShowcaseSceneId::KinoRav4Noir:       return "Kino RAV4: Nocturne, Optics & Exploded Noir";
-    case ShowcaseSceneId::KinoRav4Premiere:   return "Kino RAV4: Premiere, Unlatched & Driver";
-    case ShowcaseSceneId::KinoRav4Loft:       return "Kino RAV4: Overhead Exploded Loft";
-    case ShowcaseSceneId::KinoRav4Atlas:      return "Kino RAV4: Architectural & 2AZ-FE Cutaway Atlas";
-    case ShowcaseSceneId::KinoRav4Fine:       return "Kino RAV4: Garnet, Tide & 2AZ-FE Foundry";
-    case ShowcaseSceneId::KinoRav4Bench:      return "Kino RAV4: After-Hours Service Bay & Intake";
-    case ShowcaseSceneId::KinoRav4Garage:     return "Kino RAV4: Midnight Service Open-Hood Garage";
-    case ShowcaseSceneId::KinoWillysVigil:    return "Kino Willys MB: Night Hangar Vigil";
-    case ShowcaseSceneId::KinoWillysHorizon:  return "Kino Willys MB: Desert Salt Horizon";
-    case ShowcaseSceneId::KinoWillysTimber:   return "Kino Willys MB: Pine Forest Timber";
-    case ShowcaseSceneId::KinoWillysChassis:  return "Kino Willys MB: Rolling Chassis & Undercarriage";
-    case ShowcaseSceneId::KinoWillysMotor:    return "Kino Willys MB: Go-Devil L134 Flathead Engine";
-    case ShowcaseSceneId::KinoWillysRods:     return "Kino Willys MB: Crankshaft, Rods & Valve Train";
-    case ShowcaseSceneId::KinoWillysRails:    return "Kino Willys MB: Boxed Double-Drop Ladder Frame";
-    }
-    return "CYBRVYBE Scene";
-}
-
-void drawLoadingOverlay(const std::string& sceneTitle, const std::string& statusLabel,
-                        f32 progress, u32 texDone, u32 texTotal, f64 elapsedSec) {
-    ImGui_ImplVulkan_NewFrame();
-    ImGui_ImplGlfw_NewFrame();
-    ImGui::NewFrame();
-
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(540.0f, 0.0f), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
-    ImGui::Begin("##CybrvybeLoading", nullptr,
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
-
-    ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "CYBRVYBE ENGINE // VULKAN 1.3 PATH TRACING");
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::Text("Loading: %s", sceneTitle.c_str());
-    ImGui::Spacing();
-
-    char barText[64];
-    std::snprintf(barText, sizeof(barText), "%d%%", static_cast<int>(std::clamp(progress, 0.0f, 1.0f) * 100.0f));
-    ImGui::ProgressBar(std::clamp(progress, 0.0f, 1.0f), ImVec2(-1.0f, 22.0f), barText);
-    ImGui::Spacing();
-
-    ImGui::TextWrapped("%s", statusLabel.c_str());
-    if (texTotal > 0) {
-        ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.86f, 1.0f),
-            "Textures decoded: %u / %u   |   Elapsed: %.1f s", texDone, texTotal, elapsedSec);
-    } else {
-        ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.86f, 1.0f), "Elapsed: %.1f s", elapsedSec);
-    }
-
-    ImGui::End();
-    ImGui::PopStyleVar();
-    ImGui::Render();
-}
-
-void loadSceneAsyncWithSplash(GLFWwindow* window, Renderer& renderer, Scene& scene,
-                              const std::string& title, std::function<void()> loadFn) {
-    resetLoadProgress();
-    std::atomic<bool> loadDone{false};
-    auto t0 = std::chrono::steady_clock::now();
-
-    std::thread loader([&]() {
-        loadFn();
-        loadDone.store(true, std::memory_order_release);
-    });
-
-    while (!loadDone.load(std::memory_order_acquire) && !glfwWindowShouldClose(window)) {
-        glfwPollEvents();
-        int fbW = 0, fbH = 0;
-        glfwGetFramebufferSize(window, &fbW, &fbH);
-        if (fbW >= 16 && fbH >= 16 && glfwGetWindowAttrib(window,GLFW_VISIBLE)) {
-            if (static_cast<u32>(fbW) != renderer.width() || static_cast<u32>(fbH) != renderer.height()) {
-                renderer.resize(static_cast<u32>(fbW), static_cast<u32>(fbH));
-            }
-            std::string statusLabel;
-            f32 frac = 0.0f;
-            u32 texDone = 0, texTotal = 0;
-            getLoadProgress(statusLabel, frac, texDone, texTotal);
-            f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
-            drawLoadingOverlay(title, statusLabel, std::min(0.88f, frac), texDone, texTotal, elapsed);
-            renderer.renderLoadingFrame([](VkCommandBuffer cmd) {
-                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-            });
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    }
-
-    if (loader.joinable()) loader.join();
-
-    if (!glfwWindowShouldClose(window)) {
-        int fbW = 0, fbH = 0;
-        glfwGetFramebufferSize(window, &fbW, &fbH);
-        if (fbW >= 16 && fbH >= 16 && glfwGetWindowAttrib(window,GLFW_VISIBLE)) {
-            std::string unused;
-            f32 frac = 0.0f;
-            u32 texDone = 0, texTotal = 0;
-            getLoadProgress(unused, frac, texDone, texTotal);
-            f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
-            drawLoadingOverlay(title,
-                "Building Vulkan RT Acceleration Structures (BLAS) & Uploading GPU Textures...",
-                0.94f, texDone, texTotal, elapsed);
-            renderer.renderLoadingFrame([](VkCommandBuffer cmd) {
-                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-            });
-        }
-        glfwPollEvents();
-        auto gpuStart=std::chrono::steady_clock::now();
-        renderer.syncSceneResources(scene);
-        AETHER_INFO("Startup","Scene GPU sync %.1f ms", std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-gpuStart).count());
-        glfwPollEvents();
-    }
-}
-
-void settleScenePhysicsIfDynamic(Scene& sc, PhysicsWorld& phys, int steps = 48) {
-    phys.snapshotPrevTransforms(sc);
-    bool hasActive = !sc.registry().view<ClothBody>().empty();
-    if (!hasActive) {
-        for (Entity e : sc.registry().view<RigidBody>()) {
-            const auto& rb = sc.registry().get<RigidBody>(e);
-            if (!rb.isStatic && rb.invMass > 0.0f) {
-                hasActive = true;
-                break;
-            }
-        }
-    }
-    if (hasActive) {
-        for (int i = 0; i < steps; ++i) {
-            phys.step(sc, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
-        }
-    }
-}
-
-} // namespace
 
 namespace aether {
 
@@ -746,9 +70,9 @@ struct StandbyTransfer {
 
 static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     using LiveSession = isla_vista::Session;
-    const auto* agentSession=std::getenv("CYBRVYBE_AGENT_SESSION");
-    const bool privateSession=std::getenv("CYBRVYBE_LIVE_CHECK") && agentSession && *agentSession;
-    const bool agentShell=std::getenv("CODEX_THREAD_ID") && !std::getenv("CYBRVYBE_DESKTOP_REQUEST") && !privateSession;
+    const auto* agentSession=aether::envCStr("CYBRVYBE_AGENT_SESSION");
+    const bool privateSession=aether::envCStr("CYBRVYBE_LIVE_CHECK") && agentSession && *agentSession;
+    const bool agentShell=aether::envCStr("CODEX_THREAD_ID") && !aether::envCStr("CYBRVYBE_DESKTOP_REQUEST") && !privateSession;
     auto privateRunRequired=[] {
         std::fprintf(stderr,"Desktop reserved for user. Use python scripts/studio_agent.py --name check --walk for a private game.\n");
         return 6;
@@ -764,7 +88,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         warm.shutdown();
         return 0;
     }
-    if (argc == 2 && std::string_view(argv[1]) == "--isla-test-park" && std::getenv("CYBRVYBE_LIVE_CHECK"))
+    if (argc == 2 && std::string_view(argv[1]) == "--isla-test-park" && aether::envCStr("CYBRVYBE_LIVE_CHECK"))
         return LiveSession::send(LiveSession::TestClose) ? 0 : 3;
     if (argc == 2 && std::string_view(argv[1]) == "--isla-status")
         return LiveSession::send(LiveSession::Main, true) ? 0 : 3;
@@ -1004,7 +328,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     const bool offlineReference = headless && forceReference && !forceRealtime &&
         !benchmark && recordRawPath.empty();
     if (selfTest) {
-        return runSelfTest() ? 0 : 1;
+        return runEngineSelfTests() ? 0 : 1;
     }
 
     if (headlessPhysics) {
@@ -1077,7 +401,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         auto tSuite0 = std::chrono::steady_clock::now();
         std::printf("=== 1. Running --self-test ===\n");
         std::fflush(stdout);
-        if (!runSelfTest()) {
+        if (!runEngineSelfTests()) {
             std::fprintf(stderr, "FAIL: --self-test failed!\n");
             return 1;
         }
@@ -1801,12 +1125,12 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     auto& session = transfer.session;
     isla_vista::Watch watch;
     const bool allowLive = tourStops.empty() && gltfPath.empty();
-    const bool liveCheck = std::getenv("CYBRVYBE_LIVE_CHECK") != nullptr;
+    const bool liveCheck = aether::envCStr("CYBRVYBE_LIVE_CHECK") != nullptr;
     // The test has a distinct session namespace, fake gate and hidden window.
-    const bool priorityCheck = privateSession && std::getenv("CYBRVYBE_PRIORITY_CHECK");
-    const bool fixedVisualStep = liveCheck && std::getenv("CYBRVYBE_AGENT_SESSION") &&
-        std::getenv("CYBRVYBE_RENDER_CHECK") && !street_perf::enabled;
-    if (liveCheck && std::getenv("CYBRVYBE_CHECK_STUDY"))
+    const bool priorityCheck = privateSession && aether::envCStr("CYBRVYBE_PRIORITY_CHECK");
+    const bool fixedVisualStep = liveCheck && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+        aether::envCStr("CYBRVYBE_RENDER_CHECK") && !street_perf::enabled;
+    if (liveCheck && aether::envCStr("CYBRVYBE_CHECK_STUDY"))
         isla_vista::selectRoot(isla_vista::directory(true));
     if (allowLive && sceneId == ShowcaseSceneId::IslaVista) {
         if (agentShell && !preload && !resumeHost) return privateRunRequired();
@@ -1848,15 +1172,15 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         return 1;
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    if (preload && (!watch.enabled || std::getenv("CYBRVYBE_DISABLE_STANDBY"))) {
+    if (preload && (!watch.enabled || aether::envCStr("CYBRVYBE_DISABLE_STANDBY"))) {
         glfwTerminate();
         return 0;
     }
     bool navigate=false;
 #ifdef _WIN32
     isla_vista::navigation::View entryView;
-    navigate=std::getenv("CYBRVYBE_NAVIGATION_PREVIEW") && !preload && watch.enabled && !exitAfterFrames && !liveCheck && isla_vista::isStudy(watch.root) &&
-             (resumeHost || initialCamPreset==32) && !std::getenv("CYBRVYBE_DISABLE_NAVIGATION");
+    navigate=aether::envCStr("CYBRVYBE_NAVIGATION_PREVIEW") && !preload && watch.enabled && !exitAfterFrames && !liveCheck && isla_vista::isStudy(watch.root) &&
+             (resumeHost || initialCamPreset==32) && !aether::envCStr("CYBRVYBE_DISABLE_NAVIGATION");
 #endif
     if (liveCheck || preload || navigate) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     GLFWwindow* window = glfwCreateWindow(static_cast<int>(width), static_cast<int>(height),
@@ -2056,10 +1380,10 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     u32 screenshotCounter = 1;
     u32 interactiveFramesRendered = 0;
     // Isolated inspection runs only. The normal camera and desktop never orbit.
-    const bool inspectVehicle = liveCheck && std::getenv("CYBRVYBE_AGENT_SESSION") &&
-        std::getenv("CYBR_TEST_DRIVE") && std::getenv("IV_LAMP_VIEW") &&
-        std::getenv("IV_PANEL_ORBIT") && !captureOnExitPath.empty();
-    const bool temporalStudy = inspectVehicle && std::getenv("IV_PANEL_TEMPORAL");
+    const bool inspectVehicle = liveCheck && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+        aether::envCStr("CYBR_TEST_DRIVE") && aether::envCStr("IV_LAMP_VIEW") &&
+        aether::envCStr("IV_PANEL_ORBIT") && !captureOnExitPath.empty();
+    const bool temporalStudy = inspectVehicle && aether::envCStr("IV_PANEL_TEMPORAL");
     constexpr u32 inspectionDwell = 24;
     std::size_t activeTourIdx = 0;
     u32 tourStopFrames = 0;
@@ -2076,8 +1400,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     StartupClock::time_point expires{};
 #ifdef _WIN32
     isla_vista::AgentViews agentViews;
-    const bool serveViews = liveCheck ? std::getenv("CYBRVYBE_SHARED_CHECK") != nullptr
-                                     : !exitAfterFrames && !std::getenv("CYBRVYBE_AGENT_SESSION");
+    const bool serveViews = liveCheck ? aether::envCStr("CYBRVYBE_SHARED_CHECK") != nullptr
+                                     : !exitAfterFrames && !aether::envCStr("CYBRVYBE_AGENT_SESSION");
     bool sharedStudy = serveViews && watch.enabled && isla_vista::isStudy(watch.root);
     if (priorityCheck && serveViews && watch.enabled) {
         isla_vista::agentControl.start(std::filesystem::current_path()/"test-gate");
@@ -2126,7 +1450,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             (!exitAfterFrames || simulateClose) && (!controller.playMode || controller.street.active()) && !controller.droneCursorLocked &&
             !scene.hasEditorPlacements() && !watch.changing && !liveCapture &&
             !glfwGetKey(window,GLFW_KEY_LEFT_SHIFT) && !glfwGetKey(window,GLFW_KEY_RIGHT_SHIFT) &&
-            !std::getenv("CYBRVYBE_DISABLE_STANDBY")) {
+            !aether::envCStr("CYBRVYBE_DISABLE_STANDBY")) {
             glfwSetWindowShouldClose(window, GLFW_FALSE);
             parkGame();
         }
@@ -2250,7 +1574,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
 #ifdef _WIN32
             // If Studio is behind another app, reload quietly in place.
             isla_vista::navigation::View updating;
-            if (std::getenv("CYBRVYBE_NAVIGATION_PREVIEW") && !liveCheck && !exitAfterFrames && !controller.droneCursorLocked &&
+            if (aether::envCStr("CYBRVYBE_NAVIGATION_PREVIEW") && !liveCheck && !exitAfterFrames && !controller.droneCursorLocked &&
                 glfwGetWindowAttrib(window,GLFW_FOCUSED) && isla_vista::isStudy(watch.root)) {
                 int x,y;glfwGetWindowPos(window,&x,&y);
                 if(updating.start(camera,fbW,fbH,x,y)) {
@@ -2305,6 +1629,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             continue;
         }
         street_perf::split("events");
+        SpikeWatchdog::instance().beginFrame();
         renderer.beginInteractiveFrame(settings);
         street_perf::split("pacing");
         f32 dt = clock.tick();
@@ -2347,13 +1672,21 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             showAvatar = false;
         }
         street_perf::split("ui");
-        controller.update(window, camera, scene, physics, dt, actions);
+        // Snapshot start-of-frame PrevTransform ONCE before controller/vehicle/NPC/destruction/physics motion
+        // so every moving vehicle, spinning wheel, NPC, debris shard & collapse slab keeps true object motion vectors!
+        if (!(controller.street.active() && controller.game.paused())) {
+            physics.snapshotPrevTransforms(scene);
+        }
+        {
+            SpikeWatchdog::ScopedStage stCtrl(FrameStageId::Controller);
+            controller.update(window, camera, scene, physics, dt, actions);
+        }
         if (inspectVehicle && interactiveFramesRendered < 10 * inspectionDwell) {
             // Recover vehicle-local axes from the standard rear inspection pose.
             const glm::vec3 up(0.f,1.f,0.f);
             glm::vec3 rear = camera.position - camera.orbitTarget;
             rear.y = 0.f;
-            const float offset = std::getenv("IV_LAMP_OPPOSITE") ? 1.65f : -1.65f;
+            const float offset = aether::envCStr("IV_LAMP_OPPOSITE") ? 1.65f : -1.65f;
             const auto back = glm::normalize(3.95f*rear-offset*glm::cross(rear,up));
             const auto right = glm::cross(back,up);
             const u32 index = temporalStudy ? 1u : interactiveFramesRendered / inspectionDwell;
@@ -2627,7 +1960,11 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         controller.people.hour=std::fmod(12.f+coastalCycle.time/50.f,24.f);
         scene.setRuntimeRainIntensity(settings.rainIntensity);
         street_perf::split("modifiers");
-        bool physChanged = !menuPaused && physics.step(scene, dt, totalTime);
+        bool physChanged = false;
+        {
+            SpikeWatchdog::ScopedStage stPhys(FrameStageId::Physics);
+            physChanged = !menuPaused && physics.step(scene, dt, totalTime);
+        }
         if (!menuPaused) {
             scene.stepDynamicEffects(totalTime, dt);
             const f32 forestDt = (!settings.restirDIEnabled && !controller.playMode && !camera.movedSinceLastFrame()) ? 0.0f : dt;
@@ -2676,9 +2013,9 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                 simulature_forest::drawInspectorHud(camera.position, camera.forward());
             ImGui::Render();
         }
-        if(street_perf::enabled && std::getenv("IV_POSE_VIEW")){
+        if(street_perf::enabled && aether::envCStr("IV_POSE_VIEW")){
             auto p=controller.character.position;
-            const auto side=std::getenv("IV_POSE_VIEW")[0]=='L'?-1.f:1.f;
+            const auto side=aether::envCStr("IV_POSE_VIEW")[0]=='L'?-1.f:1.f;
             camera.position=p+glm::vec3(1.3f*side,1.40f,-.65f);
             camera.orbitTarget=p+glm::vec3(0.f,1.24f,-.26f);
             const auto d=glm::normalize(camera.orbitTarget-camera.position);
@@ -2686,7 +2023,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             camera.pitchDeg=glm::degrees(std::asin(d.y));
             camera.markMoved();
         }
-        if(street_perf::enabled && std::getenv("IV_WEST_INTERIOR")){
+        if(street_perf::enabled && aether::envCStr("IV_WEST_INTERIOR")){
             const auto p=controller.character.position;
             float gap=100.f;
             auto& reg=scene.registry();
@@ -2707,7 +2044,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                 if(std::abs(d.y)<1.2f)gap=std::min(gap,std::hypot(d.x,d.z));
             }
             street_perf::append("seatGap",gap);
-            if(std::getenv("IV_SIDE_VIEW")){
+            if(aether::envCStr("IV_SIDE_VIEW")){
                 camera.position={85.7f,1.63f,7.45f};
                 camera.orbitTarget={84.55f,.58f,9.04f};
                 const auto d=glm::normalize(camera.orbitTarget-camera.position);
@@ -2722,8 +2059,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         }
         // Opt-in private Play close-up. Follow a live pedestrian without
         // modifying the pose, visibility flags, or movement path under test.
-        if (liveCheck && controller.street.active() && std::getenv("CYBRVYBE_AGENT_SESSION") &&
-            std::getenv("IV_CHECK_RESIDENT") && !controller.people.residents.empty()) {
+        if (liveCheck && controller.street.active() && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+            aether::envCStr("IV_CHECK_RESIDENT") && !controller.people.residents.empty()) {
             const auto& a=controller.people.residents.front();
             const glm::vec3 forward(std::sin(a.yaw),0.f,std::cos(a.yaw));
             const auto target=a.pos+glm::vec3(0.f,1.35f*a.scale,0.f);
@@ -2736,9 +2073,9 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             camera.focalLengthMm=35.f;
         }
         // Opt-in smooth Kino 2.39:1 cinema dolly camera override (CYBR_KINO_SHOT="x0,y0,z0,x1,y1,z1,tx0,ty0,tz0,tx1,ty1,tz1,mm,fStart,fCount")
-        if (static const char* kinoEnv = std::getenv("CYBR_KINO_SHOT"); kinoEnv && kinoEnv[0] != '\0') {
+        if (static const char* kinoEnv = aether::envCStr("CYBR_KINO_SHOT"); kinoEnv && kinoEnv[0] != '\0') {
             // Hide player avatar on non-driving architectural cinema dollies so ONLY diverse sidewalk residents appear (zero twin-clone in road!)
-            if (!std::getenv("CYBR_TEST_DRIVE") && controller.character.skeletonId < scene.skeletons().size()) {
+            if (!aether::envCStr("CYBR_TEST_DRIVE") && controller.character.skeletonId < scene.skeletons().size()) {
                 scene.setCharacterVisible(controller.character.skeletonId, false);
             }
             float v[15]{};
@@ -2780,12 +2117,16 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             const float transmission=std::clamp(scene.environment().sunIntensity/clear,.16f,1.f);
             camera.exposureCompensation=authoredComp-std::log2(transmission);
         }
-        renderer.renderInteractiveFrame(scene, camera, settings, totalTime, dt, anyDynamicMotion, [](VkCommandBuffer cmd) {
-            ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-        });
+        {
+            SpikeWatchdog::ScopedStage stRender(FrameStageId::RenderSubmit);
+            renderer.renderInteractiveFrame(scene, camera, settings, totalTime, dt, anyDynamicMotion, [](VkCommandBuffer cmd) {
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+            });
+        }
+        SpikeWatchdog::instance().endFrame(renderer.lastFrameGpuMs());
 
         camera.exposureCompensation=authoredComp;
-        if(liveCheck && walking && std::getenv("CYBRVYBE_AGENT_SESSION") && std::getenv("CYBRVYBE_CHECK_CAMERA")) {
+        if(liveCheck && walking && aether::envCStr("CYBRVYBE_AGENT_SESSION") && aether::envCStr("CYBRVYBE_CHECK_CAMERA")) {
             const int index=int(interactiveFramesRendered)+1;
             if(index==7 || index==24 || index==26 || index==59 || index==60 || index==63) {
                 auto& player=controller.character;
@@ -2837,7 +2178,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             preload=false;
             parkGame();
         }
-        if(street_perf::enabled && std::getenv("IV_CONTACT_IMAGES") && !captureOnExitPath.empty()){
+        if(street_perf::enabled && aether::envCStr("IV_CONTACT_IMAGES") && !captureOnExitPath.empty()){
             static int age=-1;
             const auto* car=controller.vehicles.activeVehicle();
             if(car && car->damage01>0 && age<0)age=0;
@@ -2856,18 +2197,18 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             renderer.captureOutputPNG(path);
         }
         if (liveCapture && --liveCapture == 0) {
-            const auto path = (liveCheck && std::getenv("CYBRVYBE_AGENT_SESSION"))
+            const auto path = (liveCheck && aether::envCStr("CYBRVYBE_AGENT_SESSION"))
                 ? std::filesystem::current_path() / "agent-capture.png"
                 : isla_vista::project() / (liveCheck ? "renders/6570/live-check.png" : "renders/6570/live-session.png");
             renderer.captureOutputPNG(path.string());
             AETHER_INFO("Live", "Captured current view at %.4f %.4f %.4f", camera.position.x, camera.position.y, camera.position.z);
         }
         ++interactiveFramesRendered;
-        if (static const char* seqDir = std::getenv("CYBR_VIDEO_SEQ_DIR"); seqDir && seqDir[0] != '\0') {
-            static const u32 seqStart = std::getenv("CYBR_VIDEO_START")
-                ? static_cast<u32>(std::max(1, std::atoi(std::getenv("CYBR_VIDEO_START")))) : 24u;
-            static const u32 seqStep = std::getenv("CYBR_VIDEO_STEP")
-                ? static_cast<u32>(std::max(1, std::atoi(std::getenv("CYBR_VIDEO_STEP")))) : 1u;
+        if (static const char* seqDir = aether::envCStr("CYBR_VIDEO_SEQ_DIR"); seqDir && seqDir[0] != '\0') {
+            static const u32 seqStart = aether::envCStr("CYBR_VIDEO_START")
+                ? static_cast<u32>(std::max(1, std::atoi(aether::envCStr("CYBR_VIDEO_START")))) : 24u;
+            static const u32 seqStep = aether::envCStr("CYBR_VIDEO_STEP")
+                ? static_cast<u32>(std::max(1, std::atoi(aether::envCStr("CYBR_VIDEO_STEP")))) : 1u;
             if (interactiveFramesRendered >= seqStart && ((interactiveFramesRendered - seqStart) % seqStep) == 0u) {
                 char fname[32];
                 std::snprintf(fname, sizeof(fname), "f_%05u.png", interactiveFramesRendered);

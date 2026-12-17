@@ -4,70 +4,55 @@ from pathlib import Path
 import json
 import struct
 import numpy as np
+from coast_zones.survey import block_faces, probe, Surface
+from coast_zones.mesh import palette
 
 root=Path(__file__).resolve().parents[1]
 assets=root/'assets/isla_vista'
 
 def check(t):
     assert 0<len(t)<=19000 and len(t)*204<=4_000_000
-    assert np.isfinite(t).all() and abs(t).max()<=1650
+    assert np.isfinite(t).all() and abs(t).max()<=14000
     n=abs(np.cross(t[:,1]-t[:,0],t[:,2]-t[:,0]))
     # Same dominant-axis charts as installCoast, including vertical faces.
     axis=np.where(n[:,1]>=n.max(1),1,np.where(n[:,0]>n[:,2],0,2))
     uv=np.take_along_axis(t,np.array([[2,1],[0,2],[0,1]])[axis][:,None,:],axis=2)
-    assert np.isfinite(uv).all() and abs(uv).max()<=1650
+    assert np.isfinite(uv).all() and abs(uv).max()<=14000
     return len(t)
 
 def read():
     with (assets/'coast.ivc').open('rb') as f:
         magic,count=struct.unpack('<4sI',f.read(8))
-        assert magic==b'IVC2' and count<=4096
+        assert magic==b'IVC2' and 0<count<=480
         for _ in range(count):
             key,m,*rest=struct.unpack('<48s16s3f3I',f.read(88))
             tag,n,p=rest[-3:]
-            assert 0<p<=512
+            assert 0<p<=500 and n<=19000
+            assert np.isfinite(rest[:3]).all()
+            material=m.rstrip(b'\0').decode()
+            if material!='botanical':
+                assert material in palette and tag==palette[material][3]
             assert (tag==27)==(m.rstrip(b'\0')==b'water')
             t=np.fromfile(f,'<f4',9*n).reshape(-1,3,3)
             poses=np.fromfile(f,'<f4',5*p).reshape(-1,5)
-            assert len(poses)==p and np.isfinite(poses).all() and abs(poses).max()<=2500
+            assert len(t)==n and len(poses)==p and np.isfinite(poses).all() and abs(poses).max()<=14000
             assert (poses[:,4]>0).all()
             if m.rstrip(b'\0')==b'botanical':
                 assert n==0 and key.split(b'.')[0] in (b'oak',b'gum',b'sycamore',b'pine',b'cypress',b'palm',b'grass',b'rosette',b'hedge')
+                assert key.rstrip(b'\0')==key.split(b'.')[0]+b'.poses'
                 if key.startswith(b'grass.'):
                     assert tag==1 and p<=500, 'Rebake grass with yaw and side lengths'
                 yield key.split(b'.')[0].decode(),'botanical',t,poses
                 continue
             assert (tag==42)==(m.rstrip(b'\0')==b'sward')
-            assert np.linalg.norm(np.ptp(t.reshape(-1,3),axis=0))<96
+            zone=key.partition(b'.')[0].decode()
+            limit={'Ynez':(1450,800),'Pacific':(2600,1700),'Plain':(1934,735),'NorthIV':(280,490)}.get(zone,(96,96))
+            assert (np.ptp(t.mean(1)[:,[0,2]],axis=0)<=np.array(limit)+.001).all(),zone
+            assert np.all(np.linalg.norm(np.cross(t[:,1]-t[:,0],t[:,2]-t[:,0]),axis=1)>1e-8)
             check(t)
             yield key.partition(b'.')[0].decode(),m.rstrip(b'\0').decode(),t,poses
         assert not f.read()
 
-
-def sand():
-    scene=json.loads((assets/'block.gltf').read_text())
-    def data(idx):
-        a=scene['accessors'][idx]
-        v=scene['bufferViews'][a['bufferView']]
-        dtype={5126:'<f4',5123:'<u2',5125:'<u4'}[a['componentType']]
-        size=3 if a['type']=='VEC3' else 1
-        assert v.get('byteStride',size*np.dtype(dtype).itemsize)==size*np.dtype(dtype).itemsize
-        return np.memmap(assets/'block.bin',dtype,'r',offset=v.get('byteOffset',0)+a.get('byteOffset',0),
-                         shape=(a['count'],size))
-    node=next(n for n in scene['nodes'] if n.get('name')=='14 · Tide line')
-    return np.concatenate([data(p['attributes']['POSITION'])[data(p['indices']).reshape(-1,3)]
-                           for p in scene['meshes'][node['mesh']]['primitives']])
-
-def probe(t,x,z):
-    a,b,c=t[:,0],t[:,1],t[:,2]
-    u,v=b-a,c-a
-    det=u[:,0]*v[:,2]-u[:,2]*v[:,0]
-    det[abs(det)<1e-9]=np.nan
-    dx,dz=x-a[:,0],z-a[:,2]
-    i=(dx*v[:,2]-dz*v[:,0])/det
-    j=(dz*u[:,0]-dx*u[:,2])/det
-    good=(i>=-1e-4)&(j>=-1e-4)&(i+j<=1.0001)
-    return (a[:,1]+i*u[:,1]+j*v[:,1])[good]
 
 def route(name,chunks,beach):
     x,z,toe={'West':(-16,78.9,98),'Camino':(21,81.4,88),'East':(223,108.1,114)}[name]
@@ -98,15 +83,16 @@ def check_trees(chunks,garden):
         decks.extend([shp.box(x-4.41,start,x-1.61,z+1),
                       shp.box(x-4.41,z-1,x+4.38,z+5),
                       shp.box(x-2.19,z+5,x+4.38,toe+1.55)])
-    decks.extend([shp.LineString([(18+3*np.sin(t*2*np.pi)*np.sin(t*np.pi),24+40*t)
-                                 for t in np.linspace(0,1,55)]).buffer(1.275),
+    decks.extend([shp.LineString([(18+2.62*np.sin(t*2*np.pi)*np.sin(t*np.pi)**2,24+42*t)
+                                 for t in np.linspace(0,40/42,81)]).buffer(1.275),
                   shp.box(219.75,67,222.25,93)])
+    decks.append(shp.box(617,112,620,215))
     walk=shp.union_all(decks)
     lagoon=shp.union_all([shp.Polygon(face[:,[0,2]]) for k,m,t,_ in chunks
                           if k=='Lagoon' and m=='water' for face in t])
     trees=set()
     for k,m,t,poses in chunks:
-        if k in ('palm','cypress','gum','oak','pine','sycamore'):
+        if k in ('DatePalm','Monterey','BlueGum','palm','cypress','gum','oak','pine','sycamore'):
             trees.update((k,float(x),float(z)) for x,_,z,_,_ in poses)
     block=json.loads((assets/'block.gltf').read_text())
     for n in block['nodes']:
@@ -151,46 +137,159 @@ def check_planting(chunks):
     import shapely as shp
     poses=defaultdict(list)
     for k,m,t,p in chunks:
-        if m=='botanical':poses[k].extend(p)
-    for name in ('palm','rosette','hedge','grass'):
+        if m=='botanical' or k=='DatePalm' and m=='bark':poses[k].extend(p)
+    for name in ('palm','rosette','hedge'):
         assert poses[name],name
     palms=np.asarray(poses['palm'])
     assert np.all((palms[:,4]>=.95)&(palms[:,4]<=1.48))
-    grass=np.asarray(poses['grass'])
-    assert np.all((grass[:,3]>=0)&(grass[:,3]<=2*np.pi))
-    # Positive rotation about Y turns +X toward -Z.
-    from shapely.affinity import rotate
-    tiles=shp.union_all([rotate(shp.box(x-s/2,z-s/2,x+s/2,z+s/2),-yaw,use_radians=True)
-                         for x,_,z,yaw,s in grass.astype(float)])
+    dates=np.asarray(poses['DatePalm'])
+    assert len(dates)>40 and np.all((dates[:,4]>=1.45)&(dates[:,4]<=1.85))
+    palms=np.vstack((palms,dates))
+    assert not poses['grass']
     def surface(pairs):
         return shp.union_all([shp.Polygon(face[:,[0,2]]) for k,m,tris,_ in chunks
                               if (k,m) in pairs for face in tris])
     paths=surface({('Lookout','dg'),('Camino','stone'),('Lagoon','dg'),
                    ('Lagoon','water'),('Promenade','stone'),('Cycleways','bitumen')})
-    assert tiles.intersection(paths).area<1e-5
-    assert all(paths.distance(shp.Point(x,z))>.3 for x,y,z,angle,scale in palms)
-    lawn=shp.box(12,24,30,74)-paths-surface({("Lookout","cedar")})
-    covered=lawn.intersection(tiles).area/lawn.area
-    assert lawn.difference(tiles).area<.001
-    print('palm, rosette, hedge, grass poses',*(len(poses[k]) for k in ('palm','rosette','hedge','grass')))
-    print('Lookout tile footprints / lawn excluding paths and timber',round(100*covered,2),'percent')
 
-def audit():
+    nearest=min((paths.distance(shp.Point(x,z)),x,z) for x,y,z,angle,scale in palms)
+    assert nearest[0]>.3,nearest
+    print('palm, rosette, hedge, grass poses',*(len(poses[k]) for k in ('palm','rosette','hedge','grass')))
+
+
+def bearings(chunks,surface):
+    count=0
+    posts=0
+    for name in ('West','Camino','East'):
+        foundations=np.concatenate([t for k,m,t,_ in chunks if k==name and m=='precast'])
+        beams=np.concatenate([t for k,m,t,_ in chunks if k==name and m=='cedar'])
+        # Extract the top and bottom caps of each cast pier, then match the
+        # underside of every vertical post in the serialized geometry.
+        flat=foundations[np.ptp(foundations[:,:,1],axis=1)==0]
+        caps=flat.reshape(-1,6,3,3)
+        mid=(caps.min((1,2))+caps.max((1,2)))*.5
+        for a,b in zip(mid[::2],mid[1::2]):
+            x,y,z=a
+            assert np.allclose(a[::2],b[::2],atol=.0001)
+            ground=surface.near(x,z)
+            soil=max(probe(ground,x,z))
+            assert soil-y>=.799 and b[1]>=soil-.001,(name,a,b,soil)
+            count+=1
+        flat=beams[np.ptp(beams[:,:,1],axis=1)==0]
+        ends=flat[np.all(np.isclose(np.ptp(flat,axis=1)[:,[0,2]],.155,atol=.00004),axis=1)]
+        assert len(ends)>0 and len(ends)%4==0
+        for cap in ends.reshape(-1,4,3,3):
+            x,y,z=(cap.min((0,1))+cap.max((0,1)))*.5
+            posts+=1
+            foot=cap[:,:,1].min()
+            assert np.min(np.linalg.norm(mid[1::2]-[x,foot,z],axis=1))<.0001,(name,x,foot,z)
+    print('surveyed footing pairs',count,'load-bearing cedar posts',posts,'unseated posts 0')
+
+
+def flight_clearance(chunks,beach):
+    terrain=Surface(np.concatenate([beach,block_faces('14 · Recesses')]+[t for k,m,t,_ in chunks if k=='Bluff']))
+    for x,z in [(21,81.4),(-16,78.9),(223,108.1)]:
+        local=Surface(terrain.near(x,z,11))
+        gap=float('inf')
+        for j,n in enumerate((18,17,18)):
+            for f in np.linspace(0,1,55):
+                for cross in np.linspace(-.82,.82,7):
+                    u=x-2.61+(5.22-f*4.93 if j==1 else 5.22*f)
+                    h=-.35-([0,18,35][j]+f*n)*9.5/53
+                    gap=min(gap,h-local.level(u,z+2*j+cross))
+        assert gap>=.18,(x,z,gap)
+        print('flight at X',x,'minimum deck-to-terrain distance',round(float(gap),4))
+
+
+def check_landscape(chunks,mountains):
+    import shapely as shp
+    def mesh(zone,material):
+        return np.concatenate([t for k,m,t,p in chunks if (k,m)==(zone,material)])
+    def poses(kinds,material):
+        return np.concatenate([p for k,m,t,p in chunks if k in kinds and m==material])
+
+    water=mesh('Lagoon','water')
+    assert np.all(water[:,:,1]==np.float32(-2.2))
+    lagoon=shp.union_all(shp.polygons(water[:,:,[0,2]]))
+    assert lagoon.is_valid and lagoon.geom_type=='Polygon' and not lagoon.interiors
+    bed=Surface(mesh('Lagoon','ochre'))
+    deck=Surface(mesh('Lagoon','cedar'))
+    crib=mesh('Lagoon','crib')
+    depths=[]
+    for x in (623.9,627.84):
+        for z in (154,160):
+            assert lagoon.contains(shp.Point(x,z))
+            caps=crib[np.all(np.isclose(crib[:,:,1],-3.67),axis=1)]
+            footprint=probe(caps,x,z)
+            assert len(footprint)>0
+            depths.append(bed.level(x,z)-min(footprint))
+    assert min(depths)>.45
+    walk=probe(deck.near(624,157),624,157)
+    assert len(walk) and np.isclose(max(walk),-.21,atol=.001)
+    print('Lagoon water Y -2.2, overlook freeboard 1.99, minimum pile penetration',round(float(min(depths)),4))
+    rock=poses(('rock','scree','outcrop'),'granite')
+    riprap=rock[rock[:,0]>500]
+    assert 180<=len(riprap)<=260
+    wet=poses(('sage','iceplant','reed'),'sage')
+    wet=wet[(wet[:,0]>500)&(wet[:,1]<-.5)]
+    assert len(wet)>=4*(920+460+230)
+    print('Lagoon rocks and wetland clumps',len(riprap),len(wet))
+    land=mesh('Campus','sward')
+    west=land[(land[:,:,0].min(1)<461)&(land[:,:,2].max(1)>149)]
+    cover=shp.union_all(shp.polygons(west[:,:,[0,2]]))
+    assert cover.covers(shp.box(440,150,460,210))
+    print('Manzanita 440..460 x 150..210 turf coverage 100%')
+    hills=Surface(mountains[mountains[:,:,2].max(1)>-2220].astype(float))
+    trees=poses(('oak','pine','gum','palm','cypress'),'botanical')
+    foothills=trees[trees[:,2]<=-1600]
+    assert len(foothills) and foothills[:,2].min()>-2200
+    seats=[hills.level(x,z)-y for x,y,z,_,_ in foothills]
+    assert np.allclose(seats,.6,atol=.002),(min(seats),max(seats))
+    north=trees[(trees[:,2]<-110)&(trees[:,2]>-600)&(trees[:,0]<622)]
+    assert len(north)>=521*2.5
+    print('Foothill trees, root depths, North IV tree sites',len(seats),round(float(min(seats)),4),
+          round(float(max(seats)),4),len(north))
+    for k in ('BlueGum','Monterey','DatePalm'):
+        trees=poses([k],'bark')
+        height=max(t[:,:,1].max() for zone,m,t,p in chunks if zone==k)*trees[:,4]
+        print(k,len(trees),'crown range',round(float(min(height)),2),round(float(max(height)),2))
+    racks=poses(['rack'],'zinc')
+    plaza=racks[(racks[:,0]>=700)&(racks[:,0]<781)]
+    assert len(plaza)>=20
+    print('Storke racks, bicycles',len(plaza),4*len(plaza))
+    print('stored vertex records',3*sum(len(t) for _,_,t,_ in chunks))
+
+
+def audit(coast_only=False, plates=False):
     chunks=list(read())
     check_planting(chunks)
     print('coast chunks, unique, placed, largest tris, largest bytes upper bound:',
           len(chunks),sum(len(t) for _,_,t,_ in chunks),sum(len(t)*len(p) for _,_,t,p in chunks),
           max(len(t) for _,_,t,_ in chunks),204*max(len(t) for _,_,t,_ in chunks))
     ocean=np.concatenate([t for k,m,t,_ in chunks if k=='Pacific' and m=='water'])
-    assert np.all(ocean[:,:,1]==-10.5) and ocean[:,:,2].max()==1100
+    assert np.all(ocean[:,:,1]==-10.5) and ocean[:,:,2].max()==8500 and ocean[:,:,0].min()==-5500 and ocean[:,:,0].max()==7500
     mountains=np.concatenate([t for k,_,t,_ in chunks if k=='Ynez'])
     print('Pacific extent',ocean[:,:,2].max(),'Ynez peak',mountains[:,:,1].max())
-    assert mountains[:,:,1].max()<=190 and mountains[:,:,1].max()>=145
-    assert len(mountains)==3072
-    assert np.allclose(mountains.min((0,1))[[0,2]],[-650,-1220])
-    assert np.allclose(mountains.max((0,1))[[0,2]],[1650,-520])
+    assert 950<=mountains[:,:,1].max()<=1020
+    assert len(mountains)==279*95*2
+    points=np.unique(mountains.reshape(-1,3),axis=0)
+    assert len(points)==280*96 and np.allclose(points[points[:,2]==-1600,1],-.44)
+    assert np.allclose(points.min(0)[[0,2]],[-4800,-6400])
+    assert np.allclose(points.max(0)[[0,2]],[6800,-1600])
+    for x,z in [(21,66),(719,5)]:
+        angle=np.degrees(np.arctan2(points[:,1]-1.3,np.hypot(points[:,0]-x,points[:,2]-z))).max()
+        print('crest elevation at',x,z,round(float(angle),3))
+        assert 9<=angle<=10.1
+    counts=Counter(k for k,*_ in chunks)
+    assert 20<=counts['Pacific']<=30 and 48<=counts['Ynez']<=60
+    assert 30<=counts['NorthIV']+counts['Plain']<=50
     print('botanical poses',sum(len(p) for _,m,_,p in chunks if m=='botanical'))
-    beach=sand()
+    check_landscape(chunks,mountains)
+    assert max(len(t) for k,m,t,p in chunks if k=='Ynez')<=15000
+    assert sum(len(t) for _,_,t,_ in chunks)<=1100000
+    beach=np.concatenate([block_faces('14 · Tide line')]+[t for k,m,t,_ in chunks if k=='Berm'])
+    flight_clearance(chunks,beach)
+    bearings(chunks,Surface(np.concatenate([beach,block_faces('14 · Recesses')]+[t for k,m,t,_ in chunks if k=='Bluff' and m in ('sward','ochre','stone','dg','granite')])))
     for name in ('Camino','East','West'):
         route(name,chunks,beach)
         deck=np.concatenate([t for k,m,t,_ in chunks if k==name and m=='cedar'])
@@ -227,6 +326,12 @@ def audit():
         check_trees(chunks,np.fromfile(f,'<f4',trees*3).reshape(-1,3))
     print('east chunks, tris, max tris, max bytes, addresses, roof families:',len(counts),sum(counts),max(counts),max(counts)*204,len(labels),len(roofs))
     print('east surveyed ways, existing campus buildings',len(ways),len(campus))
+    if plates:
+        from coast_zones.plates import build
+        build(chunks)
+    if coast_only:
+        print('Coast-only audit passed. Desktop vehicle and shader gates not run.')
+        return
     vehicle_total=0
     for model in ('supra27','nova80','rav4_47','willys_mb'):
         with (assets/'vehicles_opt'/f'{model}_rt.glb').open('rb') as f:
@@ -249,9 +354,15 @@ def audit():
                     assert 'NORMAL' in prim['attributes']
                     total+=doc['accessors'][prim['indices']]['count']//3
     print('default Class-A triangles',total,'desktop geometry gate', 'PASS' if total<=650000 else 'FAIL')
-    for p in (root/'shaders').glob('*'):
-        if p.suffix in ('.glsl','.comp','.rgen'):
-            assert p.read_bytes()==(root/'build-fast/shaders'/p.name).read_bytes(),p
+    stale=[p.name for p in (root/'shaders').glob('*') if p.suffix in ('.glsl','.comp','.rgen')
+           and (not (root/'build-fast/shaders'/p.name).exists() or p.read_bytes()!=(root/'build-fast/shaders'/p.name).read_bytes())]
+    assert not stale,('shader source/install mismatch',sorted(stale))
     print('shader sources synchronized')
 
-if __name__=='__main__':audit()
+if __name__=='__main__':
+    import argparse
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--coast-only',action='store_true',help='Exclude separate vehicle and installed shader checks')
+    parser.add_argument('--plates',action='store_true',help='Render CPU geometry studies from the decoded packets')
+    args=parser.parse_args()
+    audit(args.coast_only,args.plates)

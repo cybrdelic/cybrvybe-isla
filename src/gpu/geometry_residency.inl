@@ -39,7 +39,7 @@ void VkAccelManager::streamGeometry(const VkContext& ctx,VkCommandBuffer cmd,glm
         dst.address=vkGetBufferDeviceAddress(ctx.device(),&addr);
         return true;
     };
-    static const bool eager=std::getenv("IV_EAGER_GEOMETRY")!=nullptr;
+    static const bool eager=aether::envCStr("IV_EAGER_GEOMETRY")!=nullptr;
     // Baked coastal cells also migrate during normal overlap frames.
     const float farLimit=pressure?96.f:148.f;
     for(size_t i=0;i<m_pages.size() && count<changes.size() && bytes<2097152;++i){
@@ -47,7 +47,7 @@ void VkAccelManager::streamGeometry(const VkContext& ctx,VkCommandBuffer cmd,glm
         const auto offset=p.center-eye;
         const float boundary=(p.remote?farLimit-32.f:farLimit)+p.radius;
         const bool remote=glm::dot(offset,offset)>boundary*boundary;
-        if(remote==p.remote || (remote && !pressure && !eager && !p.coast))continue;
+        if(remote==p.remote || (remote && !pressure && !eager))continue;
         auto& root=m_meshes[p.mesh];
         auto& gm=p.part?root.parts[p.part-1]:root;
         auto& v=gm.vertexBuffer;auto& ib=gm.indexBuffer;
@@ -76,8 +76,8 @@ void VkAccelManager::streamGeometry(const VkContext& ctx,VkCommandBuffer cmd,glm
     VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     barrier.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     barrier.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    barrier.dstStageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    barrier.dstAccessMask=VK_ACCESS_2_MEMORY_READ_BIT;
+    barrier.dstStageMask=VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barrier.dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.memoryBarrierCount=1;dep.pMemoryBarriers=&barrier;
     vkCmdPipelineBarrier2(cmd,&dep);
@@ -85,7 +85,7 @@ void VkAccelManager::streamGeometry(const VkContext& ctx,VkCommandBuffer cmd,glm
         auto& m=batch.metadata[k];
         for(unsigned i=0;i<count;++i) if(m.vertexAddress==changes[i].old){
             m.vertexAddress=changes[i].vb;m.indexAddress=changes[i].ib;
-            if(k<batch.changed.size()) batch.changed[k]=1;
+            if(k<batch.changed.size()) batch.changed[k]|=0x02u; // Metadata BDA only; TLAS unchanged
             break;
         }
     }

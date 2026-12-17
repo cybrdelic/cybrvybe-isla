@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "core/surface_types.hpp"
 #include <string>
 #include <vector>
 
@@ -32,6 +33,9 @@ struct MeshData {
     // Live cut pages have fixed GPU capacity and a shorter CPU collision range.
     u32 cutTriangles=0;
     u64 cutRevision=0;
+    // Cached once at import/addMesh time so hot runtime paths never string-scan mesh names.
+    MeshRoleFlags roleFlags = MeshRoleFlags::None;
+    SurfaceClass surfaceClass = SurfaceClass::Unknown;
 
     std::size_t positionCount() const { return !vertices.empty() ? vertices.size() : positions.size(); }
     const glm::vec3& positionAt(std::size_t i) const { return !vertices.empty() ? vertices[i].position : positions[i]; }

@@ -1,4 +1,5 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -13,8 +14,8 @@ struct State {
 };
 using Layout=std::map<std::string,State>;
 inline std::filesystem::path path() {
-    const char* base=std::getenv("LOCALAPPDATA");
-    if(!base || !*base || std::getenv("CYBRVYBE_LIVE_CHECK")) return {};
+    const char* base=aether::envCStr("LOCALAPPDATA");
+    if(!base || !*base || aether::envCStr("CYBRVYBE_LIVE_CHECK")) return {};
     return std::filesystem::path(base)/"Cybrvybe"/"IslaVista"/"street-layout.txt";
 }
 inline bool read(std::istream& input,Layout& result) {

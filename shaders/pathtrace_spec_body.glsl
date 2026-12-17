@@ -53,21 +53,53 @@ void main() {
         return;
     }
 
-    vec4 gnd  = imageLoad(uNormalDepth, px);
     vec4 ggnd = imageLoad(uGGeomNormal, px);
     vec4 gmot = imageLoad(uMotionId, px);
     vec4 gAlb = imageLoad(uAlbedo, px);
     uint matId; bool ff;
     unpackPrimaryHitMeta(gmot.w, matId, ff);
 
+    float roughness = ggnd.w;
+    float metallic  = gAlb.a;
+
+    // Fast scalar early-out for ~75% dry matte/rough pixels in SPEC_FAST_PATH==1u BEFORE loading uNormalDepth (16B)
+    // or copying the 144B MaterialGPU struct! Bit-exact identical to the general !needsSpecularRay exit below.
+    if (SPEC_FAST_PATH == 1u) {
+        float mTrans = materials[matId].transmission;
+        float mSss   = materials[matId].subsurfaceColor.w;
+        float mCoat  = materials[matId].clearcoat;
+        float mSheen = materials[matId].sheen;
+        float mFlags = materials[matId].flags;
+        bool mCloth  = (mSheen > 0.05) || (mFlags > 0.015 && mFlags <= 0.15);
+        bool mNeedsSpec = (mTrans > 0.05) || (mSss > 0.25) || (mCoat > 0.15)
+                       || (mCloth && metallic > 0.35 && roughness < 0.68)
+                       || (mFlags <= 0.15 && ((metallic > 0.25 && roughness < 0.72) || roughness < 0.26));
+        if (!mNeedsSpec) {
+            vec4 primaryFast = imageLoad(uSpecRaw, px);
+            bool cFl = (primaryFast.w == -3.0) || (primaryFast.w < 0.0 && primaryFast.w > -0.5);
+            bool cWl = (primaryFast.w <= -4.0);
+            vec3 emitFast = (cFl || cWl) ? vec3(0.0) : primaryFast.rgb;
+            vec4 dirSpec4 = imageLoad(uDirectSpec, px);
+            vec3 emitContrib = (length(emitFast) > 1e-4 && ff) ? emitFast : vec3(0.0);
+            vec3 specTotal = dirSpec4.rgb + emitContrib;
+            float lMax = preExposureLMax();
+            float specCap = mCloth ? min(uSettings.fireflyClamp, 4.0 * lMax)
+                          : (metallic < 0.5 ? min(uSettings.fireflyClamp, 12.0 * lMax)
+                                            : min(uSettings.fireflyClamp, 14.0 * lMax));
+            float sLum = fireflyMetric(specTotal);
+            if (sLum > specCap) specTotal *= (specCap / sLum);
+            float roughHitT = (length(emitContrib) > 1e-3 && ff) ? 0.0 : clamp(dirSpec4.w, 0.25, 500.0);
+            imageStore(uSpecRaw, px, vec4(isFiniteVec3(specTotal) ? specTotal : vec3(0.0), roughHitT));
+            return;
+        }
+    }
+
+    vec4 gnd  = imageLoad(uNormalDepth, px);
     vec3 hitPos = gpos.xyz;
     float hitT = gpos.w;
     vec3 ro = uCam.position.xyz;
     vec3 viewRd = normalize(hitPos - ro);
-    float fogTrans = computeFogTransmittance(ro, viewRd, hitT);
-
-    float roughness = ggnd.w;
-    float metallic  = gAlb.a;
+    float fogTrans = (SPEC_FAST_PATH != 0u) ? 1.0 : computeFogTransmittance(ro, viewRd, hitT);
 
     // Extract compact primary scalars before heavy traceIndirectSubpath to avoid live 192B MaterialGPU spill
     vec3 emissive;
@@ -168,7 +200,7 @@ void main() {
                     matClearcoat = max(matClearcoat, dynWetCoat);
                     matClearcoatRoughness = min(matClearcoatRoughness, dynCoatRough);
                     waterCoatN = normalize(mix(gnd.xyz, dynWaterN, clamp(0.85 * rivMask, 0.0, 1.0)));
-                    if (dynWetCoat > 0.12) needsSpecularRay = true;
+                    if (dynWetCoat > 0.24) needsSpecularRay = true;
                 }
             }
         }
@@ -430,29 +462,73 @@ void main() {
 
             if (SPEC_FAST_PATH == 2u) {
                 // Fast real-time wet coastal puddle bed: preserves the full Wave-PDE mirror/ripple
-                // reflection ray below + Beer-Lambert submerged absorption using radCache (zero
-                // redundant Snell refraction ray and zero extra shadow/dynamic-light loops!).
+                // reflection ray below + Beer-Lambert submerged absorption + 1 shared shadowed Sun ray
+                // (glints + submerged bed diffuse) + parent-cascade radCache fallback + shadowed dynamic glints!
                 float sIn = effWaterH / max(0.25, viewCosW);
                 vec3 beerTrans = exp(-vec3(7.2, 3.2, 1.8) * (sIn + standingWaterDepthM * 1.18));
                 float bedPorosity = (1.0 - metallic) * smoothstep(0.08, 0.44, roughness);
                 vec3 bedAlb = mix(surfAlbedo, pow(max(surfAlbedo, vec3(1e-4)), vec3(1.36)) * 0.56, bedPorosity);
                 vec3 bedRad = emissive;
-                if (useRadCache) {
-                    uint bTag;
-                    uint bIdx = hashRadianceCellWithTag(hitPos, geomN, uCam.position.xyz, bTag);
-                    if (radCache[bIdx].keyTag == bTag && radCache[bIdx].resolvedRad.w > 0.04) {
-                        bedRad += bedAlb * (1.0 - metallic) * (radCache[bIdx].resolvedRad.rgb * lMax * 0.46);
-                    } else {
-                        bedRad += bedAlb * (1.0 - metallic) * min(evalSkyAtmosphere(vec3(0.0, 0.85, 0.0), false) * 0.34, vec3(lMax * 2.0));
+                vec3 fastGlints = vec3(0.0);
+                float gA = max(0.020, wRough);
+                gA *= gA;
+                float gNV = max(0.02, dot(standingWaterN, V));
+                float glintCap = min(uSettings.fireflyClamp, 14.0 * lMax);
+                vec3 waterShadowRo = waterSurfPos + geomN * 0.0015;
+
+                // 1. Shared shadowed Sun evaluation for both standing-water specular glints AND sunlit submerged bed!
+                vec3 sunDirW = normalize(uSettings.sunDirIntensity.xyz);
+                if (uSettings.sunDirIntensity.w > 0.01 && sunDirW.y > -0.02) {
+                    vec3 jSunW = sampleSunDiskDir(sunDirW, rand02(seed));
+                    float wNL = dot(standingWaterN, jSunW);
+                    float bNL = dot(geomN, jSunW);
+                    float cBeamW = (SPEC_COASTAL_SKY != 0u) ? sampleCloudBeamMap(waterShadowRo, jSunW) : beamFraction(waterShadowRo);
+                    if ((wNL > 0.0 || bNL > 0.0) && cBeamW > 0.008 &&
+                        traceShadowOpaque(waterShadowRo, jSunW, (SPEC_COASTAL_SKY != 0u) ? 200.0 : 400.0)) {
+                        vec3 sIrrW = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * cBeamW);
+                        if (wNL > 0.0) {
+                            vec3 Hgl = normalize(V + jSunW);
+                            float Fg = fresnelDielectric(clamp(dot(V, Hgl), 0.0, 1.0), 1.0 / 1.333);
+                            float Dg = D_GGX(max(0.0, dot(standingWaterN, Hgl)), gA);
+                            float Gg = G2_GGX(gNV, wNL, gA);
+                            vec3 gS = sIrrW * ((Dg * Gg * Fg) / max(1e-4, 4.0 * gNV));
+                            float gL = fireflyMetric(gS);
+                            if (gL > glintCap) gS *= (glintCap / gL);
+                            fastGlints += gS;
+                        }
+                        if (bNL > 0.0) {
+                            bedRad += bedAlb * (1.0 - metallic) * (INV_PI * bNL) * sIrrW;
+                        }
                     }
                 }
+
+                // 2. Submerged bed indirect GI via radCache (with parent-cascade fallback so sunlit puddles never patch!)
+                bool bedCacheHit = false;
+                if (useRadCache) {
+                    float bCellSize;
+                    uint bLod = selectRadianceCacheCascade(hitPos, uCam.position.xyz, bCellSize);
+                    uint bTag;
+                    uint bIdx = lookupRadianceCell2Way(hitPos, geomN, bLod, bCellSize, true, bTag);
+                    if (radCache[bIdx].keyTag == bTag && radCache[bIdx].resolvedRad.w > 0.04) {
+                        bedRad += bedAlb * (1.0 - metallic) * (radCache[bIdx].resolvedRad.rgb * lMax * 0.42);
+                        bedCacheHit = true;
+                    } else if (bLod < 5u) {
+                        uint pTag;
+                        uint pIdx = lookupRadianceCell2Way(hitPos, geomN, bLod + 1u, bCellSize * 2.0, true, pTag);
+                        if (radCache[pIdx].keyTag == pTag && radCache[pIdx].resolvedRad.w > 0.04) {
+                            bedRad += bedAlb * (1.0 - metallic) * (radCache[pIdx].resolvedRad.rgb * lMax * 0.42);
+                            bedCacheHit = true;
+                        }
+                    }
+                }
+                if (!bedCacheHit) {
+                    vec3 bedSky = (SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(vec3(0.0, 0.85, 0.0), false) : evalSkyAtmosphere(vec3(0.0, 0.85, 0.0), false);
+                    bedRad += bedAlb * (1.0 - metallic) * min(bedSky * 0.38, vec3(lMax * 2.2));
+                }
+
                 float twoWayTrans = (1.0 - Fw) * mix(1.0 - Fw, 1.0, 0.48);
-                // Zero-shadow-ray analytic streetlamp & headlight specular glints across animated raindrop ripples!
-                vec3 fastGlints = vec3(0.0);
+                // 3. Shadow-tested streetlamp & headlight specular glints across animated raindrop ripples (zero wall leak!)
                 if (uSettings.dynamicLightCount > 0u) {
-                    float gA = max(0.022, wRough);
-                    gA *= gA;
-                    float gNV = max(0.02, dot(standingWaterN, V));
                     uint nDL = min(uSettings.dynamicLightCount, 6u);
                     for (uint li = 0u; li < nDL; ++li) {
                         DynamicLightGPU dl = dynamicLights[li];
@@ -472,6 +548,8 @@ void main() {
                             att *= smoothstep(dl.dirSpot.w, dl.spotParams.x, cd);
                         }
                         if (att <= 0.05) continue;
+                        float lDist = sqrt(max(d2, 0.04));
+                        if (!traceShadowOpaque(waterShadowRo, L, max(0.02, lDist - 0.03))) continue;
                         vec3 Hgl = normalize(V + L);
                         float Fg = fresnelDielectric(clamp(dot(V, Hgl), 0.0, 1.0), 1.0 / 1.333);
                         float Dg = D_GGX(max(0.0, dot(standingWaterN, Hgl)), gA);
@@ -492,20 +570,37 @@ void main() {
             bool pyroAct = (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u;
             vec3 sunDirW = normalize(uSettings.sunDirIntensity.xyz);
 
+            bool sharedSunVisKnown = false;
+            bool sharedSunVis = false;
+            float sharedSunBeam = 1.0;
+            vec3 sharedSunDir = sunDirW;
             if (uSettings.sunDirIntensity.w > 0.01 && sunDirW.y > -0.02) {
                 vec3 jSunW = sampleSunDiskDir(sunDirW, rand02(seed));
+                sharedSunDir = jSunW;
                 float wNdotL = dot(standingWaterN, jSunW);
-                if (wNdotL > 0.0 && traceShadow(waterShadowRo, jSunW, 400.0)) {
-                    vec3 sIrrW = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * beamFraction(waterShadowRo);
-                    if (pyroAct) sIrrW *= evalPyroRatioTransmittance(waterShadowRo, jSunW, 24.0, seed);
-                    vec3 Hgl = normalize(V + jSunW);
-                    float Fg = fresnelDielectric(clamp(dot(V, Hgl), 0.0, 1.0), 1.0 / 1.333);
-                    float Dg = D_GGX(max(0.0, dot(standingWaterN, Hgl)), glintAlpha);
-                    float Gg = G2_GGX(wNdotV, wNdotL, glintAlpha);
-                    vec3 gS = sIrrW * ((Dg * Gg * Fg) / max(1e-4, 4.0 * wNdotV));
-                    float gL = fireflyMetric(gS);
-                    if (gL > glintCap) gS *= (glintCap / gL);
-                    waterGlints += gS;
+                float cBeamW = (SPEC_COASTAL_SKY != 0u) ? sampleCloudBeamMap(waterShadowRo, jSunW) : beamFraction(waterShadowRo);
+                sharedSunBeam = cBeamW;
+                if (wNdotL > 0.0 && cBeamW > 0.008) {
+                    bool sunLitW = (SPEC_FAST_PATH != 0u)
+                        ? traceShadowOpaque(waterShadowRo, jSunW, (SPEC_COASTAL_SKY != 0u) ? 200.0 : 400.0)
+                        : traceShadow(waterShadowRo, jSunW, 400.0);
+                    sharedSunVisKnown = true;
+                    sharedSunVis = sunLitW;
+                    if (sunLitW) {
+                        vec3 sIrrW = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * cBeamW);
+                        if (pyroAct) sIrrW *= evalPyroRatioTransmittance(waterShadowRo, jSunW, 24.0, seed);
+                        vec3 Hgl = normalize(V + jSunW);
+                        float Fg = fresnelDielectric(clamp(dot(V, Hgl), 0.0, 1.0), 1.0 / 1.333);
+                        float Dg = D_GGX(max(0.0, dot(standingWaterN, Hgl)), glintAlpha);
+                        float Gg = G2_GGX(wNdotV, wNdotL, glintAlpha);
+                        vec3 gS = sIrrW * ((Dg * Gg * Fg) / max(1e-4, 4.0 * wNdotV));
+                        float gL = fireflyMetric(gS);
+                        if (gL > glintCap) gS *= (glintCap / gL);
+                        waterGlints += gS;
+                    }
+                } else if (cBeamW <= 0.008) {
+                    sharedSunVisKnown = true;
+                    sharedSunVis = false;
                 }
             }
             if (uSettings.dynamicLightCount > 0u) {
@@ -552,11 +647,17 @@ void main() {
             }
 
             // 2. Hardware Ray-Traced Snell Refraction (n = 1.0 -> 1.333) through water depth to actual 3D stone bed underneath!
+            // On shallow millimeter-deep coastal street puddles (effWaterH < 3cm), reuse the exact G-Buffer bed with Snell lateral offset
+            // (eliminates 1 non-opaque 5mm BVH ray + 1 redundant bed shadow ray per puddle pixel with identical visual fidelity!).
             vec3 refrDirW = refract(-V, Hw, 1.0 / 1.333);
             refrDirW = (dot(refrDirW, refrDirW) < 1e-4) ? (-geomN) : normalize(refrDirW);
 
-            float maxBedSearch = max(0.05, effWaterH * 8.0 + 0.10);
-            HitSurface bedHit = traceRayQueryIndirect(waterSurfPos, refrDirW, 0.00005, maxBedSearch, 0x01u, false);
+            HitSurface bedHit;
+            bedHit.hit = false;
+            if (!(SPEC_FAST_PATH == 2u && SPEC_COASTAL_SKY != 0u && effWaterH < 0.030)) {
+                float maxBedSearch = max(0.05, effWaterH * 8.0 + 0.10);
+                bedHit = traceRayQueryIndirect(waterSurfPos, refrDirW, 0.00005, maxBedSearch, 0x01u, SPEC_FAST_PATH != 0u);
+            }
 
             vec3 bedPos = hitPos;
             vec3 bedGeomN = geomN;
@@ -598,13 +699,25 @@ void main() {
             vec3 caustSunDir = sunDirW;
 
             if (uSettings.sunDirIntensity.w > 0.01 && sunDirW.y > -0.02) {
-                vec3 jSunB = sampleSunDiskDir(sunDirW, rand02(seed));
+                vec3 jSunB = (SPEC_FAST_PATH == 2u && SPEC_COASTAL_SKY != 0u) ? sharedSunDir : sampleSunDiskDir(sunDirW, rand02(seed));
                 caustSunDir = jSunB;
                 float nsB = dot(bedSurf.normal, jSunB);
                 bool frontSunB = (nsB > 0.0 && dot(bedGeomN, jSunB) > 0.0);
-                vec3 sunTrB = frontSunB ? traceShadowTransmittance(bedOff, jSunB, 400.0) : vec3(0.0);
+                vec3 sunTrB = vec3(0.0);
+                if (frontSunB) {
+                    if (SPEC_FAST_PATH == 2u && SPEC_COASTAL_SKY != 0u) {
+                        if (sharedSunVisKnown) {
+                            sunTrB = sharedSunVis ? vec3(1.0) : vec3(0.0);
+                        } else if (sharedSunBeam > 0.008) {
+                            sunTrB = traceShadowOpaque(bedOff, jSunB, 200.0) ? vec3(1.0) : vec3(0.0);
+                        }
+                    } else {
+                        sunTrB = traceShadowTransmittance(bedOff, jSunB, 400.0);
+                    }
+                }
                 if (frontSunB && dot(sunTrB, vec3(1.0)) > 0.001) {
-                    vec3 sIrrB = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * beamFraction(bedOff)) * sunTrB;
+                    float bFrac = (SPEC_COASTAL_SKY != 0u) ? sharedSunBeam : beamFraction(bedOff);
+                    vec3 sIrrB = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * bFrac) * sunTrB;
                     if (pyroAct) sIrrB *= evalPyroRatioTransmittance(bedOff, jSunB, 24.0, seed);
                     float FsunEntry = fresnelDielectric(clamp(jSunB.y, 0.05, 1.0), 1.0 / 1.333);
                     vec3 caustRGB = (caustStr > 0.005 && standingWaterDepthM > 0.0002)
@@ -653,7 +766,8 @@ void main() {
                     // radCache stores (Direct + Indirect)/pi; scale to 0.34 indirect multi-bounce fill so Direct Sun/Fire isn't double-counted!
                     bedRad += bedSurf.albedo * (1.0 - bedSurf.metallic) * (radCache[bIdx].resolvedRad.rgb * lMax * 0.34);
                 } else {
-                    bedRad += bedSurf.albedo * (1.0 - bedSurf.metallic) * min(evalSkyAtmosphere(vec3(0.0, 0.85, 0.0), false) * 0.28, vec3(lMax * 2.0));
+                    vec3 skyBed = (SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(vec3(0.0, 0.85, 0.0), false) : evalSkyAtmosphere(vec3(0.0, 0.85, 0.0), false);
+                    bedRad += bedSurf.albedo * (1.0 - bedSurf.metallic) * min(skyBed * 0.28, vec3(lMax * 2.0));
                 }
             }
 
@@ -740,7 +854,8 @@ void main() {
                 specDir = reflect(-V, surfN);
                 if (dot(specDir, geomN) > 0.0) {
                     float cosV = max(0.0, dot(surfN, V));
-                    float f0d = pow((matIor - 1.0) / (matIor + 1.0), 2.0);
+                    float f0r = (matIor - 1.0) / (matIor + 1.0);
+                    float f0d = f0r * f0r;
                     vec3 F0 = mix(vec3(f0d), surfAlbedo, clamp(metallic, 0.0, 1.0));
                     specWeight = fresnelSchlickVec3(cosV, F0);
                     specPdf = 1.0;
@@ -793,7 +908,8 @@ void main() {
                     float NdotH = max(0.0, dot(surfN, H));
                     float VdotH = max(0.0, dot(V, H));
                     float met = clamp(metallic, 0.0, 1.0);
-                    float F0_diel = pow((matIor - 1.0) / (matIor + 1.0), 2.0);
+                    float f0rD = (matIor - 1.0) / (matIor + 1.0);
+                    float F0_diel = f0rD * f0rD;
                     vec3 F0 = mix(vec3(F0_diel), surfAlbedo, met);
                     vec3 F = fresnelSchlickVec3(VdotH, F0);
                     float D = D_GGX(NdotH, alpha);

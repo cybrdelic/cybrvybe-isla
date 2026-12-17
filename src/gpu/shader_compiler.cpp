@@ -6,11 +6,14 @@
 #include <SPIRV/GlslangToSpv.h>
 
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -28,30 +31,45 @@ static u64 fnv1a64(u64 h, const void* data, std::size_t len) {
     return h;
 }
 
-static void hashShaderRecursive(const std::filesystem::path& file, const std::filesystem::path& root,
-                                std::unordered_set<std::string>& visited, u64& hash) {
-    std::error_code ec;
-    std::filesystem::path canon = std::filesystem::weakly_canonical(file, ec);
-    std::string key = canon.string();
-    if (!visited.insert(key).second) return;
+struct CachedShaderSource {
+    std::string canon;
+    std::string relativeName;
+    std::string content;
+    std::vector<std::string> includes;
+    std::chrono::steady_clock::time_point fetchedAt{};
+};
+
+static std::mutex g_shaderSourceCacheMutex;
+static std::unordered_map<std::string, std::shared_ptr<const CachedShaderSource>> g_shaderSourceCache;
+
+static std::shared_ptr<const CachedShaderSource> loadCachedShaderSource(
+    const std::filesystem::path& file, const std::filesystem::path& root) {
+    const std::string lookupKey = file.lexically_normal().string();
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(g_shaderSourceCacheMutex);
+        auto it = g_shaderSourceCache.find(lookupKey);
+        if (it != g_shaderSourceCache.end() &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second->fetchedAt).count() < 500) {
+            return it->second;
+        }
+    }
 
     std::ifstream ifs(file, std::ios::binary);
-    if (!ifs) return;
+    if (!ifs) return nullptr;
     std::ostringstream ss;
     ss << ifs.rdbuf();
-    std::string content = ss.str();
 
-    // Identity depends on the logical include tree, never the private
-    // session path. Keep canonical paths only for recursive cycle detection.
-    const auto relative=std::filesystem::relative(canon,root,ec);
-    const auto name=ec ? key : relative.generic_string();
-    const u64 nameBytes=name.size(), sourceBytes=content.size();
-    hash=fnv1a64(hash,&nameBytes,sizeof nameBytes);
-    hash=fnv1a64(hash,name.data(),name.size());
-    hash=fnv1a64(hash,&sourceBytes,sizeof sourceBytes);
-    hash = fnv1a64(hash, content.data(), content.size());
+    auto entry = std::make_shared<CachedShaderSource>();
+    entry->content = ss.str();
+    std::error_code ec;
+    std::filesystem::path canon = std::filesystem::weakly_canonical(file, ec);
+    entry->canon = ec ? lookupKey : canon.string();
+    const auto relative = std::filesystem::relative(canon, root, ec);
+    entry->relativeName = ec ? entry->canon : relative.generic_string();
+    entry->fetchedAt = now;
 
-    std::istringstream lines(content);
+    std::istringstream lines(entry->content);
     std::string line;
     while (std::getline(lines, line)) {
         std::size_t pos = line.find("#include");
@@ -60,9 +78,32 @@ static void hashShaderRecursive(const std::filesystem::path& file, const std::fi
         if (q0 == std::string::npos) continue;
         std::size_t q1 = line.find('"', q0 + 1);
         if (q1 == std::string::npos || q1 <= q0 + 1) continue;
-        std::string incName = line.substr(q0 + 1, q1 - q0 - 1);
+        entry->includes.push_back(line.substr(q0 + 1, q1 - q0 - 1));
+    }
+
+    std::lock_guard<std::mutex> lk(g_shaderSourceCacheMutex);
+    g_shaderSourceCache[lookupKey] = entry;
+    return entry;
+}
+
+static void hashShaderRecursive(const std::filesystem::path& file, const std::filesystem::path& root,
+                                std::unordered_set<std::string>& visited, u64& hash) {
+    auto entry = loadCachedShaderSource(file, root);
+    if (!entry) return;
+    if (!visited.insert(entry->canon).second) return;
+
+    // Identity depends on the logical include tree, never the private
+    // session path. Keep canonical paths only for recursive cycle detection.
+    const u64 nameBytes = entry->relativeName.size(), sourceBytes = entry->content.size();
+    hash = fnv1a64(hash, &nameBytes, sizeof nameBytes);
+    hash = fnv1a64(hash, entry->relativeName.data(), entry->relativeName.size());
+    hash = fnv1a64(hash, &sourceBytes, sizeof sourceBytes);
+    hash = fnv1a64(hash, entry->content.data(), entry->content.size());
+
+    for (const auto& incName : entry->includes) {
         std::filesystem::path incPath = file.parent_path() / incName;
-        if (!std::filesystem::exists(incPath)) incPath = root / incName;
+        auto incEntry = loadCachedShaderSource(incPath, root);
+        if (!incEntry) incPath = root / incName;
         hashShaderRecursive(incPath, root, visited, hash);
     }
 }
@@ -78,16 +119,15 @@ public:
             if (incP.has_parent_path()) dir = m_root / incP.parent_path();
         }
         std::filesystem::path full = dir / headerName;
-        if (!std::filesystem::exists(full)) {
+        auto entry = loadCachedShaderSource(full, m_root);
+        if (!entry) {
             full = m_root / headerName;
+            entry = loadCachedShaderSource(full, m_root);
         }
-        std::ifstream ifs(full, std::ios::binary);
-        if (!ifs) return nullptr;
+        if (!entry) return nullptr;
 
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        auto* content = new std::string(ss.str());
-        return new IncludeResult(full.lexically_relative(m_root).generic_string(), content->data(), content->size(), content);
+        auto* holder = new std::shared_ptr<const CachedShaderSource>(std::move(entry));
+        return new IncludeResult(full.lexically_relative(m_root).generic_string(), (*holder)->content.data(), (*holder)->content.size(), holder);
     }
 
     IncludeResult* includeSystem(const char* headerName, const char* includerName, size_t depth) override {
@@ -96,7 +136,7 @@ public:
 
     void releaseInclude(IncludeResult* result) override {
         if (result) {
-            delete static_cast<std::string*>(result->userData);
+            delete static_cast<std::shared_ptr<const CachedShaderSource>*>(result->userData);
             delete result;
         }
     }
@@ -176,14 +216,12 @@ u64 ShaderCompiler::computeShaderHash(const std::string& filename, VkShaderStage
 bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFlagBits stage, std::vector<u32>& outSpirv, std::string& outError, bool enableNvSer) const {
     const EShLanguage lang = toGlslangStage(stage);
     std::filesystem::path fullPath = m_shaderDir / filename;
-    std::ifstream ifs(fullPath, std::ios::binary);
-    if (!ifs) {
+    auto entry = loadCachedShaderSource(fullPath, m_shaderDir);
+    if (!entry) {
         outError = "Cannot open shader file: " + fullPath.string();
         return false;
     }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    std::string source = ss.str();
+    const std::string& source = entry->content;
 
     // Content-addressed disk SPIR-V cache (tracks main shader + all recursive #include headers + stage + SER macro)
     const u64 contentHash = computeShaderHash(filename, stage, enableNvSer);
@@ -192,7 +230,7 @@ bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFl
     std::filesystem::path cacheDir = m_shaderDir / ".cache";
     // SER and ordinary ray generation modules coexist. Compiling one
     // variant used to evict the other in the same self-test.
-    const std::string prefix=filename+(enableNvSer && stage==VK_SHADER_STAGE_RAYGEN_BIT_KHR ? ".ser." : ".base.");
+    const std::string prefix = filename + (enableNvSer && stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR ? ".ser." : ".base.");
     const std::string cacheFile = prefix + hexHash.str() + ".spv";
     std::filesystem::path cachePath = cacheDir / cacheFile;
 
@@ -277,15 +315,14 @@ bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFl
             }
         }
         // Prune stale older .spv hashes for this shader so .cache/ stays clean
-
-        for (const auto& entry : std::filesystem::directory_iterator(cacheDir, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            std::string ename = entry.path().filename().string();
+        for (const auto& dirEntry : std::filesystem::directory_iterator(cacheDir, ec)) {
+            if (!dirEntry.is_regular_file(ec)) continue;
+            std::string ename = dirEntry.path().filename().string();
             if (ename.size() > prefix.size() + 4 &&
                 ename.compare(0, prefix.size(), prefix) == 0 &&
                 ename.compare(ename.size() - 4, 4, ".spv") == 0 &&
-                entry.path() != cachePath) {
-                std::filesystem::remove(entry.path(), ec);
+                dirEntry.path() != cachePath) {
+                std::filesystem::remove(dirEntry.path(), ec);
             }
         }
     }

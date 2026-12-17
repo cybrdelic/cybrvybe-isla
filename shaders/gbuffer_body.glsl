@@ -74,9 +74,9 @@ void main() {
     bool didOpticReticle = false;
     vec3 rayOrigin = ro;
     vec3 rayDir = rd;
+    if (hit.hit && uCam.opticOriginType.w > 0.5) {
     for (int optBounce = 0; optBounce < 10 && hit.hit; ++optBounce) {
-        MaterialGPU optMat = materials[hit.materialId];
-        uint optTag = (optMat.gltfAuthored >> 8u) & 0xFFu;
+        uint optTag = (materials[hit.materialId].gltfAuthored >> 8u) & 0xFFu;
         if (optTag != 24u && optTag != 25u && optTag != 26u) break;
 
         passedThroughOptic = true;
@@ -88,7 +88,10 @@ void main() {
             // Physical magnesium-fluoride / broadband AR multi-coating Fresnel reflection (emerald-violet sheen at grazing angles!)
             float fres = 0.014 + 0.30 * pow(1.0 - ndotv, 4.5);
             vec3 reflDir = reflect(rayDir, optN);
-            vec3 skyRefl = evalCameraSky(reflDir);
+            // Lightweight sky reflection avoids inlining the 72-step volumetric cloud marcher into gbuffer.rgen!
+            vec3 skyRefl = (uSettings.envMapParams.z < 0.0)
+                ? coastalSky(reflDir, normalize(uSettings.sunDirIntensity.xyz))
+                : evalSkyAtmosphere(reflDir, false);
             if (!isFiniteVec3(skyRefl)) skyRefl = vec3(0.0);
             vec3 arCoatTint = mix(vec3(0.28, 0.88, 0.56), vec3(0.68, 0.42, 0.92), pow(1.0 - ndotv, 2.2));
             opticAddEmis += opticTrans * skyRefl * arCoatTint * fres * 0.58;
@@ -180,6 +183,7 @@ void main() {
         // Advance primary ray straight through the optical glass element!
         rayOrigin = hit.pos + rayDir * 0.0005;
         tracePrimaryRayQueryWithGrad(rayOrigin, rayDir, uv, 0.00025, 14000.0, 0x08u, false, hit, hitDUVdx, hitDUVdy, hitHasGrad);
+    }
     }
 
     if (!hit.hit) {

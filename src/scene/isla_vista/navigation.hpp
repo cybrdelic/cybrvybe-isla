@@ -1,5 +1,6 @@
 #pragma once
 #ifdef _WIN32
+#include "core/engine_config.hpp"
 #include "scene/isla_vista/handoff.hpp"
 #include <atomic>
 #include <thread>
@@ -341,7 +342,7 @@ public:
         std::error_code ec;
         auto file=project()/"build-fast"/"isla-navigation.bin";
         if(!fs::is_regular_file(file,ec)||w<128||h<100||cam.mode!=CameraMode::Orbit||
-            glm::distance(cam.position,glm::vec3(90,2,20))>50.f||std::getenv("CYBRVYBE_DISABLE_NAVIGATION"))
+            glm::distance(cam.position,glm::vec3(90,2,20))>50.f||aether::envCStr("CYBRVYBE_DISABLE_NAVIGATION"))
             return false;
         camera=cam;width=w;height=h;placement.left=x;placement.top=y;
         try {worker=std::thread(&View::run,this,file,Clock::now(),visible);}

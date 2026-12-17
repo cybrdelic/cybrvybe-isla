@@ -5155,6 +5155,22 @@ const BodyPoseSnapshot& NativeMotionBackend::latestPose() const {
 }
 const Telemetry& NativeMotionBackend::telemetry() const { return m_impl->telemetry; }
 TerrainSample NativeMotionBackend::queryWorldTerrain(const StaticRaycastFn& raycast) const { return m_impl->queryWorldTerrain(raycast); }
+bool NativeMotionBackend::needsTerrainQuery(float dt, const MotionCommand& cmd, bool hasLiveRaycast) const {
+    if (!m_impl->running) return false;
+    const float safeDt = std::clamp(dt, 0.f, 0.1f);
+    if (m_impl->accumDt + safeDt < 0.02f) return false;
+    if (!cmd.useZeroRootPolicy && m_impl->v7.isReady() && hasLiveRaycast && m_impl->lastUsedV7 && !m_impl->v7.isRagdoll()) {
+        return false;
+    }
+    return true;
+}
+TerrainSample NativeMotionBackend::defaultTerrainSample() const {
+    TerrainSample ts{};
+    ts.groundY = ts.leftFootY = ts.rightFootY = ts.aheadNearY = ts.aheadFarY = ts.backY = m_impl->lastFloorY;
+    ts.floorNormal = glm::vec3(0.0f, 1.0f, 0.0f);
+    ts.wallCount = 0;
+    return ts;
+}
 double NativeMotionBackend::lastStepMs() const { return m_impl->lastStepMsVal; }
 double NativeMotionBackend::lastExtFzN() const { return m_impl->lastExtFz; }
 int NativeMotionBackend::mujocoVersion() const { return m_impl->mj ? m_impl->mj->ver : 0; }

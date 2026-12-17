@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/engine_config.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -99,7 +100,7 @@ private:
         if (m_running.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(m_initMutex);
         if (m_running.load(std::memory_order_relaxed) || m_disabled.load(std::memory_order_relaxed)) return;
-        if (std::getenv("CYBRVYBE_LIVE_CHECK") || std::getenv("CYBRVYBE_AGENT_SESSION") || std::getenv("AETHER_MUTE_AUDIO")) {
+        if (aether::envCStr("CYBRVYBE_LIVE_CHECK") || aether::envCStr("CYBRVYBE_AGENT_SESSION") || aether::envCStr("AETHER_MUTE_AUDIO")) {
             m_disabled.store(true, std::memory_order_relaxed);
             return;
         }

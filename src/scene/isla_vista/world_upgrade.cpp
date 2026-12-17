@@ -1,5 +1,7 @@
+#include "core/engine_config.hpp"
 #include "scene/isla_vista/world_upgrade.hpp"
 #include "scene/isla_vista/surface_finish.hpp"
+#include "gameplay/del_playa_route.hpp"
 
 #include "core/job_system.hpp"
 #include "core/log.hpp"
@@ -369,9 +371,10 @@ UpgradeMaterials createUpgradeMaterials(Scene& scene, const PbrLibrary& lib) {
     UpgradeMaterials u{};
     // Floor diffuse/satin roughness >= 0.39 to preserve 105 FPS (zero extra mirror spec RT rays on large matte/satin surfaces!)
     u.roofGravel     = makeFastMat(scene, "IV2_RoofGravel",     {0.58f, 0.57f, 0.55f}, 0.90f, 0.0f, 21u, &lib.roofGravel, 1.75f);
-    u.roofCedar      = makeFastMat(scene, "IV2_RoofCedar",      {0.56f, 0.40f, 0.27f}, 0.84f, 0.0f,  9u, &lib.cedar,      1.75f);
-    u.roofCedarSilv  = makeFastMat(scene, "IV2_RoofCedarSilv",  {0.48f, 0.45f, 0.41f}, 0.88f, 0.0f,  9u, &lib.cedar,      1.80f);
-    u.roofCedarDark  = makeFastMat(scene, "IV2_RoofCedarDark",  {0.34f, 0.23f, 0.16f}, 0.86f, 0.0f,  9u, &lib.cedar,      1.80f);
+    // Use pure wood-grain oak_plank_2k on individual 3D hand-split cedar shakes (eliminates double-printed shingle texture clash & Minecraft checkerboard!)
+    u.roofCedar      = makeFastMat(scene, "IV2_RoofCedar",      {0.46f, 0.34f, 0.24f}, 0.85f, 0.0f,  9u, &lib.oak,        1.55f);
+    u.roofCedarSilv  = makeFastMat(scene, "IV2_RoofCedarSilv",  {0.42f, 0.34f, 0.26f}, 0.88f, 0.0f,  9u, &lib.oak,        1.60f);
+    u.roofCedarDark  = makeFastMat(scene, "IV2_RoofCedarDark",  {0.36f, 0.27f, 0.19f}, 0.86f, 0.0f,  9u, &lib.oak,        1.60f);
     u.parapetStucco  = makeFastMat(scene, "IV2_ParapetStucco",  {0.79f, 0.71f, 0.61f}, 0.86f, 0.0f,  2u, &lib.stucco,     1.55f);
     u.parapetCoping  = makeFastMat(scene, "IV2_ParapetCoping",  {0.62f, 0.61f, 0.59f}, 0.68f, 0.0f,  1u, &lib.stucco,     1.45f);
     u.galvMetal      = makeFastMat(scene, "IV2_GalvMetal",      {0.58f, 0.60f, 0.62f}, 0.42f, 0.78f, 15u, nullptr,       1.20f);
@@ -664,20 +667,38 @@ struct ArchBatch {
                     while(i!=parent[i]){parent[i]=parent[parent[i]];i=parent[i];}
                     return i;
                 };
-                std::map<std::array<int,3>,u32> weld;
+                struct I3Hash {
+                    std::size_t operator()(const std::array<int, 3>& k) const noexcept {
+                        std::size_t h = static_cast<u32>(k[0]) * 73856093u;
+                        h ^= static_cast<u32>(k[1]) * 19349663u;
+                        h ^= static_cast<u32>(k[2]) * 83492791u;
+                        return h;
+                    }
+                };
+                std::unordered_map<std::array<int,3>,u32,I3Hash> weld;
+                weld.reserve(b.indices.size());
                 for(u32 k=0;k<b.indices.size();++k){
                     const auto v=glm::ivec3(glm::round(b.verts[b.indices[k]].position*2000.f));
                     auto [it,added]=weld.emplace(std::array<int,3>{v.x,v.y,v.z},k/3);
                     if(!added) parent[root(k/3)]=root(it->second);
                 }
-                std::map<u32,ArchBatch> members;
+                struct MemberRemap {
+                    ArchBatch batch;
+                    std::unordered_map<u32, u32> vmap;
+                };
+                std::map<u32,MemberRemap> members;
                 for(u32 k=0;k<b.indices.size();++k){
-                    auto& part=members[root(k/3)].mat(matId);
-                    part.indices.push_back(u32(part.verts.size()));
-                    part.verts.push_back(b.verts[b.indices[k]]);
+                    auto& mr = members[root(k/3)];
+                    auto& part = mr.batch.mat(matId);
+                    const u32 oldVi = b.indices[k];
+                    auto [vit, inserted] = mr.vmap.emplace(oldVi, static_cast<u32>(part.verts.size()));
+                    if (inserted) {
+                        part.verts.push_back(b.verts[oldVi]);
+                    }
+                    part.indices.push_back(vit->second);
                 }
-                for(auto& [id,part]:members)
-                    part.flushStatic(scene,prefix+"_member"+std::to_string(id),castShadows);
+                for(auto& [id,mr]:members)
+                    mr.batch.flushStatic(scene,prefix+"_member"+std::to_string(id),castShadows);
                 continue;
             }
             MeshData mesh{};
@@ -1248,6 +1269,9 @@ void cleanupGroundOverlapsAndSkirts(Scene& scene, const UpgradeMaterials& M) {
             std::size_t smoothedVerts = 0;
             for (const auto& [e, mid] : roadTargets) {
                 MeshData& mesh = meshes[mid];
+                const bool isAsphaltJoints = mesh.name.starts_with("G | Asphalt joints");
+                const bool isPreSmoothedOpt = !isAsphaltJoints && mesh.vertices.size() < 250000u;
+                if (isPreSmoothedOpt) continue; // block_opt.gltf already has a C2 Gaussian-smoothed watertight road heightfield!
                 const glm::mat4 world = reg.has<Transform>(e) ? reg.get<Transform>(e).matrix() : glm::mat4(1.0f);
                 const glm::mat4 invW  = glm::inverse(world);
                 const std::size_t nv = mesh.vertices.size();
@@ -1255,10 +1279,11 @@ void cleanupGroundOverlapsAndSkirts(Scene& scene, const UpgradeMaterials& M) {
                     auto& v = mesh.vertices[vi];
                     glm::vec3 wp = glm::vec3(world * glm::vec4(v.position, 1.0f));
                     const f32 cy = sampleCrown(wp.x, wp.z, wp.y);
-                    wp.y = glm::mix(wp.y, cy, 0.76f);
+                    // Seat Asphalt joints flush (+0.8 mm) on the smooth roadbed (eliminates both shadow ribs & floating black paper strips!)
+                    wp.y = isAsphaltJoints ? (cy + 0.0008f) : glm::mix(wp.y, cy, 0.94f);
                     v.position = glm::vec3(invW * glm::vec4(wp, 1.0f));
-                    // Damp steep crater normal tilt cleanly toward road normal + orthogonalize tangent!
-                    v.normal = glm::normalize(glm::vec3(v.normal.x * 0.24f, std::max(0.25f, v.normal.y), v.normal.z * 0.24f));
+                    // Damp steep crater normal tilt cleanly toward smooth road crown normal + orthogonalize tangent!
+                    v.normal = glm::normalize(glm::vec3(v.normal.x * 0.10f, std::max(0.65f, v.normal.y), v.normal.z * 0.10f));
                     const glm::vec3 t = glm::vec3(v.tangent) - v.normal * glm::dot(glm::vec3(v.tangent), v.normal);
                     if (glm::dot(t, t) > 1e-8f) v.tangent = glm::vec4(glm::normalize(t), v.tangent.w);
                 }, 4096);
@@ -1270,6 +1295,29 @@ void cleanupGroundOverlapsAndSkirts(Scene& scene, const UpgradeMaterials& M) {
             }
         }
     }
+    // Retract protruding west-wall venetian blind slats in Joinery / 6570 cleanly behind exterior window glazing (X >= 78.52)
+    for (Entity e : reg.view<MeshRenderer>()) {
+        const auto& mr = reg.get<MeshRenderer>(e);
+        if (!mr.visible || mr.meshId >= meshes.size()) continue;
+        MeshData& mesh = meshes[mr.meshId];
+        if (mesh.name != "Joinery / 6570") continue;
+        const std::string_view matNm = (mr.materialId < scene.materials().size())
+            ? std::string_view(scene.materials()[mr.materialId].name) : std::string_view{};
+        if (matNm.find("slat") == std::string_view::npos) continue;
+        const glm::mat4 world = reg.has<Transform>(e) ? reg.get<Transform>(e).matrix() : glm::mat4(1.0f);
+        const glm::mat4 invW  = glm::inverse(world);
+        bool moved = false;
+        for (auto& v : mesh.vertices) {
+            glm::vec3 wp = glm::vec3(world * glm::vec4(v.position, 1.0f));
+            if (wp.x < 78.52f && wp.z > 2.5f && wp.z < 9.0f && wp.y > 0.5f && wp.y < 2.4f) {
+                wp.x += 0.22f;
+                v.position = glm::vec3(invW * glm::vec4(wp, 1.0f));
+                moved = true;
+            }
+        }
+        if (moved) computeBounds(mesh);
+    }
+
     // Index projected pavement triangles, including long faces spanning many cells.
     struct RoadFace { glm::vec3 a,b,c; };
     std::unordered_map<int,std::vector<RoadFace>> road;
@@ -1410,6 +1458,22 @@ void cleanupGroundOverlapsAndSkirts(Scene& scene, const UpgradeMaterials& M) {
     }
     // Seal the black sidewalk-to-lawn gap wedge beside 6570 East & MarBorg bins (X[100.3..109.2], Z[20.5..27.6]) seamlessly in concrete!
     skirts.mat(M.foundationConc).addChamferedBox({100.25f, -0.85f, 20.50f}, {109.20f, -0.355f, 27.55f}, 0.012f, 0.45f, 0.72f, 0.92f);
+    // Watertight matte asphalt/soil sub-base directly below Del Playa roadway, gutters & sidewalks (Y=-0.56m):
+    // seals every surveyed concrete expansion joint & curb seam so bright sky-blue NEVER leaks from underneath!
+    const u32 subbaseMat = makeFastMat(scene, "DelPlayaSubbase", {0.032f, 0.031f, 0.030f}, 0.95f, 0.0f, 0u);
+    {
+        auto& sb = skirts.mat(subbaseMat);
+        constexpr float ySub = -0.565f;
+        constexpr float halfW = 11.5f;
+        for (int seg = 0; seg < 12; ++seg) {
+            const float x0 = -10.0f + float(seg) * 22.5f;
+            const float x1 = x0 + 22.5f;
+            const float zc0 = del_playa::center(x0);
+            const float zc1 = del_playa::center(x1);
+            sb.addQuad({x0, ySub, zc0 - halfW}, {x0, ySub, zc0 + halfW},
+                       {x1, ySub, zc1 + halfW}, {x1, ySub, zc1 - halfW}, 0.1f, 1.0f, 1.0f, 1.0f, 1.0f);
+        }
+    }
     skirts.flushStatic(scene, "IV2_Foundations");
     AETHER_INFO("IslaVistaUpgrade", "Pass A: Resolved coplanar overlaps on %zu ground meshes + sealed 14 lot foundation skirts & 6570 east sidewalk-lawn wedge", groundAdjustedMeshes);
 }
@@ -1489,12 +1553,12 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
     district.flushStatic(scene,"IV2_DistrictRoof");
 
     // --- 4. ARCHITECTURAL HARDWARE, GUTTERS, SCONCES & COASTAL STREET DETAILS ON 6570 ---
-    // Simpson galvanized post base shoes & upper beam saddle brackets on Veranda 0 & Veranda 1 posts!
-    for (f32 px : {78.42f, 82.95f, 87.52f}) {
-        addPostShoeAndBracket(roofs, M, px, -0.24f, 2.62f, 13.18f, 0.070f);
+    // Simpson galvanized post base shoes & upper beam saddle brackets on exact measured Veranda 0 & Veranda 1 posts!
+    for (glm::vec2 p : {glm::vec2{78.66f, 12.34f}, glm::vec2{82.41f, 13.17f}, glm::vec2{87.48f, 13.19f}}) {
+        addPostShoeAndBracket(roofs, M, p.x, -0.24f, 2.62f, p.y, 0.070f);
     }
-    for (f32 px : {91.22f, 95.88f, 100.62f}) {
-        addPostShoeAndBracket(roofs, M, px, -0.24f, 2.68f, 16.33f, 0.070f);
+    for (glm::vec2 p : {glm::vec2{91.42f, 15.49f}, glm::vec2{96.47f, 16.33f}, glm::vec2{100.54f, 16.35f}}) {
+        addPostShoeAndBracket(roofs, M, p.x, -0.24f, 2.68f, p.y, 0.070f);
     }
     // Continuous galvanized rain gutters & corrugated downspouts tucked neatly against Veranda corner columns
     addGutterAndDownspout(roofs, M, 78.30f, 87.74f, 2.86f, 13.26f, -0.26f, false);
@@ -1512,17 +1576,6 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
     // Coastal terracotta agave planters framing 6570's East patio doorway & breezeway gate
     addIndoorPottedPlant(roofs, M, {95.78f, -0.23f, 14.78f}, 1.15f);
     addIndoorPottedPlant(roofs, M, {90.42f, -0.24f, 13.78f}, 1.05f);
-    // Weathered oak-post & galvanized Del Playa mailbox cluster tucked neatly off the public sidewalk at the west lawn corner!
-    {
-        const f32 mx = 77.78f, mz = 20.55f, my = -0.31f;
-        roofs.mat(M.oakFurniture).addChamferedBox({mx - 0.055f, my, mz - 0.055f}, {mx + 0.055f, my + 1.08f, mz + 0.055f}, 0.010f, 1.0f, 0.72f, 0.96f);
-        roofs.mat(M.oakFurniture).addChamferedBox({mx - 0.34f, my + 1.04f, mz - 0.07f}, {mx + 0.34f, my + 1.11f, mz + 0.07f}, 0.010f, 1.0f);
-        for (f32 dx : {-0.18f, 0.18f}) {
-            roofs.mat(M.darkBronze).addChamferedBox({mx + dx - 0.105f, my + 1.11f, mz - 0.24f}, {mx + dx + 0.105f, my + 1.29f, mz + 0.24f}, 0.018f, 1.2f);
-            roofs.mat(M.galvMetal).addCylinder({mx + dx, my + 1.27f, mz - 0.235f}, {mx + dx, my + 1.27f, mz + 0.235f}, 0.098f, 0.098f, 12);
-            roofs.mat(M.pillowTerra).addChamferedBox({mx + dx + 0.108f, my + 1.18f, mz + 0.06f}, {mx + dx + 0.122f, my + 1.32f, mz + 0.11f}, 0.002f, 1.5f);
-        }
-    }
 
     roofs.flushStatic(scene, "IV2_RoofsAndHardware");
 
@@ -1541,7 +1594,6 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
             "T | Street crown 1",
             "T | Street crown 3",
             "T | Street crown 5",
-            "20 \xc2\xb7 Shore canopy / 7510",
         };
         for (const auto& pref : srcPrefixes) {
             TreeTemplate tpl{};
@@ -1581,6 +1633,12 @@ void sealAllRoofsAndAddArchDetails(Scene& scene, const UpgradeMaterials& M) {
             };
             std::vector<std::pair<MeshRenderer, Transform>> clones;
             for (const auto& inst : kWestGrove) {
+                bool insideRoof = false;
+                for (const auto& re : roofEnvelopes) {
+                    if (inst.x >= re.x0 - 1.2f && inst.x <= re.x1 + 1.2f &&
+                        inst.z >= re.z0 - 1.2f && inst.z <= re.z1 + 1.2f) { insideRoof = true; break; }
+                }
+                if (insideRoof) continue;
                 const auto& tpl = templates[static_cast<std::size_t>(inst.tplIdx) % templates.size()];
                 const glm::quat q = glm::angleAxis(glm::radians(inst.yawDeg), glm::vec3(0.0f, 1.0f, 0.0f));
                 const glm::vec3 dst(inst.x, inst.y, inst.z);
@@ -2082,11 +2140,8 @@ void build6570WalkInInteriors(Scene& scene, const UpgradeMaterials& M) {
         in.mat(M.drywall).addChamferedBox({98.43f, yF, z1 - 0.08f}, {x1, yC, z1}, 0.005f, 0.40f, 0.84f, 0.98f);
         in.mat(M.whiteTrim).addChamferedBox({93.24f, 3.98f, z1 - 0.14f}, {95.04f, 4.04f, z1 + 0.05f}, 0.008f, 1.0f);
 
-        // 2F Ceiling with Skylight Opening aligned over stairwell (X[91.83..93.62], Z[4.58..6.37])!
-        in.mat(M.ceilingPlaster).addChamferedBox({93.62f, yC, z0}, {x1, yC + 0.06f, z1}, 0.004f, 0.4f);
-        in.mat(M.ceilingPlaster).addChamferedBox({x0, yC, z0}, {93.62f, yC + 0.06f, 4.58f}, 0.004f, 0.4f);
-        in.mat(M.ceilingPlaster).addChamferedBox({x0, yC, 6.37f}, {93.62f, yC + 0.06f, z1}, 0.004f, 0.4f);
-        in.mat(M.ceilingPlaster).addChamferedBox({x0, yC, 4.58f}, {91.83f, yC + 0.06f, 6.37f}, 0.004f, 0.4f);
+        // Solid watertight 2F plaster ceiling (seals attic void above East stairwell cleanly!)
+        in.mat(M.ceilingPlaster).addChamferedBox({x0, yC, z0}, {x1, yC + 0.06f, z1}, 0.004f, 0.4f);
 
         // Protective oak & iron Stairwell Guardrail around open stairwell void (X=93.25, Z[3.20..8.15] + end Z=8.15)!
         in.mat(M.oakFurniture).addChamferedBox({93.22f, yF + 0.96f, 3.20f}, {93.32f, yF + 1.02f, 8.20f}, 0.008f, 1.0f);
@@ -2374,11 +2429,8 @@ void build6570WalkInInteriors(Scene& scene, const UpgradeMaterials& M) {
         in.mat(M.drywall).addChamferedBox({83.34f, y2F, z1 - 0.10f}, {85.18f, 3.96f, z1}, 0.005f, 0.40f);
         in.mat(M.drywall).addChamferedBox({83.34f, 5.28f, z1 - 0.10f}, {85.18f, y2C, z1}, 0.005f, 0.40f);
         in.mat(M.drywall).addChamferedBox({85.18f, y2F, z1 - 0.10f}, {x1, y2C, z1}, 0.005f, 0.40f);
-        // 2F Ceiling with skylight shaft cutout (X[84.18..86.12], Z[5.18..6.82])
-        in.mat(M.ceilingPlaster).addChamferedBox({x0, y2C, z0}, {84.18f, y2C + 0.06f, z1}, 0.004f, 0.4f);
-        in.mat(M.ceilingPlaster).addChamferedBox({84.18f, y2C, z0}, {x1, y2C + 0.06f, 5.18f}, 0.004f, 0.4f);
-        in.mat(M.ceilingPlaster).addChamferedBox({84.18f, y2C, 6.82f}, {x1, y2C + 0.06f, z1}, 0.004f, 0.4f);
-        in.mat(M.ceilingPlaster).addChamferedBox({86.12f, y2C, 5.18f}, {x1, y2C + 0.06f, 6.82f}, 0.004f, 0.4f);
+        // Solid watertight 2F plaster ceiling (seals attic void above West stairwell cleanly!)
+        in.mat(M.ceilingPlaster).addChamferedBox({x0, y2C, z0}, {x1, y2C + 0.06f, z1}, 0.004f, 0.4f);
         // Protective stairwell guardrail along X=85.25 + end rail balusters at Z=7.87
         in.mat(M.oakFurniture).addChamferedBox({85.20f, y2F + 0.96f, 3.00f}, {85.30f, y2F + 1.02f, 7.90f}, 0.008f, 1.0f);
         in.mat(M.oakFurniture).addChamferedBox({85.20f, y2F + 0.96f, 7.82f}, {x1, y2F + 1.02f, 7.92f}, 0.008f, 1.0f);
@@ -2693,7 +2745,7 @@ void upgradeWorld(Scene& scene) {
     }
     // Honor AGENTS.md & unify with street_life.hpp/vehicle_sim.cpp: keep Del Playa East quarantined
     // behind IV_ENABLE_EAST_BLOCK until photo-matched streaming cells replace del_playa_east.ivm.
-    if (std::getenv("IV_ENABLE_EAST_BLOCK") && !std::getenv("IV_DISABLE_EAST_BLOCK")) {
+    if (aether::envCStr("IV_ENABLE_EAST_BLOCK") && !aether::envCStr("IV_DISABLE_EAST_BLOCK")) {
         if(!installEastBlock(scene)) AETHER_ERROR("District","East block unavailable, keeping original road end");
     } else {
         AETHER_INFO("District","East block quarantined by default (set IV_ENABLE_EAST_BLOCK=1 to opt in)");
@@ -2730,7 +2782,7 @@ void upgradeWorld(Scene& scene) {
     }
 
     // Optional deterministic verification mode: open all interactive doors cleanly for interior/balcony capture checks
-    const char* openDoorsEnv = std::getenv("CYBR_TEST_OPEN_DOORS");
+    const char* openDoorsEnv = aether::envCStr("CYBR_TEST_OPEN_DOORS");
     if (openDoorsEnv && std::string_view(openDoorsEnv) == "1") {
         scene.setAllInteractiveDoorsOpen(true, true);
         AETHER_INFO("IslaVistaUpgrade", "CYBR_TEST_OPEN_DOORS=1: snapped all %zu interactive doors open", scene.interactiveDoors().size());

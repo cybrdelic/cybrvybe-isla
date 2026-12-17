@@ -8,21 +8,23 @@
 
 namespace aether::structure {
 using namespace mesh_break;
-enum class Substance { plaster, timber, masonry, concrete, metal, glass, pavement, pottery };
+enum class Substance { plaster, timber, masonry, concrete, metal, glass, pavement, pottery, stucco, fabric };
 struct Layer {
     float radius,depth,density,rebound,friction;
     glm::vec3 skin,core;
 };
 inline Layer properties(Substance m){
     switch(m){
-    case Substance::timber: return {.17f,.29f,650,.19f,.55f,{.64f,.38f,.18f},{.85f,.62f,.35f}};
-    case Substance::masonry:return {.22f,.34f,1900,.15f,.78f,{.65f,.55f,.47f},{.54f,.23f,.12f}};
-    case Substance::concrete:return {.095f,.095f,2400,.11f,.84f,{.57f,.56f,.52f},{.39f,.37f,.35f}};
-    case Substance::metal:return {.068f,.055f,7800,.29f,.42f,{.44f,.45f,.47f},{.76f,.77f,.79f}};
-    case Substance::glass:return {.315f,.13f,2500,.25f,.34f,{.87f,.94f,.96f},{.61f,.78f,.74f}};
-    case Substance::pavement:return {.105f,.045f,2250,.09f,.91f,{.26f,.26f,.25f},{.43f,.41f,.38f}};
-    case Substance::pottery:return {.21f,.24f,1700,.22f,.62f,{.8f,.57f,.38f},{.6f,.31f,.17f}};
-    default:return {.205f,.31f,830,.12f,.62f,{.92f,.89f,.78f},{.65f,.62f,.55f}};
+    case Substance::timber: return {.075f,.11f,650,.19f,.55f,{.64f,.38f,.18f},{.82f,.62f,.38f}};
+    case Substance::masonry:return {.085f,.10f,1900,.15f,.78f,{.65f,.55f,.47f},{.54f,.28f,.18f}};
+    case Substance::concrete:return {.055f,.055f,2400,.11f,.84f,{.58f,.57f,.54f},{.46f,.45f,.43f}};
+    case Substance::metal:return {.040f,.035f,7800,.29f,.42f,{.44f,.45f,.47f},{.76f,.77f,.79f}};
+    case Substance::glass:return {.280f,.10f,2500,.25f,.34f,{.87f,.94f,.96f},{.61f,.78f,.74f}};
+    case Substance::pavement:return {.055f,.030f,2250,.09f,.91f,{.26f,.26f,.25f},{.40f,.39f,.37f}};
+    case Substance::pottery:return {.160f,.18f,1700,.22f,.62f,{.8f,.57f,.38f},{.6f,.31f,.17f}};
+    case Substance::stucco:return {.078f,.095f,1750,.13f,.76f,{.79f,.72f,.62f},{.62f,.59f,.54f}};
+    case Substance::fabric:return {.032f,.025f,220,.05f,.85f,{.48f,.46f,.42f},{.38f,.36f,.34f}};
+    default:return {.082f,.12f,830,.12f,.62f,{.92f,.89f,.78f},{.80f,.78f,.73f}};
     }
 }
 inline Substance classify(std::string name,unsigned kind){
@@ -30,12 +32,17 @@ inline Substance classify(std::string name,unsigned kind){
     auto has=[&](const char* s){return name.find(s)!=std::string::npos;};
     if(kind==1) return Substance::glass;
     if(kind==5) return Substance::pottery;
-    if(has("brick")||has("mortar")||has("block wall")) return Substance::masonry;
-    if(has("asphalt")||has("pavement")||has("road")||has("chip seal")) return Substance::pavement;
+    if(has("sofa")||has("cushion")||has("linen")||has("mattress")||has("pillow")||has("upholster")||has("rug")||has("fabric")||has("canvas")||has("towel")||has("blanket")) return Substance::fabric;
+    if(has("brick")||has("mortar")||has("block wall")||has("cmu")) return Substance::masonry;
+    if(has("asphalt")||has("pavement")||has("road")||has("chip seal")||has("tar")) return Substance::pavement;
     if(kind==2) return Substance::metal;
-    if(kind==3 || has("wood") || has("fence") || has("picket")) return Substance::timber;
-    if(has("plaster")||has("drywall")||has("stucco")||has("gypsum")||has("wall")||has("paint")) return Substance::plaster;
-    return Substance::concrete;
+    if(kind==3 || has("wood") || has("cedar") || has("oak") || has("timber") || has("shingle") || has("shake") || has("fence") || has("picket") || has("clapboard") || has("siding")) return Substance::timber;
+    if(has("drywall")||has("gypsum")||has("interior")||has("ceiling")) return Substance::plaster;
+    if(has("stucco")||has("float coat")||has("render")||has("ochre")||has("parapet")||has("garden wall")||has("dp_")) return Substance::stucco;
+    if(has("plaster")||has("paint")) return Substance::plaster;
+    if(has("concrete")||has("foundation")||has("footing")||has("retaining")||has("curb")||has("kerb")||has("slab")||has("broom")||has("rolled")||has("walk")||has("paving")||has("rebar")) return Substance::concrete;
+    if(has("wall")||has("6570")) return Substance::stucco;
+    return Substance::plaster;
 }
 struct Cut {
     glm::vec3 point{},normal{};

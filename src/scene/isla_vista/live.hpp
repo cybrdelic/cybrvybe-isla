@@ -1,4 +1,5 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include "scene/isla_vista/module.hpp"
 #include "core/log.hpp"
 #include <chrono>
@@ -38,7 +39,7 @@ private:
             prefix += L"test.";
             // Unique task IDs isolate every command, including capture and reload.
             // Keep the legacy test namespace for older standalone checks.
-            if (const auto id = std::getenv("CYBRVYBE_AGENT_SESSION"); id && *id)
+            if (const auto id = aether::envCStr("CYBRVYBE_AGENT_SESSION"); id && *id)
                 prefix += std::to_wstring(std::hash<std::string>{}(id)) + L".";
         }
         return prefix + std::to_wstring(key) + L"." + std::to_wstring(action);

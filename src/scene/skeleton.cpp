@@ -35,26 +35,73 @@ void findKeyframeBracket(const std::vector<f32>& times, f32 t, std::size_t& i0, 
 
 } // namespace
 
-void SkeletonData::updateWorldFromLocalPose(const glm::mat4& invMeshWorld) {
+void SkeletonData::ensureTopoOrder() {
     const std::size_t n = joints.size();
+    if (topoOrder.size() == n) return;
+    topoOrder.clear();
+    topoOrder.reserve(n);
     std::vector<u8> visited(n, 0);
-    auto computeWorld = [&](auto& self, std::size_t idx) -> void {
+    auto visit = [&](auto& self, std::size_t idx) -> void {
         if (visited[idx]) return;
+        visited[idx] = 1;
+        const i32 p = joints[idx].parentIndex;
+        if (p >= 0 && static_cast<std::size_t>(p) < n && static_cast<std::size_t>(p) != idx) {
+            self(self, static_cast<std::size_t>(p));
+        }
+        topoOrder.push_back(static_cast<u32>(idx));
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        visit(visit, i);
+    }
+}
+
+void SkeletonData::updateWorldFromLocalPose(const glm::mat4& invMeshWorld, bool computeSkinMatrices) {
+    ensureTopoOrder();
+    const std::size_t n = joints.size();
+    for (u32 idx : topoOrder) {
         Joint& j = joints[idx];
         glm::mat4 local = glm::translate(glm::mat4(1.0f), j.localTranslation)
                         * glm::mat4_cast(j.localRotation)
                         * glm::scale(glm::mat4(1.0f), j.localScale);
         if (j.parentIndex >= 0 && static_cast<std::size_t>(j.parentIndex) < n && static_cast<std::size_t>(j.parentIndex) != idx) {
-            self(self, static_cast<std::size_t>(j.parentIndex));
             j.worldMatrix = joints[static_cast<std::size_t>(j.parentIndex)].worldMatrix * local;
         } else {
             j.worldMatrix = local;
         }
-        j.skinMatrix = invMeshWorld * j.worldMatrix * j.inverseBindMatrix;
-        visited[idx] = 1;
-    };
-    for (std::size_t i = 0; i < n; ++i) {
-        computeWorld(computeWorld, i);
+        if (computeSkinMatrices) {
+            j.skinMatrix = invMeshWorld * j.worldMatrix * j.inverseBindMatrix;
+        }
+    }
+}
+
+void SkeletonData::updateSubtreeWorld(i32 rootJoint, const glm::mat4& invMeshWorld, bool computeSkinMatrices) {
+    ensureTopoOrder();
+    const std::size_t n = joints.size();
+    if (rootJoint < 0 || static_cast<std::size_t>(rootJoint) >= n) return;
+    thread_local std::vector<u8> inSubtree;
+    inSubtree.assign(n, 0);
+    inSubtree[static_cast<std::size_t>(rootJoint)] = 1;
+    for (u32 idx : topoOrder) {
+        Joint& j = joints[idx];
+        const i32 p = j.parentIndex;
+        if (!inSubtree[idx]) {
+            if (p >= 0 && static_cast<std::size_t>(p) < n && inSubtree[static_cast<std::size_t>(p)]) {
+                inSubtree[idx] = 1;
+            } else {
+                continue;
+            }
+        }
+        glm::mat4 local = glm::translate(glm::mat4(1.0f), j.localTranslation)
+                        * glm::mat4_cast(j.localRotation)
+                        * glm::scale(glm::mat4(1.0f), j.localScale);
+        if (p >= 0 && static_cast<std::size_t>(p) < n && static_cast<std::size_t>(p) != idx) {
+            j.worldMatrix = joints[static_cast<std::size_t>(p)].worldMatrix * local;
+        } else {
+            j.worldMatrix = local;
+        }
+        if (computeSkinMatrices) {
+            j.skinMatrix = invMeshWorld * j.worldMatrix * j.inverseBindMatrix;
+        }
     }
 }
 
@@ -102,27 +149,8 @@ void SkeletonData::evaluate(u32 clipIdx, f32 timeSec, bool loop, const glm::mat4
         }
     }
 
-    // 3. Compute hierarchical world matrices (handles arbitrary parent ordering safely via visited flags)
-    const std::size_t n = joints.size();
-    std::vector<u8> visited(n, 0);
-    auto computeWorld = [&](auto& self, std::size_t idx) -> void {
-        if (visited[idx]) return;
-        Joint& j = joints[idx];
-        glm::mat4 local = glm::translate(glm::mat4(1.0f), j.localTranslation)
-                        * glm::mat4_cast(j.localRotation)
-                        * glm::scale(glm::mat4(1.0f), j.localScale);
-        if (j.parentIndex >= 0 && static_cast<std::size_t>(j.parentIndex) < n && static_cast<std::size_t>(j.parentIndex) != idx) {
-            self(self, static_cast<std::size_t>(j.parentIndex));
-            j.worldMatrix = joints[static_cast<std::size_t>(j.parentIndex)].worldMatrix * local;
-        } else {
-            j.worldMatrix = local;
-        }
-        j.skinMatrix = invMeshWorld * j.worldMatrix * j.inverseBindMatrix;
-        visited[idx] = 1;
-    };
-    for (std::size_t i = 0; i < n; ++i) {
-        computeWorld(computeWorld, i);
-    }
+    // 3. Compute hierarchical world & skin matrices using cached topological order (zero heap alloc)
+    updateWorldFromLocalPose(invMeshWorld, true);
 }
 
 void SkeletonData::evaluateBlended(u32 clipA, f32 timeA, bool loopA,
@@ -139,8 +167,10 @@ void SkeletonData::evaluateBlended(u32 clipA, f32 timeA, bool loopA,
     }
 
     const std::size_t n = joints.size();
-    std::vector<glm::vec3> tA(n), sA(n), tB(n), sB(n);
-    std::vector<glm::quat> rA(n), rB(n);
+    thread_local std::vector<glm::vec3> tA, sA, tB, sB;
+    thread_local std::vector<glm::quat> rA, rB;
+    tA.resize(n); sA.resize(n); tB.resize(n); sB.resize(n);
+    rA.resize(n); rB.resize(n);
     for (std::size_t i = 0; i < n; ++i) {
         tA[i] = tB[i] = joints[i].bindTranslation;
         rA[i] = rB[i] = joints[i].bindRotation;
@@ -192,25 +222,7 @@ void SkeletonData::evaluateBlended(u32 clipA, f32 timeA, bool loopA,
         joints[i].localRotation = glm::normalize(glm::slerp(qa, qb, w));
     }
 
-    std::vector<u8> visited(n, 0);
-    auto computeWorld = [&](auto& self, std::size_t idx) -> void {
-        if (visited[idx]) return;
-        Joint& j = joints[idx];
-        glm::mat4 local = glm::translate(glm::mat4(1.0f), j.localTranslation)
-                        * glm::mat4_cast(j.localRotation)
-                        * glm::scale(glm::mat4(1.0f), j.localScale);
-        if (j.parentIndex >= 0 && static_cast<std::size_t>(j.parentIndex) < n && static_cast<std::size_t>(j.parentIndex) != idx) {
-            self(self, static_cast<std::size_t>(j.parentIndex));
-            j.worldMatrix = joints[static_cast<std::size_t>(j.parentIndex)].worldMatrix * local;
-        } else {
-            j.worldMatrix = local;
-        }
-        j.skinMatrix = invMeshWorld * j.worldMatrix * j.inverseBindMatrix;
-        visited[idx] = 1;
-    };
-    for (std::size_t i = 0; i < n; ++i) {
-        computeWorld(computeWorld, i);
-    }
+    updateWorldFromLocalPose(invMeshWorld, true);
 }
 
 namespace {

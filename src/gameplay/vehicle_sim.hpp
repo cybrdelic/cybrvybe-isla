@@ -205,6 +205,7 @@ struct DrivableVehicle {
     float flashTime = 0;
     bool cancelArmed = false, stopLights = false;
     int trafficDir=0, stopIndex=0;
+    bool sharedMeshInstance = false;
     float curbWait=0;
     f32 hornCooldown = 0.0f;
 
@@ -335,6 +336,7 @@ private:
     bool computeSafeExitPoint(glm::vec3& target, const DrivableVehicle& v, const Scene& scene, const PhysicsWorld& physics) const;
 
     std::vector<DrivableVehicle> m_vehicles;
+    std::vector<DynamicVehicleOBB> m_cachedObbs;
     float m_seatedWeight=0;
     SeatPhase m_phase = SeatPhase::OnFoot;
     i32 m_activeIdx = -1;

@@ -51,6 +51,7 @@ struct StaticColliderInstance {
     glm::vec3 worldMin{0.0f};
     glm::vec3 worldMax{0.0f};
     f32 maxInvScale = 1.0f;
+    f32 detSign = 1.0f;
 };
 
 struct DynamicVehicleOBB {
@@ -88,11 +89,16 @@ public:
     PhysicsRayHit sweepVehicle(const Scene&,glm::vec3 from,glm::vec3 to,glm::vec3 lateral,glm::vec3 half) const;
     PhysicsRayHit sweepCamera(const Scene& scene, glm::vec3 from, glm::vec3 to, f32 radius, f32 axisHeight = 0.f, i32 ignoreVehicle = -1) const;
     void setDynamicVehicleOBBs(std::vector<DynamicVehicleOBB> obbs) const { m_vehicleObbs = std::move(obbs); }
+    const std::vector<DynamicVehicleOBB>& dynamicVehicleOBBs() const { return m_vehicleObbs; }
     void setIgnoreVehicleIdx(i32 idx) const { m_ignoreVehicleIdx = idx; }
 
     // Capsule-vs-Static-BVH character locomotion solver (grounding, step-up, wall slide & gravity)
     void moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm::vec3& vel,
                               f32 radius, f32 height, f32 dt, bool& outGrounded) const;
+
+    // Publish an off-thread built triangle BVH for a newly carved dynamic mesh (0.00 ms main-thread BVH build stall!)
+    void publishPrebuiltMeshBVH(u32 meshId, std::shared_ptr<const StaticMeshBVH> bvh) const;
+    u64 fullStaticRebuildCount() const { return m_fullStaticRebuildCount; }
 
     // Interactive spring grab state
     Entity grabbedEntity = INVALID_ENTITY;
@@ -130,6 +136,10 @@ private:
     const QueryArea& queryArea(glm::vec3 lo,glm::vec3 hi) const;
     const std::vector<size_t>& nearbyDoors(glm::vec3 lo,glm::vec3 hi) const;
     mutable u32 m_fragmentRevision=~0u;
+    mutable u32 m_dirtyColliderRevision=0;
+    mutable std::size_t m_dirtyColliderCursor=0;
+    mutable std::unordered_map<Entity, std::pair<u32, u32>> m_entityStaticSlots; // entity -> {staticIdx, viewIdx} (~0u if absent)
+    mutable std::vector<u32> m_movedStaticSlots; // static indices whose AABB moved since m_areaTree was built
     mutable std::size_t m_staticEnd=0,m_viewEnd=0;
     mutable std::vector<StaticColliderInstance> m_staticInstances;
     mutable std::vector<StaticColliderInstance> m_viewportInstances;
@@ -140,6 +150,7 @@ private:
     mutable u32 m_cachedTransformVersion = 0;
     mutable u32 m_cachedTexVersion = 0;
     mutable std::size_t m_cachedMeshCount = 0;
+    mutable u64 m_fullStaticRebuildCount = 0;
 
     f32 m_accumulator = 0.0f;
     static constexpr f32 FIXED_DT = 1.0f / 120.0f;

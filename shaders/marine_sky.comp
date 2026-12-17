@@ -7,7 +7,7 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(push_constant) uniform MarineSkyPC {
-    int stage; // 0 = 192x192 cloud beam map, 1 = 256x128 indirect sky dome, 2 = 4x2-tiled volumetric clouds, 3 = full-res temporal composite
+    int stage; // 0 = full 192x192 cloud beam map, 1 = 256x128 indirect sky dome, 2 = 8x4-tiled volumetric clouds, 3 = full-res temporal composite, 4..11 = 1/8th row-sliced cloud beam map
 } pc;
 
 layout(set = 1, binding = 0,  rgba32f) uniform writeonly image2D uRawRadiance;
@@ -45,22 +45,29 @@ vec3 evalClearCameraSky(vec3 rd, vec3 sun) {
     return max(vec3(0.0), col);
 }
 
+shared vec3 sZenithSky;
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
 
-    if (pc.stage == 0) {
-        if (px.x >= CLOUD_BEAM_SIZE || px.y >= CLOUD_BEAM_SIZE) return;
+    if (pc.stage == 0 || pc.stage >= 4) {
+        ivec2 bpx = (pc.stage >= 4) ? ivec2(px.x, px.y + (pc.stage - 4) * (CLOUD_BEAM_SIZE / 8)) : px;
+        if (bpx.x >= CLOUD_BEAM_SIZE || bpx.y >= CLOUD_BEAM_SIZE) return;
         float t = 1.0;
         if (uSettings.envMapParams.z < -1.5 && cloudExtinction() > 0.0 &&
             uSettings.sunDirIntensity.y > 0.02 && uSettings.sunDirIntensity.w > 0.0) {
-            vec2 xz = cloudBeamAnchor() + vec2(px);
+            vec2 xz = cloudBeamAnchor() + vec2(bpx);
             t = cloudSunRay(vec3(xz.x, 0.0, xz.y), normalize(uSettings.sunDirIntensity.xyz));
         }
-        imageStore(uCloudBeamMapOut, px, vec4(t, 0.0, 0.0, 0.0));
+        imageStore(uCloudBeamMapOut, bpx, vec4(t, 0.0, 0.0, 0.0));
         return;
     }
 
     if (pc.stage == 1) {
+        vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+        if (gl_LocalInvocationIndex == 0u) {
+            sZenithSky = coastalSky(vec3(0.0, 1.0, 0.0), sunDir);
+        }
+        barrier();
         if (px.x >= MARINE_IND_W || px.y >= MARINE_IND_H) return;
         float u = (float(px.x) + 0.5) / float(MARINE_IND_W);
         float phi = (u - 0.5) * TWO_PI;
@@ -73,7 +80,6 @@ void main() {
             float ce = cos(elev);
             rd = vec3(cos(phi) * ce, sin(elev), sin(phi) * ce);
         }
-        vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
         vec3 sky = coastalSky(rd, sunDir);
         float clearBeam = 1.0;
         if (uSettings.envMapParams.z < -1.5) {
@@ -82,7 +88,7 @@ void main() {
             if (depth > 0.0) {
                 float c = clamp(dot(rd, sunDir), -1.0, 1.0);
                 vec3 sunlight = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w;
-                vec3 diffuse = coastalSky(vec3(0.0, 1.0, 0.0), sunDir);
+                vec3 diffuse = sZenithSky;
                 vec3 source = diffuse * 1.25 + sunlight * (max(0.0, sunDir.y) * 0.34 + phaseHG(c, 0.65) * 0.24)
                             * (0.24 + 0.76 * exp(-0.32 * depth));
                 float nearT = exp(-0.026 / max(rd.y, 0.001));

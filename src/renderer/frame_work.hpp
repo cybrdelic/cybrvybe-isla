@@ -1,4 +1,5 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include "core/types.hpp"
 #include <algorithm>
 #include <cstring>
@@ -10,8 +11,8 @@ namespace aether {
 
 // Private visual comparisons use the same simulation clock, with no profiler.
 inline const bool referenceFrameWork = street_perf::baseline ||
-    (std::getenv("CYBRVYBE_AGENT_SESSION") && std::getenv("CYBRVYBE_LIVE_CHECK") &&
-     std::getenv("CYBRVYBE_RENDER_REFERENCE"));
+    (aether::envCStr("CYBRVYBE_AGENT_SESSION") && aether::envCStr("CYBRVYBE_LIVE_CHECK") &&
+     aether::envCStr("CYBRVYBE_RENDER_REFERENCE"));
 
 // The fluid solver needs type-6 contacts even when there are no sprites.
 // Only advance the tail on real particle dispatches, never on sim-only steps.

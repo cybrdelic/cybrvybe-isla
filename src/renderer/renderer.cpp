@@ -1,3 +1,4 @@
+#include "core/engine_config.hpp"
 #include "editor/studio_theme.hpp"
 #include "renderer/renderer.hpp"
 #include "gameplay/character_controller.hpp"
@@ -61,6 +62,7 @@ bool Renderer::runShaderCompileSelfTest() {
         {"bloom_up.comp", VK_SHADER_STAGE_COMPUTE_BIT},
         {"tonemap.comp", VK_SHADER_STAGE_COMPUTE_BIT},
         {"dlss_prep.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"deform.comp", VK_SHADER_STAGE_COMPUTE_BIT},
         {"gbuffer.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, false, " [base]"},
         {"pathtrace_spec.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, false, " [base]"},
         {"pathtrace_gi.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, false, " [base]"},
@@ -109,7 +111,7 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless, bo
     if (!m_ctx.init(window, headless, enableDlss)) return false;
     m_maxBindlessTextures = m_ctx.maxBindlessTextures();
     auto envOff = [](const char* k) -> bool {
-        const char* v = std::getenv(k);
+        const char* v = aether::envCStr(k);
         return v && v[0] == '1';
     };
     if (envOff("AETHER_COMPUTE_RT")) {
@@ -157,22 +159,22 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless, bo
         m_defaultEnvMap = uploadTextureRGBA16F(m_ctx, 1, 1, zeroHalf);
     }
 
-    m_materialCap = 128;
+    m_materialCap = {128u, 128u};
     m_instanceCap = {512u, 512u};
     m_instanceSlotSynced = {false, false};
     m_emissiveCap = {2048u, 2048u};
-    m_materialUpload.source.clear();
-    m_materialSSBO = createBuffer(m_ctx, m_materialCap * sizeof(MaterialGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
     for (u32 s = 0; s < 2u; ++s) {
-        m_emissiveSSBO[s] = createBuffer(m_ctx, m_emissiveCap[s] * sizeof(EmissiveTriGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
-        m_cameraUBO[s] = createBuffer(m_ctx, sizeof(CameraUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
-        m_settingsUBO[s] = createBuffer(m_ctx, sizeof(RenderSettingsUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
-        m_instanceSSBO[s] = createBuffer(m_ctx, m_instanceCap[s] * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
-        m_dynamicLightSSBO[s] = createBuffer(m_ctx, MAX_DYNAMIC_LIGHTS * sizeof(DynamicLightGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+        m_materialUpload[s].source.clear();
+        m_materialSSBO[s] = createBuffer(m_ctx, m_materialCap[s] * sizeof(MaterialGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+        m_emissiveSSBO[s] = createBuffer(m_ctx, m_emissiveCap[s] * sizeof(EmissiveTriGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+        m_cameraUBO[s] = createBuffer(m_ctx, sizeof(CameraUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+        m_settingsUBO[s] = createBuffer(m_ctx, sizeof(RenderSettingsUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+        m_instanceSSBO[s] = createBuffer(m_ctx, m_instanceCap[s] * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+        m_dynamicLightSSBO[s] = createBuffer(m_ctx, MAX_DYNAMIC_LIGHTS * sizeof(DynamicLightGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
         m_particleEmitterSSBO[s] = createBuffer(m_ctx, (MAX_PARTICLE_EMITTERS + TireTraces::words) * sizeof(ParticleEmitterGPU),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
         m_fxSimStateSSBO[s] = createBuffer(m_ctx, sizeof(FxSimStateGPU),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
         if (m_fxSimStateSSBO[s].mapped) {
             FxSimStateGPU initFx{};
             std::memcpy(m_fxSimStateSSBO[s].mapped, &initFx, sizeof(FxSimStateGPU));
@@ -681,7 +683,7 @@ bool Renderer::createDescriptorsAndPipelines() {
             return false;
         };
         std::filesystem::path pipeCachePath = m_shaderCompiler.shaderDir() / ".cache" / "vulkan_pipelines.bin";
-        if (!std::getenv("CYBRVYBE_FRESH_PIPELINES") && !tryReadCache(pipeCachePath)) {
+        if (!aether::envCStr("CYBRVYBE_FRESH_PIPELINES") && !tryReadCache(pipeCachePath)) {
 #ifdef AETHER_SHADER_DIR
             tryReadCache(std::filesystem::path(AETHER_SHADER_DIR) / ".cache" / "vulkan_pipelines.bin");
 #endif
@@ -690,6 +692,7 @@ bool Renderer::createDescriptorsAndPipelines() {
         pcci.initialDataSize = cacheBytes.size();
         pcci.pInitialData = cacheBytes.empty() ? nullptr : cacheBytes.data();
         AETHER_CHECK_VK(vkCreatePipelineCache(m_ctx.device(), &pcci, nullptr, &m_pipelineCache));
+        m_accel.setPipelineCache(m_pipelineCache);
     }
 
     return true;
@@ -856,7 +859,7 @@ bool Renderer::reloadShaders(const std::function<void(u32 done, u32 total, const
     VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     query.pNext = &features;
     vkGetPhysicalDeviceFeatures2(m_ctx.physicalDevice(), &query);
-    const bool probe = features.pipelineCreationCacheControl && !std::getenv("CYBRVYBE_LEGACY_PIPELINES");
+    const bool probe = features.pipelineCreationCacheControl && !aether::envCStr("CYBRVYBE_LEGACY_PIPELINES");
     std::atomic<unsigned> hits{0}, misses{0};
     auto build = [&](const char* file, auto& desc, auto create) {
         auto start = std::chrono::steady_clock::now();
@@ -915,7 +918,7 @@ bool Renderer::reloadShaders(const std::function<void(u32 done, u32 total, const
         u32 bAlign = 0;
         bool built = false;
     };
-    const char* serOff = std::getenv("AETHER_DISABLE_NV_SER");
+    const char* serOff = aether::envCStr("AETHER_DISABLE_NV_SER");
     const bool useNvSer = m_ctx.supportsInvocationReorder() && !(serOff && serOff[0] == '1');
     std::vector<RtBuildJob> rtJobs;
     if (m_ctx.supportsRayTracingPipeline()) {
@@ -1003,68 +1006,77 @@ bool Renderer::reloadShaders(const std::function<void(u32 done, u32 total, const
             }
         }
 
+        std::atomic<std::size_t> nextRtJob{0};
         std::atomic<std::size_t> rtDone{0};
+        const std::size_t rtWorkerCount = std::min<std::size_t>(
+            rtJobs.size(),
+            std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2u, 2u, 6u));
         std::vector<std::thread> rtWorkers;
-        rtWorkers.reserve(rtJobs.size());
-        for (auto& jb : rtJobs) {
+        rtWorkers.reserve(rtWorkerCount);
+        for (std::size_t wi = 0; wi < rtWorkerCount; ++wi) {
             rtWorkers.emplace_back([&]() {
-                struct DoneGuard {
-                    std::atomic<std::size_t>& c;
-                    ~DoneGuard() { c.fetch_add(1, std::memory_order_release); }
-                } guard{rtDone};
-                if (!jb.mod) return;
+                for (;;) {
+                    const std::size_t ji = nextRtJob.fetch_add(1, std::memory_order_relaxed);
+                    if (ji >= rtJobs.size()) break;
+                    auto& jb = rtJobs[ji];
+                    struct DoneGuard {
+                        std::atomic<std::size_t>& c;
+                        ~DoneGuard() { c.fetch_add(1, std::memory_order_release); }
+                    } guard{rtDone};
+                    if (!jb.mod) continue;
 
-                VkSpecializationMapEntry specEntries[3]{};
-                VkSpecializationInfo specInfo{};
-                if (jb.specCount > 0u) {
-                    for (u32 si = 0; si < jb.specCount; ++si) {
-                        specEntries[si] = {si, si * static_cast<u32>(sizeof(u32)), sizeof(u32)};
+                    VkSpecializationMapEntry specEntries[3]{};
+                    VkSpecializationInfo specInfo{};
+                    if (jb.specCount > 0u) {
+                        for (u32 si = 0; si < jb.specCount; ++si) {
+                            specEntries[si] = {si, si * static_cast<u32>(sizeof(u32)), sizeof(u32)};
+                        }
+                        specInfo.mapEntryCount = jb.specCount;
+                        specInfo.pMapEntries = specEntries;
+                        specInfo.dataSize = jb.specCount * sizeof(u32);
+                        specInfo.pData = jb.specVals.data();
                     }
-                    specInfo.mapEntryCount = jb.specCount;
-                    specInfo.pMapEntries = specEntries;
-                    specInfo.dataSize = jb.specCount * sizeof(u32);
-                    specInfo.pData = jb.specVals.data();
+
+                    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                    stage.stage  = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+                    stage.module = jb.mod;
+                    stage.pName  = "main";
+                    stage.pSpecializationInfo = (jb.specCount > 0u) ? &specInfo : nullptr;
+
+                    VkRayTracingShaderGroupCreateInfoKHR group{VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+                    group.type               = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+                    group.generalShader      = 0;
+                    group.closestHitShader   = VK_SHADER_UNUSED_KHR;
+                    group.anyHitShader       = VK_SHADER_UNUSED_KHR;
+                    group.intersectionShader = VK_SHADER_UNUSED_KHR;
+
+                    VkRayTracingPipelineCreateInfoKHR rtpci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+                    rtpci.flags = m_ctx.supportsOpacityMicromap() ? VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT : 0u;
+                    rtpci.stageCount = 1;
+                    rtpci.pStages = &stage;
+                    rtpci.groupCount = 1;
+                    rtpci.pGroups = &group;
+                    rtpci.maxPipelineRayRecursionDepth = 0;
+                    rtpci.layout = jb.layout;
+
+                    VkResult rtRes = build(jb.label.c_str(), rtpci, [&]{
+                        return vkCreateRayTracingPipelinesKHR(
+                            m_ctx.device(), VK_NULL_HANDLE, m_pipelineCache, 1, &rtpci, nullptr, &jb.newPipe);
+                    });
+                    if (rtRes != VK_SUCCESS || jb.newPipe == VK_NULL_HANDLE) {
+                        AETHER_WARN("Renderer", "vkCreateRayTracingPipelinesKHR(%s) failed (%d)", jb.label.c_str(), static_cast<int>(rtRes));
+                        continue;
+                    }
+
+                    auto alignUp = [](u32 v, u32 a) -> u32 { return (v + a - 1u) & ~(a - 1u); };
+                    const u32 hSize = m_ctx.rtShaderGroupHandleSize();
+                    jb.bAlign = m_ctx.rtShaderGroupBaseAlignment();
+                    jb.sbtSz  = alignUp(hSize, jb.bAlign);
+                    jb.sbtBytes.assign(jb.sbtSz, 0);
+                    AETHER_CHECK_VK(vkGetRayTracingShaderGroupHandlesKHR(
+                        m_ctx.device(), jb.newPipe, 0, 1, hSize, jb.sbtBytes.data()));
+                    jb.built = true;
                 }
-
-                VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-                stage.stage  = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
-                stage.module = jb.mod;
-                stage.pName  = "main";
-                stage.pSpecializationInfo = (jb.specCount > 0u) ? &specInfo : nullptr;
-
-                VkRayTracingShaderGroupCreateInfoKHR group{VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
-                group.type               = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-                group.generalShader      = 0;
-                group.closestHitShader   = VK_SHADER_UNUSED_KHR;
-                group.anyHitShader       = VK_SHADER_UNUSED_KHR;
-                group.intersectionShader = VK_SHADER_UNUSED_KHR;
-
-                VkRayTracingPipelineCreateInfoKHR rtpci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
-                rtpci.flags = m_ctx.supportsOpacityMicromap() ? VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT : 0u;
-                rtpci.stageCount = 1;
-                rtpci.pStages = &stage;
-                rtpci.groupCount = 1;
-                rtpci.pGroups = &group;
-                rtpci.maxPipelineRayRecursionDepth = 0;
-                rtpci.layout = jb.layout;
-
-                VkResult rtRes = build(jb.label.c_str(), rtpci, [&]{
-                    return vkCreateRayTracingPipelinesKHR(
-                        m_ctx.device(), VK_NULL_HANDLE, m_pipelineCache, 1, &rtpci, nullptr, &jb.newPipe);
-                });
-                if (rtRes != VK_SUCCESS || jb.newPipe == VK_NULL_HANDLE) {
-                    AETHER_WARN("Renderer", "vkCreateRayTracingPipelinesKHR(%s) failed (%d)", jb.label.c_str(), static_cast<int>(rtRes));
-                    return;
-                }
-
-                auto alignUp = [](u32 v, u32 a) -> u32 { return (v + a - 1u) & ~(a - 1u); };
-                const u32 hSize = m_ctx.rtShaderGroupHandleSize();
-                jb.bAlign = m_ctx.rtShaderGroupBaseAlignment();
-                jb.sbtSz  = alignUp(hSize, jb.bAlign);
-                jb.sbtBytes.assign(jb.sbtSz, 0);
-                AETHER_CHECK_VK(vkGetRayTracingShaderGroupHandlesKHR(
-                    m_ctx.device(), jb.newPipe, 0, 1, hSize, jb.sbtBytes.data()));
-                jb.built = true;
             });
         }
         // Never submit swapchain frames on main thread while nvoglv64 compiles RT pipelines on worker threads;
@@ -1293,7 +1305,7 @@ bool Renderer::reloadShaders(const std::function<void(u32 done, u32 total, const
                         hits.load(), misses.load(), probe ? "on" : "off");
             // Skip serializing tens of MiB when the driver used existing binaries.
             std::error_code ec;
-            if (misses.load() || std::getenv("CYBRVYBE_FRESH_PIPELINES") ||
+            if (misses.load() || aether::envCStr("CYBRVYBE_FRESH_PIPELINES") ||
                 !std::filesystem::is_regular_file(m_shaderCompiler.shaderDir()/".cache"/"vulkan_pipelines.bin",ec))
                 persistPipelineCache();
         }
@@ -1646,8 +1658,8 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_dlssColor        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssMotion       = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16_SFLOAT, rwStorage);
     m_dlssDepth        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32_SFLOAT, rwStorage);
-    m_dlssDiffAlbedo   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
-    m_dlssSpecAlbedo   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_dlssDiffAlbedo   = createImage2D(m_ctx, rw, rh, VK_FORMAT_A2B10G10R10_UNORM_PACK32, rwStorage);
+    m_dlssSpecAlbedo   = createImage2D(m_ctx, rw, rh, VK_FORMAT_A2B10G10R10_UNORM_PACK32, rwStorage);
     m_dlssNormalsRough = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssSpecHitDist  = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16_SFLOAT, rwStorage);
     m_dlssSpecMotion   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16_SFLOAT, rwStorage);
@@ -2104,7 +2116,7 @@ void Renderer::syncSceneResources(Scene& scene) {
 
         // Full-resolution BC1/BC3/BC5 compression with persistent disk cache (out/tex-bc) for large RGBA8 textures:
         // Cuts VRAM by 4x-8x with zero downsampling and <50 ms warm load time; OMM baking already completed in syncSceneMeshes().
-        if (m_ctx.supportsBC() && !std::getenv("AETHER_DISABLE_RUNTIME_BC")) {
+        if (m_ctx.supportsBC() && !aether::envCStr("AETHER_DISABLE_RUNTIME_BC")) {
             std::vector<u8> usedNormal(mutTexs.size(), 0u);
             std::vector<u8> usedOther(mutTexs.size(), 0u);
             for (const auto& mat : scene.materials()) {
@@ -2404,9 +2416,15 @@ void Renderer::syncSceneResources(Scene& scene) {
     // The live watcher clears m_loadedEnvMapPath on a texture change. Avoid
     // resolving the same absolute sky path on the post-fence thread each frame.
     // Recheck periodically for an external deletion even without the watcher.
+    if (!m_loadedEnvMapPath.empty() && envPathRaw == m_lastEnvPathRaw &&
+        preserveRadiance == m_loadedEnvPreservesRadiance && m_envMap.view &&
+        (m_headless || (m_frameIndex % 600u) != 0u)) {
+        return;
+    }
     if (!m_headless && scene.activeShowcase() == ShowcaseSceneId::IslaVista &&
         m_envMap.view && !envPathRaw.empty() && preserveRadiance == m_loadedEnvPreservesRadiance &&
         (m_frameIndex % 120u) != 0 && fs::path(envPathRaw) == fs::path(m_loadedEnvMapPath)) {
+        m_lastEnvPathRaw = envPathRaw;
         return;
     }
     if (!envPathRaw.empty()) {
@@ -2426,6 +2444,7 @@ void Renderer::syncSceneResources(Scene& scene) {
         }
     }
 
+    m_lastEnvPathRaw = envPathRaw;
     if (resolvedEnvPath != m_loadedEnvMapPath || preserveRadiance != m_loadedEnvPreservesRadiance) {
         m_loadedEnvPreservesRadiance = preserveRadiance;
         m_envStorageScale = 1.0f;
@@ -2439,6 +2458,25 @@ void Renderer::syncSceneResources(Scene& scene) {
             int w = 0, h = 0, comp = 0;
             float* rawF = stbi_loadf(resolvedEnvPath.c_str(), &w, &h, &comp, 4);
             if (rawF && w > 0 && h > 0) {
+                const bool isCoastalLut = std::string_view(resolvedEnvPath).ends_with("isla-air-v1.hdr");
+                if (isCoastalLut) {
+                    const u32 cw = static_cast<u32>(w);
+                    const u32 ch = static_cast<u32>(h);
+                    std::vector<u16> halfData(static_cast<std::size_t>(cw) * ch * 4u);
+                    const u16 oneHalf = floatToHalfBits(1.0f);
+                    for (std::size_t i = 0; i < static_cast<std::size_t>(cw) * ch; ++i) {
+                        halfData[i * 4u + 0] = floatToHalfBits(std::max(0.0f, rawF[i * 4u + 0]));
+                        halfData[i * 4u + 1] = floatToHalfBits(std::max(0.0f, rawF[i * 4u + 1]));
+                        halfData[i * 4u + 2] = floatToHalfBits(std::max(0.0f, rawF[i * 4u + 2]));
+                        halfData[i * 4u + 3] = oneHalf;
+                    }
+                    stbi_image_free(rawF);
+                    m_envMap = uploadTextureRGBA16F(m_ctx, cw, ch, halfData.data(), false);
+                    m_envMipLevels = m_envMap.mipLevels;
+                    m_envPeakDirLocal = glm::vec3(0.0f, 1.0f, 0.0f);
+                    m_envHasSolarPeak = false;
+                    AETHER_INFO("Renderer", "Loaded coastal sky LUT (%ux%u, mip0 direct)", cw, ch);
+                } else {
                 std::vector<float> cur(rawF, rawF + static_cast<std::size_t>(w) * h * 4u);
                 stbi_image_free(rawF);
                 u32 cw = static_cast<u32>(w);
@@ -2587,6 +2625,7 @@ void Renderer::syncSceneResources(Scene& scene) {
                 AETHER_INFO("Renderer", "Loaded HDRI dome (%ux%u, %u mips): avgSkyL=%.3f, peakL=%.1f @ dir=(%.3f,%.3f,%.3f), solarPeak=%d, clamp=%.1f",
                             cw, ch, m_envMipLevels, avgSkyL, peakLum, m_envPeakDirLocal.x, m_envPeakDirLocal.y, m_envPeakDirLocal.z, m_envHasSolarPeak ? 1 : 0, preserveRadiance ? 0.0f : spikeClampL);
                 if (preserveRadiance) AETHER_INFO("Renderer", "Authored HDR preserved at source resolution; half storage reciprocal gain=%.6g", m_envStorageScale);
+                }
             } else {
                 if (rawF) stbi_image_free(rawF);
                 AETHER_WARN("Renderer", "Failed to decode HDRI dome: %s", resolvedEnvPath.c_str());
@@ -2636,7 +2675,7 @@ void Renderer::updateSet0Bindings(u32 onlySlot) {
         VkDescriptorBufferInfo bufInfos[17] = {
             {m_cameraUBO[p].buffer, 0, sizeof(CameraUBO)},
             {m_settingsUBO[p].buffer, 0, sizeof(RenderSettingsUBO)},
-            {m_materialSSBO.buffer, 0, m_materialSSBO.size},
+            {m_materialSSBO[p].buffer, 0, m_materialSSBO[p].size},
             {m_instanceSSBO[p].buffer, 0, m_instanceSSBO[p].size},
             {m_emissiveSSBO[p].buffer, 0, m_emissiveSSBO[p].size},
             {m_diReservoirCurr.buffer, 0, m_diReservoirCurr.size},
@@ -2794,13 +2833,13 @@ void Renderer::shutdown() {
     for (u32 s = 0; s < 2u; ++s) {
         destroyBuffer(m_ctx, m_cameraUBO[s]);
         destroyBuffer(m_ctx, m_settingsUBO[s]);
+        destroyBuffer(m_ctx, m_materialSSBO[s]);
         destroyBuffer(m_ctx, m_instanceSSBO[s]);
         destroyBuffer(m_ctx, m_dynamicLightSSBO[s]);
         destroyBuffer(m_ctx, m_particleEmitterSSBO[s]);
         destroyBuffer(m_ctx, m_fxSimStateSSBO[s]);
         destroyBuffer(m_ctx, m_emissiveSSBO[s]);
     }
-    destroyBuffer(m_ctx, m_materialSSBO);
     destroyBuffer(m_ctx, m_radianceCacheSSBO);
     destroyBuffer(m_ctx, m_exposureSSBO);
     destroyBuffer(m_ctx, m_particleSSBO);

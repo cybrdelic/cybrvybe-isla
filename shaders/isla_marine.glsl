@@ -18,12 +18,11 @@ vec3 coastalSky(vec3 rd, vec3 sunDir) {
 }
 
 float skyHash21(vec2 p) {
-    // All four corners must round identically on both sides of a cell.
-    precise vec2 lattice=fract(p * vec2(123.34,456.21));
-    precise vec2 v=lattice*(lattice+45.32);
-    precise vec2 q=lattice+(v.x+v.y);
-    precise float h=q.x*q.y;
-    return fract(h);
+    // Fast FMA-friendly lattice hash without precise barriers (identical cell corners since inputs are integer floor()).
+    vec2 lattice = fract(p * vec2(123.34, 456.21));
+    vec2 v = lattice * (lattice + 45.32);
+    vec2 q = lattice + (v.x + v.y);
+    return fract(q.x * q.y);
 }
 
 float skyNoise2(vec2 p) {
@@ -108,9 +107,12 @@ float cloudDensitySkip(vec3 q, out float outBody) {
     if(field>.1436)return profile;
     vec3 eddy=v.zxy*5.2+warp+roll;
     float wisp=vaporNoise(eddy)-.5;
-    // Rotate the finest octave away from the underlying voxel axes.
-    vec3 curl=vec3(.8*eddy.x-.6*eddy.y,.6*eddy.x+.8*eddy.y,eddy.z);
-    float lace=vaporNoise(curl*2.17+vec3(wisp,roll,fold)*1.65)-.5;
+    float lace=0.;
+    if(uSettings.clouds.x>=.35){
+        // Rotate the finest octave away from the underlying voxel axes on thick overcast/storm decks.
+        vec3 curl=vec3(.8*eddy.x-.6*eddy.y,.6*eddy.x+.8*eddy.y,eddy.z);
+        lace=vaporNoise(curl*2.17+vec3(wisp,roll,fold)*1.65)-.5;
+    }
     field+=.058*wisp+.029*lace;
     return profile*smoothstep(.010,.100,field);
 }
@@ -192,7 +194,7 @@ vec2 beamAnchor() {
     return floor(uCam.position.xz) - vec2(BEAM_SIZE/2);
 }
 vec2 cloudBeamAnchor() {
-    return floor(uCam.position.xz) - vec2(CLOUD_BEAM_SIZE/2);
+    return floor(uCam.position.xz * 0.125) * 8.0 - vec2(CLOUD_BEAM_SIZE/2);
 }
 
 #ifdef AETHER_BIND_MARINE_LUT

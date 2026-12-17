@@ -1,4 +1,5 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include "gameplay/handling.hpp"
 #include <cstdlib>
 #include <filesystem>
@@ -9,8 +10,8 @@
 
 namespace aether::handling {
 inline std::filesystem::path trialFile(unsigned kind) {
-    if (std::getenv("CYBRVYBE_LIVE_CHECK")) return {};
-    const char* base=std::getenv("LOCALAPPDATA");
+    if (aether::envCStr("CYBRVYBE_LIVE_CHECK")) return {};
+    const char* base=aether::envCStr("LOCALAPPDATA");
     if (!base || !*base) return {};
     return std::filesystem::path(base)/"Cybrvybe"/"IslaVista"/("trial-"+std::to_string(kind)+".txt");
 }

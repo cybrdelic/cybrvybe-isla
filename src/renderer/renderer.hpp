@@ -299,6 +299,11 @@ public:
     HdrDisplayMode hdrDisplayMode() const { return m_swapchain.hdrMode(); }
     const VkContext& context() const { return m_ctx; }
     const std::vector<PassTiming>& passTimings() const { return m_renderGraphs[m_lastCompletedSlot & 1u].timings(); }
+    f64 lastFrameGpuMs() const {
+        f64 sum = 0.0;
+        for (const auto& pt : passTimings()) sum += pt.gpuMs;
+        return sum;
+    }
     u32 width() const { return m_width; }
     u32 height() const { return m_height; }
     u32 renderWidth() const { return m_renderWidth; }
@@ -450,6 +455,7 @@ private:
     GpuImage m_defaultEnvMap{};
     GpuImage m_envMap{};
     std::string m_loadedEnvMapPath{};
+    std::string m_lastEnvPathRaw{};
     bool m_loadedEnvPreservesRadiance = false;
     bool m_envHasSolarPeak = false;
     float m_envStorageScale = 1.0f;
@@ -459,9 +465,9 @@ private:
     // Scene GPU buffers (host-written per-frame buffers double-buffered for 2-frames-in-flight)
     std::array<GpuBuffer, 2> m_cameraUBO{};
     std::array<GpuBuffer, 2> m_settingsUBO{};
-    MaterialUpload m_materialUpload;
+    std::array<MaterialUpload, 2> m_materialUpload{};
     ParticleWork m_particleWork;
-    GpuBuffer m_materialSSBO{};
+    std::array<GpuBuffer, 2> m_materialSSBO{};
     std::array<GpuBuffer, 2> m_instanceSSBO{};
     std::array<GpuBuffer, 2> m_emissiveSSBO{};
     std::array<GpuBuffer, 2> m_dynamicLightSSBO{};
@@ -476,7 +482,7 @@ private:
     GpuBuffer m_giReservoirPrev{};
     GpuBuffer m_radianceCacheSSBO{};
     GpuBuffer m_exposureSSBO{};
-    u32 m_materialCap = 0;
+    std::array<u32, 2> m_materialCap{0u, 0u};
     std::array<u32, 2> m_instanceCap{0u, 0u};
     std::array<bool, 2> m_instanceSlotSynced{false, false};
     std::array<u32, 2> m_emissiveCap{0u, 0u};
@@ -642,6 +648,7 @@ private:
             auto it=std::lower_bound(rooms.begin(),rooms.end(),eye.x-14.f,
                 [](const auto& light,float x){return light.posRadius.x<x;});
             for(;it!=rooms.end() && it->posRadius.x<eye.x+14.f;++it){
+                if(it->colorIntensity.w<=1e-4f)continue;
                 auto d=glm::vec3(it->posRadius)-eye;
                 // Downward pendants below the eye usually belong to a lower
                 // storey. Penalize rather than discard them near open stairs.

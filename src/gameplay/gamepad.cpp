@@ -36,16 +36,20 @@ PadInput Gamepad::poll(bool focused, float dt) {
         ready = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     }
     if (!ready) return {};
-    SDL_PumpEvents();
-    SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
-    if (device && !SDL_GamepadConnected(device)) {
-        SDL_CloseGamepad(device);
-        device = nullptr;
-        vibrating = armed = false;
-        retry = 0.f;
+    if (device) {
+        SDL_PumpEvents();
+        SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
+        if (!SDL_GamepadConnected(device)) {
+            SDL_CloseGamepad(device);
+            device = nullptr;
+            vibrating = armed = false;
+            retry = 0.f;
+        }
     }
     if (!device && (retry -= dt) <= 0.f) {
         retry = .5f;
+        SDL_PumpEvents();
+        SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
         int count = 0;
         auto ids = SDL_GetGamepads(&count);
         // Prefer a native PS5 pad when several devices are present.

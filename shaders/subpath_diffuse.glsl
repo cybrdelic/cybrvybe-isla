@@ -44,19 +44,9 @@ vec3 evalIndirectBounceBRDF(SurfaceSample surf, vec3 V, vec3 L, out float outPdf
     return diffTerm;
 }
 
-// The coastal study has a high rate of conflicting cells during movement.
-// Tags are odd and the table size is a power of two, so the XOR always
-// names a different in-range bucket. Validate the tag at every read.
-uint alternateRadianceIndex(uint home, uint tag) {
-    return home ^ (tag & (RADIANCE_CACHE_SIZE - 1u));
-}
-
+// 2-way associative radiance cache lookup (shared helper in common.glsl).
 uint diffuseRadianceIndex(vec3 pos, vec3 normal, uint lod, float size, out uint tag) {
-    uint home = hashRadianceCellLodWithTag(pos, normal, lod, size, tag);
-    if (((SPEC_COASTAL_SKY != 0u) || (uSettings.envMapParams.z < -1.5)) && radCache[home].keyTag != tag) {
-        return alternateRadianceIndex(home, tag);
-    }
-    return home;
+    return lookupRadianceCell2Way(pos, normal, lod, size, (SPEC_COASTAL_SKY != 0u) || (uSettings.envMapParams.z < -1.5), tag);
 }
 
 uint claimDiffuseCell(inout uint home, uint tag) {
@@ -108,6 +98,8 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
     // Recorder rays trace full multi-bounce GI to keep radCache 100% physically unbiased.
     uint maxDiffuse;
     if (SPEC_GI_ROLE == 1u) {
+        // Trace bounce 1 whenever bounce 0 misses radCache (corners < 14cm, rooms, dynamic fracture rims/rebar)
+        // so interiors & carved wall cavities receive true shadowed indirect light instead of unshadowed sky leaks!
         maxDiffuse = 1u;
     } else if (SPEC_GI_ROLE == 2u) {
         maxDiffuse = max(2u, uSettings.maxBounces);
@@ -118,8 +110,9 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
     }
 
     for (uint diffuseCount = 0u; diffuseCount <= maxDiffuse; ++diffuseCount) {
-        bool forceOpaque = (SPEC_FAST_PATH == 1u) || (diffuseCount >= 1u);
-        HitSurface hit = traceRayQueryIndirect(ro, rd, 0.0012, 500.0, 0x04u, forceOpaque);
+        bool forceOpaque = (SPEC_FAST_PATH != 0u) || (diffuseCount >= 1u);
+        float maxGiT = (SPEC_COASTAL_SKY != 0u && SPEC_GI_ROLE == 1u) ? 120.0 : 500.0;
+        HitSurface hit = traceRayQueryIndirect(ro, rd, 0.0012, maxGiT, 0x04u, forceOpaque);
 
         if (SPEC_GI_ROLE != 2u && diffuseCount == 0u && hit.hit) {
             outHitSky = false;
@@ -192,6 +185,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
 
         bool isCacheRoot = false;
         bool missedPrimaryCache = false;
+        bool hitCacheFast = false;
         bool isOpaqueCacheable = (matTrans < 0.1 && matSss < 0.1 && surf.roughness > 0.12);
         if (useRadCache && isOpaqueCacheable) {
             // 6-cascade world-anchored spatial-hash + L1-SH radiance cache query (0.04m..1.28m cascades + tent-filtered C^1 interpolation).
@@ -203,7 +197,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             }
             float camHitDist = length(hit.pos - uCam.position.xyz);
             float minCacheHitT = (SPEC_FAST_PATH != 0u)
-                ? (islaLeaf(matFlags) ? (qCellSize * 0.65) : max(qCellSize * 0.65, min(0.22, camHitDist * 0.08)))
+                ? (islaLeaf(matFlags) ? (qCellSize * 0.50) : max(qCellSize * 0.45, min(0.14, camHitDist * 0.06)))
                 : max(qCellSize * 0.90, min(fastSecondRay ? 0.24 : 0.32, camHitDist * 0.10));
             bool isTransientLight = (SPEC_FAST_PATH != 0u) ? false : ((uSettings.flags & (RF_LIGHTING_CUT | RF_CACHE_WARMING | RF_DYNAMIC_LIGHTING)) != 0u);
             bool singleFrame = (SPEC_FAST_PATH == 1u) || (uSettings.accumFrameCount <= 1u);
@@ -294,7 +288,8 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                             if (gSunB < 0.0) {
                                 if (SPEC_GI_ROLE == 1u) {
                                     vec3 jSunB = sampleSunDiskDir(sDirCheck, rand02(seed));
-                                    if (dot(hit.geomN, jSunB) < 0.0 && traceShadowOpaque(hit.pos - hit.geomN * 0.002, jSunB, 400.0)) {
+                                    float bSunMaxT = (SPEC_COASTAL_SKY != 0u) ? 220.0 : 400.0;
+                                    if (dot(hit.geomN, jSunB) < 0.0 && traceShadowOpaque(hit.pos - hit.geomN * 0.002, jSunB, bSunMaxT)) {
                                         float beamB = (SPEC_COASTAL_SKY != 0u) ? sampleCloudBeamMap(hit.pos, jSunB) : beamFraction(hit.pos);
                                         vec3 sunIrrB = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * beamB);
                                         backIrr = INV_PI * abs(dot(hit.geomN, jSunB)) * sunIrrB;
@@ -315,8 +310,10 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                             // Shade screen output smoothly from radCache (0 uncached 1-SPP recorder holes!) while continuing subpath
                             // with suffixThroughput = 1.0 to record 100% pure unbiased multi-bounce Monte Carlo samples into radCache!
                             throughput = vec3(0.0);
+                        } else if (SPEC_GI_ROLE == 1u) {
+                            hitCacheFast = true;
                         } else {
-                            if (SPEC_GI_ROLE != 1u && !queryPrimary && recordCacheSample) suffixRadiance += suffixThroughput * tail;
+                            if (!queryPrimary && recordCacheSample) suffixRadiance += suffixThroughput * tail;
                             break;
                         }
                     } else if (queryPrimary) {
@@ -357,6 +354,9 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                 }
             }
         }
+
+        // Exit bounce-0 cache hits immediately without a redundant second SER hardware shuffle inside grass-heavy warps.
+        if (SPEC_GI_ROLE == 1u && hitCacheFast) break;
 
         // Dedicated cache updater exits immediately if bounce 0 could not claim a cell.
         if (SPEC_GI_ROLE == 2u && diffuseCount == 0u && !recordCacheSample) break;
@@ -401,21 +401,26 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             bool back = matFlags > 0.01 && geomSun < 0.0;
             vec3 backOrigin = hit.pos - hit.geomN * 0.002;
             vec3 shadowOrigin = front ? offsetPos : backOrigin;
-            bool visible = (front || back) &&
-                           (forceOpaque ? traceShadowOpaque(shadowOrigin, jitterSun, 400.0)
-                                        : traceShadow(shadowOrigin, jitterSun, 400.0));
+            float indSunMaxT = (SPEC_COASTAL_SKY != 0u) ? 160.0 : 400.0;
+            float beam = 0.0;
+            float cSunPre = 1.0;
+            if (SPEC_COASTAL_SKY != 0u && (front || back)) {
+                cSunPre = sampleCloudBeamMap(offsetPos, jitterSun);
+            }
+            bool visible = (front || back) && (cSunPre > 1e-4) &&
+                           (forceOpaque ? traceShadowOpaque(shadowOrigin, jitterSun, indSunMaxT)
+                                        : traceShadow(shadowOrigin, jitterSun, indSunMaxT));
             bool visSun = front && visible;
-            if (front && back && !visible) {
-                visible = forceOpaque ? traceShadowOpaque(backOrigin, jitterSun, 400.0)
-                                      : traceShadow(backOrigin, jitterSun, 400.0);
+            if (front && back && !visible && cSunPre > 1e-4) {
+                visible = forceOpaque ? traceShadowOpaque(backOrigin, jitterSun, indSunMaxT)
+                                      : traceShadow(backOrigin, jitterSun, indSunMaxT);
             }
 
             // Both sides sample the atmospheric column at the front offset.
             // Only first-bounce coastal fronts and leaf backs use the grid.
-            float beam = 0.0;
             if (visible) {
                 if (SPEC_COASTAL_SKY != 0u) {
-                    beam = sampleCloudBeamMap(offsetPos, jitterSun);
+                    beam = cSunPre;
                 } else {
                     bool grid = diffuseCount == 0u && (visSun ? uSettings.envMapParams.z < -1.5 : leafHit);
                     beam = grid ? indirectBeam(offsetPos, jitterSun) : beamFraction(offsetPos);
@@ -515,10 +520,10 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
         if (uSettings.dynamicLightCount > 0u) {
             uint nDyn = min(uSettings.dynamicLightCount, 128u);
             float dlMax = cacheLMax * 20.0;
-            uint nEval = (nDyn <= 6u) ? nDyn : 1u;
-            float dynScale = (nDyn <= 6u) ? 1.0 : float(nDyn);
+            uint nEval = (SPEC_GI_ROLE == 1u || nDyn > 6u) ? 1u : nDyn;
+            float dynScale = (nEval == nDyn) ? 1.0 : float(nDyn);
             for (uint di = 0u; di < nEval; ++di) {
-                uint li = (nDyn <= 6u) ? di : min(nDyn - 1u, uint(rand01(seed) * float(nDyn)));
+                uint li = (nEval == nDyn) ? di : min(nDyn - 1u, uint(rand01(seed) * float(nDyn)));
                 vec3 dL; float dDist; vec3 dIrr;
                 if (!evalDynamicLightSample(dynamicLights[li], hit.pos, rand02(seed), dL, dDist, dIrr)) continue;
                 dIrr *= dynScale;

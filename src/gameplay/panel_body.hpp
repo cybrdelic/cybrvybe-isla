@@ -1,4 +1,5 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include "scene/mesh.hpp"
 #include <array>
 #include <cstring>
@@ -155,7 +156,7 @@ struct PanelBody {
                 }
             }
         };
-        static const bool serial=std::getenv("IV_SERIAL_PANELS")!=nullptr;
+        static const bool serial=aether::envCStr("IV_SERIAL_PANELS")!=nullptr;
         if(rest.size()>=16384 && cells.size()>=32 && !serial){
             std::for_each(std::execution::par,cells.begin(),cells.end(),collect);
             for(const auto& cell:cells)for(int j=0;j<8;++j){

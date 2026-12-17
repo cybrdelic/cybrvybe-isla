@@ -584,17 +584,20 @@ float worldCascadeDither(vec3 worldPos) {
     ivec3 ip = ivec3(floor(p));
     vec3 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    float h000 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,0,0)), 911u)) & 1023u);
-    float h100 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,0,0)), 911u)) & 1023u);
-    float h010 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,1,0)), 911u)) & 1023u);
-    float h110 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,1,0)), 911u)) & 1023u);
-    float h001 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,0,1)), 911u)) & 1023u);
-    float h101 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,0,1)), 911u)) & 1023u);
-    float h011 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,1,1)), 911u)) & 1023u);
-    float h111 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,1,1)), 911u)) & 1023u);
-    float h = mix(mix(mix(h000, h100, f.x), mix(h010, h110, f.x), f.y),
-                  mix(mix(h001, h101, f.x), mix(h011, h111, f.x), f.y), f.z);
-    return (h * (1.0 / 1023.0) - 0.5) * 0.22;
+    uvec3 b = uvec3(ip);
+    uint base0 = b.x * 374761393u + b.y * 668265263u + b.z * 2147483647u;
+    const uvec4 offs = uvec4(0u, 374761393u, 668265263u, 374761393u + 668265263u);
+    uvec4 h0 = (uvec4(base0) + offs) ^ 911u;
+    h0 = ((h0 >> 16u) ^ h0) * 0x45d9f3bu;
+    h0 = ((h0 >> 16u) ^ h0) & 1023u;
+    uvec4 h1 = (uvec4(base0 + 2147483647u) + offs) ^ 911u;
+    h1 = ((h1 >> 16u) ^ h1) * 0x45d9f3bu;
+    h1 = ((h1 >> 16u) ^ h1) & 1023u;
+    vec4 v0 = vec4(h0);
+    vec4 v1 = vec4(h1);
+    float z0 = mix(mix(v0.x, v0.y, f.x), mix(v0.z, v0.w, f.x), f.y);
+    float z1 = mix(mix(v1.x, v1.y, f.x), mix(v1.z, v1.w, f.x), f.y);
+    return (mix(z0, z1, f.z) * (1.0 / 1023.0) - 0.5) * 0.22;
 }
 
 // World-anchored spatial tent dither + gentle low-discrepancy R2 rotation:
@@ -637,7 +640,20 @@ uint hashRadianceCellLodWithTag(vec3 worldPos, vec3 N, uint lod, float cellSize,
     h2 *= 0x846ca68bu;
     h2 ^= h2 >> 13u;
     outTag = h2 | 1u; // non-zero tag marks occupied cell
-    return h % RADIANCE_CACHE_SIZE;
+    return h & (RADIANCE_CACHE_SIZE - 1u);
+}
+
+// Power-of-two alternate bucket for 2-way associative radiance cache probing (tags are always odd).
+uint alternateRadianceIndex(uint home, uint tag) {
+    return home ^ (tag & (RADIANCE_CACHE_SIZE - 1u));
+}
+
+uint lookupRadianceCell2Way(vec3 worldPos, vec3 N, uint lod, float cellSize, bool allowAlt, out uint outTag) {
+    uint home = hashRadianceCellLodWithTag(worldPos, N, lod, cellSize, outTag);
+    if (allowAlt && radCache[home].keyTag != outTag) {
+        return alternateRadianceIndex(home, outTag);
+    }
+    return home;
 }
 
 uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
@@ -712,7 +728,7 @@ float preExposureLMax() {
     ((mat).albedoTex < 0) && ((mat).proceduralType == 0u) && ( \
         ((mat).transmission > 0.25) \
         || ((met) > 0.7 && (rgh) < 0.22) \
-        || ((mat).clearcoat > 0.35 && (mat).clearcoatRoughness < 0.08 && luminance(baseAlb) < 0.15) \
+        || ((met) > 0.5 && (mat).clearcoat > 0.35 && (mat).clearcoatRoughness < 0.08 && luminance(baseAlb) < 0.15) \
         || ((mat).subsurfaceColor.w > 0.25) \
     ) \
 )
@@ -721,7 +737,7 @@ float preExposureLMax() {
     || ((mat).subsurfaceColor.w > 0.25) \
     || ((mat).clearcoat > 0.15) \
     || (isClothMaterial(mat) && (met) > 0.35 && (rgh) < 0.68) \
-    || ((mat).flags <= 0.15 && (((met) > 0.25 && (rgh) < 0.72) || (rgh) < 0.38)) \
+    || ((mat).flags <= 0.15 && (((met) > 0.25 && (rgh) < 0.72) || (rgh) < 0.26)) \
 )
 
 // --- Canonical 3D Temporal Froxel Volumetric Grid (320x180x128 exponential radial depth = 8x finer shafts & Venetian blind ribbons) ---

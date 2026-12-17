@@ -1,3 +1,4 @@
+#include "core/engine_config.hpp"
 #include "core/street_perf.hpp"
 #include <stdexcept>
 #include "physics/physics.hpp"
@@ -16,6 +17,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace aether {
 
@@ -50,7 +52,6 @@ void PhysicsWorld::snapshotPrevTransforms(Scene& scene) {
 }
 
 bool PhysicsWorld::step(Scene& scene, f32 dt, f32 totalTime) {
-    snapshotPrevTransforms(scene);
     if (paused) return false;
 
     // Step firebending projectile ray-swept collisions against static BVHs, rigid bodies & floors -> detonation shockwaves
@@ -227,6 +228,27 @@ static bool rayAABB(const glm::vec3& ro, const glm::vec3& invD, f32 tMax, const 
     return true;
 }
 
+static bool rayAABBEnter(const glm::vec3& ro, const glm::vec3& invD, f32 tMax,
+                         const glm::vec3& bmin, const glm::vec3& bmax, f32& outTNear) {
+    f32 t0 = 0.0f, t1 = tMax;
+    for (int a = 0; a < 3; ++a) {
+        f32 s0 = (bmin[a] - ro[a]) * invD[a];
+        f32 s1 = (bmax[a] - ro[a]) * invD[a];
+        if (invD[a] < 0.0f) std::swap(s0, s1);
+        t0 = std::max(t0, s0);
+        t1 = std::min(t1, s1);
+        if (t0 > t1) return false;
+    }
+    outTNear = t0;
+    return true;
+}
+
+void PhysicsWorld::publishPrebuiltMeshBVH(u32 meshId, std::shared_ptr<const StaticMeshBVH> bvh) const {
+    if (!bvh) return;
+    if (meshId >= m_meshBvhs.size()) m_meshBvhs.resize(static_cast<std::size_t>(meshId) + 1u);
+    m_meshBvhs[meshId] = std::move(bvh);
+}
+
 void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
     const auto& meshes = scene.meshes();
     const auto& reg = scene.registry();
@@ -256,22 +278,122 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
             for(int i=0;i<3;++i) extent+=glm::abs(glm::vec3(inst.world[i]))*half[i];
             inst.worldMin=center-extent;inst.worldMax=center+extent;
             inst.maxInvScale=1.f/minS;
+            inst.detSign=(glm::determinant(glm::mat3(inst.world))<0.0f)?-1.0f:1.0f;
             m_viewportInstances.push_back(inst);
             if(mr.castShadows) m_staticInstances.push_back(inst);
         }
         m_fragmentRevision=scene.fragmentRevision;
     };
+    auto syncDirtyStatic=[&](){
+        const auto& dirtyList = scene.dirtyStaticColliders;
+        if (dirtyList.size() < m_dirtyColliderCursor) m_dirtyColliderCursor = 0;
+        bool anyChanged = false;
+        const auto* mrPool = reg.components<MeshRenderer>();
+        const auto* tfPool = reg.components<Transform>();
+        for (std::size_t di = m_dirtyColliderCursor; di < dirtyList.size(); ++di) {
+            const Entity e = dirtyList[di];
+            auto it = m_entityStaticSlots.find(e);
+            if (it == m_entityStaticSlots.end()) {
+                // Dynamically revealed destruction/internal structural entity: append to incremental tail without full 42k rebuild!
+                if (!mrPool || !mrPool->has(e)) continue;
+                const auto& mr = mrPool->get(e);
+                if (!mr.visible || !mr.primaryVisible || mr.meshId >= meshes.size()) continue;
+                const MeshData& mesh = meshes[mr.meshId];
+                const bool skipVfx = reg.has<VisualEffect>(e) && !mesh.name.starts_with("FB_Int_")
+                    && (mesh.name == "Destr_SourceCut" || !(mesh.cutRevision && mesh.cutTriangles));
+                if (skipVfx || mesh.indices.size() < 3) continue;
+                glm::mat4 world = (tfPool && tfPool->has(e)) ? tfPool->get(e).matrix() : glm::mat4(1.0f);
+                f32 sx = glm::length(glm::vec3(world[0]));
+                f32 sy = glm::length(glm::vec3(world[1]));
+                f32 sz = glm::length(glm::vec3(world[2]));
+                f32 minS = std::min({sx, sy, sz});
+                if (minS < 1e-4f) continue;
+                glm::vec3 half = 0.5f * (mesh.aabbMax - mesh.aabbMin);
+                glm::vec3 center = glm::vec3(world * glm::vec4(0.5f * (mesh.aabbMax + mesh.aabbMin), 1.0f));
+                glm::vec3 extent(0.0f);
+                for (int ax = 0; ax < 3; ++ax) extent += glm::abs(glm::vec3(world[ax])) * half[ax];
+                StaticColliderInstance added{};
+                added.entity = e;
+                added.meshId = mr.meshId;
+                added.world = world;
+                added.invWorld = glm::inverse(world);
+                added.worldMin = center - extent;
+                added.worldMax = center + extent;
+                added.maxInvScale = 1.0f / minS;
+                added.detSign = (glm::determinant(glm::mat3(world)) < 0.0f) ? -1.0f : 1.0f;
+                u32 newS = ~0u, newV = ~0u;
+                // Insert right before fragment suffix so syncFragments() preserves dynamically added structural members!
+                if (mr.castShadows) {
+                    newS = static_cast<u32>(m_staticEnd);
+                    m_staticInstances.insert(m_staticInstances.begin() + static_cast<std::ptrdiff_t>(m_staticEnd), added);
+                    ++m_staticEnd;
+                    m_movedStaticSlots.push_back(newS);
+                }
+                newV = static_cast<u32>(m_viewEnd);
+                m_viewportInstances.insert(m_viewportInstances.begin() + static_cast<std::ptrdiff_t>(m_viewEnd), added);
+                ++m_viewEnd;
+                m_entityStaticSlots[e] = {newS, newV};
+                anyChanged = true;
+                continue;
+            }
+            const u32 sIdx = it->second.first;
+            const u32 vIdx = it->second.second;
+            if (!mrPool || !mrPool->has(e)) continue;
+            const auto& mr = mrPool->get(e);
+            if (mr.meshId >= meshes.size()) continue;
+            const MeshData& mesh = meshes[mr.meshId];
+            glm::mat4 world = (tfPool && tfPool->has(e)) ? tfPool->get(e).matrix() : glm::mat4(1.0f);
+            f32 sx = glm::length(glm::vec3(world[0]));
+            f32 sy = glm::length(glm::vec3(world[1]));
+            f32 sz = glm::length(glm::vec3(world[2]));
+            f32 minS = std::max(1e-4f, std::min({sx, sy, sz}));
+            glm::vec3 half = 0.5f * (mesh.aabbMax - mesh.aabbMin);
+            glm::vec3 center = glm::vec3(world * glm::vec4(0.5f * (mesh.aabbMax + mesh.aabbMin), 1.0f));
+            glm::vec3 extent(0.0f);
+            for (int ax = 0; ax < 3; ++ax) extent += glm::abs(glm::vec3(world[ax])) * half[ax];
+            StaticColliderInstance updated{};
+            updated.entity = e;
+            updated.meshId = mr.meshId;
+            updated.world = world;
+            updated.invWorld = glm::inverse(world);
+            const bool skipVfxUpd = reg.has<VisualEffect>(e) && !mesh.name.starts_with("FB_Int_")
+                && (mesh.name == "Destr_SourceCut" || !(mesh.cutRevision && mesh.cutTriangles));
+            const bool activeCollider = mr.visible && mr.primaryVisible && !skipVfxUpd;
+            updated.worldMin = !activeCollider ? glm::vec3(1e9f) : (center - extent);
+            updated.worldMax = !activeCollider ? glm::vec3(-1e9f) : (center + extent);
+            updated.maxInvScale = 1.0f / minS;
+            updated.detSign = (glm::determinant(glm::mat3(world)) < 0.0f) ? -1.0f : 1.0f;
+            if (sIdx < m_staticEnd) {
+                const bool moved = (m_staticInstances[sIdx].worldMin != updated.worldMin || m_staticInstances[sIdx].worldMax != updated.worldMax);
+                m_staticInstances[sIdx] = updated;
+                if (moved && std::find(m_movedStaticSlots.begin(), m_movedStaticSlots.end(), sIdx) == m_movedStaticSlots.end()) {
+                    m_movedStaticSlots.push_back(sIdx);
+                }
+                anyChanged = true;
+            }
+            if (vIdx < m_viewEnd) {
+                m_viewportInstances[vIdx] = updated;
+                anyChanged = true;
+            }
+        }
+        m_dirtyColliderCursor = dirtyList.size();
+        m_dirtyColliderRevision = scene.dirtyStaticColliderRevision;
+        if (anyChanged) {
+            for (auto& area : m_areas) area.lo = area.hi + 1.f;
+        }
+    };
     if (m_cachedClearVersion == scene.clearVersion() &&
         m_cachedTopoVersion == scene.topologyVersion() &&
         m_cachedTransformVersion == scene.colliderVersion() &&
-        m_cachedTexVersion == scene.textureVersion() &&
         m_cachedMeshCount == meshes.size() && m_allDoors.size()==scene.interactiveDoors().size()) {
+        if (m_dirtyColliderRevision != scene.dirtyStaticColliderRevision) syncDirtyStatic();
         if(m_fragmentRevision!=scene.fragmentRevision) syncFragments();
         return;
     }
     if (m_cachedClearVersion != scene.clearVersion() || meshes.size() < m_meshBvhs.size()) {
         m_meshBvhs.clear();
     }
+    ++m_fullStaticRebuildCount;
     m_meshBvhs.resize(meshes.size());
     m_allDoors.clear();m_doorReach.clear();
     for(const auto& d:scene.interactiveDoors()){
@@ -293,9 +415,15 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
     auto isPassThroughName = [&](const std::string& raw) -> bool {
         if (raw.empty()) return false;
         const std::string s = toLowerCopy(raw);
+        // Solid palm trunks/cortex/collars/sheaths must ALWAYS collide (only fronds/leaves/canopies are pass-through)!
+        if (s.find("cortex") != std::string::npos || s.find("trunk") != std::string::npos ||
+            s.find("palm collar") != std::string::npos || s.find("palm fibre") != std::string::npos) {
+            return false;
+        }
         static const char* kTokens[] = {
             "leaf", "leaves", "foliage", "bush", "shrub", "fern", "plant", "grass",
-            "ivy", "vine", "palm", "frond", "branch", "twig", "canopy", "weed", "flower",
+            "ivy", "vine", "frond", "palmcanopy", "palmspring", "palmbacklit", "filament",
+            "sheath margin", "spear", "branch", "twig", "canopy", "weed", "flower",
             "seedling", "twosided", "translucent", "mosscluster", "mi_moss", "berries",
             "curtain", "drape", "fabric", "cloth", "eyelash",
             "duff", "needle", "litter", "pinecone", "mushroom", "conk", "sedge", "rush",
@@ -356,10 +484,18 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
     }
 
     const bool isSimForest = (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
-    m_staticInstances.reserve(isSimForest ? std::min<std::size_t>(mrCount, 2048u) : mrCount);
+    const std::size_t reserveCap = isSimForest ? std::min<std::size_t>(mrCount, 2048u) : mrCount;
+    m_staticInstances.reserve(reserveCap);
+    m_entityStaticSlots.clear();
+    m_entityStaticSlots.reserve(reserveCap);
+    m_movedStaticSlots.clear();
+    std::unordered_set<Entity> doorEntities;
+    for (const auto& d : scene.interactiveDoors()) {
+        for (const auto& entry : d.prop.entries) doorEntities.insert(entry.entity);
+    }
     for (Entity e : reg.view<MeshRenderer>()) {
         if (reg.has<RigidBody>(e) || reg.has<ClothBody>(e) || reg.has<SkinnedMesh>(e)) continue;
-        if (scene.isInteractiveDoorEntity(e)) continue;
+        if (!doorEntities.empty() && doorEntities.count(e)) continue;
         if (reg.has<AnimatedNode>(e)) {
             const auto& an = reg.get<AnimatedNode>(e);
             if (an.playing || (an.skeletonId < scene.skeletons().size() && scene.skeletons()[an.skeletonId].externalPoseMode)) continue;
@@ -373,13 +509,13 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
             mats[mr.materialId].gpu.gltfAlphaMode <= 1u);
         if (!mr.visible || !mr.primaryVisible) continue;
         const MeshData& mesh = meshes[mr.meshId];
-        if(reg.has<VisualEffect>(e) && (mesh.name=="Destr_SourceCut" || !(mesh.cutRevision && mesh.cutTriangles))) continue;
+        if(reg.has<VisualEffect>(e) && !mesh.name.starts_with("FB_Int_") && (mesh.name=="Destr_SourceCut" || !(mesh.cutRevision && mesh.cutTriangles))) continue;
         if (mesh.indices.size()<3 || (mesh.dynamic && !mesh.cutRevision)) continue;
         const bool solid = (mr.castShadows || allowGlassCollider || allowGroundCollider)
             && (!meshSkip[mr.meshId] || allowGroundCollider)
             && (!mesh.alphaTested || allowGlassCollider || (allowGroundCollider && (mr.materialId >= mats.size() || mats[mr.materialId].gpu.gltfAlphaMode <= 1u)))
             && (mr.materialId >= mats.size() || !matSkip[mr.materialId] || allowGroundCollider);
-        // Performance fast-path for SimulatureForest: skip tens of thousands of pass-through canopy boughs & flora BEFORE 4x4 matrix inversion!
+        // Performance fast-path for SimulatureForest: skip tens of thousands of pass-through canopy boughs & flora BEFORE 4x4 matrix inversion & viewport BVH insertion!
         if (isSimForest && !solid) continue;
 
         glm::mat4 world = reg.has<Transform>(e) ? reg.get<Transform>(e).matrix() : glm::mat4(1.0f);
@@ -410,13 +546,22 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
         inst.worldMin = wMin;
         inst.worldMax = wMax;
         inst.maxInvScale = 1.0f / minS;
+        inst.detSign = (glm::determinant(glm::mat3(world)) < 0.0f) ? -1.0f : 1.0f;
+        const u32 vSlot = static_cast<u32>(m_viewportInstances.size());
         m_viewportInstances.push_back(inst);
-        if (solid) m_staticInstances.push_back(inst);
+        u32 sSlot = ~0u;
+        if (solid) {
+            sSlot = static_cast<u32>(m_staticInstances.size());
+            m_staticInstances.push_back(inst);
+        }
+        m_entityStaticSlots.emplace(e, std::pair<u32, u32>{sSlot, vSlot});
     }
 
     m_staticEnd=m_staticInstances.size();m_viewEnd=m_viewportInstances.size();
     rebuildAreaTree();
     syncFragments();
+    m_dirtyColliderRevision = scene.dirtyStaticColliderRevision;
+    m_dirtyColliderCursor = scene.dirtyStaticColliders.size();
     m_cachedClearVersion = scene.clearVersion();
     m_cachedTopoVersion = scene.topologyVersion();
     m_cachedTransformVersion = scene.colliderVersion();
@@ -956,9 +1101,11 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
     auto& reg = scene.registry();
     const auto& bodies = reg.view<RigidBody>();
 
+    bool anyDynamicBody = false;
     for (Entity e : bodies) {
         auto& rb = reg.get<RigidBody>(e);
         if (rb.isStatic || rb.isKinematic || rb.invMass <= 0.0f) continue;
+        anyDynamicBody = true;
         auto& tf = reg.get<Transform>(e);
 
         rb.velocity += (gravity + evalFireForcesAccelAt(scene, tf.position)) * subDt;
@@ -989,6 +1136,7 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
             tf.rotation = glm::normalize(dq * tf.rotation);
         }
     }
+    if (!anyDynamicBody) return;
 
     // Contact generation (O(N) 3D spatial hash broadphase when > 64 bodies -> 1000+ rigid balls in <0.5 ms!)
     std::vector<Contact> contacts;
@@ -1251,7 +1399,8 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
             std::vector<StaticSphereContact> staticContacts;
             glm::vec3 sp = tf.position;
             const f32 rad = col.radius;
-            for (const auto& inst : m_staticInstances) {
+            const auto& sphereCandidates = nearby(sp - glm::vec3(rad), sp + glm::vec3(rad));
+            for (const auto& inst : sphereCandidates) {
                 if (!sphereOverlapAABB(sp, rad, inst.worldMin, inst.worldMax)) continue;
                 if(reg.has<MeshRenderer>(inst.entity) && !reg.get<MeshRenderer>(inst.entity).visible) continue;
                 ensureMeshBVH(scene, inst.meshId);
@@ -1444,9 +1593,11 @@ const PhysicsWorld::QueryArea& PhysicsWorld::queryArea(glm::vec3 lo,glm::vec3 hi
         else for(size_t k=node.start;k<node.start+node.count;++k)select(m_areaOrder[k]);
     };
     if(!m_areaTree.empty())visit(visit,0);
+    for (u32 movedIdx : m_movedStaticSlots) select(movedIdx);
     std::sort(ids.begin(),ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     for(size_t i=m_staticEnd;i<m_staticInstances.size();++i)select(i);
-    if(street_perf::enabled && std::getenv("IV_CHECK_AREA_TREE")){
+    if(street_perf::enabled && aether::envCStr("IV_CHECK_AREA_TREE")){
         size_t k=0;
         for(size_t i=0;i<m_staticInstances.size();++i){
             auto& v=m_staticInstances[i];
@@ -1533,8 +1684,8 @@ PhysicsRayHit PhysicsWorld::sweepCamera(const Scene& scene, glm::vec3 from, glm:
     auto away=[](glm::vec3 a,glm::vec3 b,glm::vec3 l,glm::vec3 h){
         return glm::any(glm::lessThan(b,l)) || glm::any(glm::greaterThan(a,h));
     };
-    static const bool trace=street_perf::enabled && std::getenv("IV_CHECK_SWEEP");
-    static const bool baseline=std::getenv("IV_BOX_SWEEP")!=nullptr;
+    static const bool trace=street_perf::enabled && aether::envCStr("IV_CHECK_SWEEP");
+    static const bool baseline=aether::envCStr("IV_BOX_SWEEP")!=nullptr;
     auto scan=[&](bool roundBounds){
         for (const auto& inst : nearby(lo,hi)) {
             if (away(inst.worldMin,inst.worldMax,lo,hi)) continue;
@@ -1860,8 +2011,8 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
                  nearby(glm::min(origin,end)-.002f,glm::max(origin,end)+.002f);
         // Long rays (particularly acoustic reflections) exceed the area cache.
         // Preserve source order for equal distances. Test dynamic suffix separately.
-        static const bool linear=std::getenv("IV_LINEAR_LONG_RAYS")!=nullptr;
-        static const bool verify=street_perf::enabled && std::getenv("IV_CHECK_AREA_TREE");
+        static const bool linear=aether::envCStr("IV_LINEAR_LONG_RAYS")!=nullptr;
+        static const bool verify=street_perf::enabled && aether::envCStr("IV_CHECK_AREA_TREE");
         const bool indexed=!linear && &candidates==&m_staticInstances && !m_areaTree.empty();
         thread_local std::vector<size_t> matches;
         if(indexed){
@@ -1885,7 +2036,9 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
                     if(overlaps(m_areaOrder[k]))matches.push_back(m_areaOrder[k]);
             };
             visit(visit,0);
+            for (u32 movedIdx : m_movedStaticSlots) if (overlaps(movedIdx)) matches.push_back(movedIdx);
             std::sort(matches.begin(),matches.end());
+            matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
             for(size_t i=m_staticEnd;i<candidates.size();++i)if(overlaps(i))matches.push_back(i);
             if(verify){
                 size_t k=0;
@@ -1894,12 +2047,13 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
                 if(k!=matches.size())throw std::logic_error("duplicate long ray hit");
             }
         }
+        const auto* mrPool = scene.registry().components<MeshRenderer>();
         for(size_t ci=0,cn=indexed?matches.size():candidates.size();ci<cn;++ci){
             const auto& inst=candidates[indexed?matches[ci]:ci];
             if (isIgnored(inst.entity)) continue;
             if (!rayAABB(origin, invW, best.distance, inst.worldMin, inst.worldMax)) continue;
-            if (!viewportPick && inst.entity != INVALID_ENTITY && scene.registry().has<MeshRenderer>(inst.entity) &&
-                !scene.registry().get<MeshRenderer>(inst.entity).visible) continue;
+            if (!viewportPick && inst.entity != INVALID_ENTITY && mrPool && mrPool->has(inst.entity) &&
+                !mrPool->get(inst.entity).visible) continue;
             ensureMeshBVH(scene, inst.meshId);
             if (!m_meshBvhs[inst.meshId]) continue;
             const auto bvh = m_meshBvhs[inst.meshId]->view();
@@ -1912,14 +2066,19 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
                             std::abs(rd.y) > 1e-8f ? 1.0f / rd.y : 1e8f,
                             std::abs(rd.z) > 1e-8f ? 1.0f / rd.z : 1e8f);
 
-            const f32 detSign = (glm::determinant(glm::mat3(inst.world)) < 0.0f) ? -1.0f : 1.0f;
-            thread_local std::vector<u32> rayStack;
-            rayStack.assign(1,0u);
+            const f32 detSign = inst.detSign;
+            struct BvhStackEntry { u32 node; f32 tNear; };
+            thread_local std::vector<BvhStackEntry> rayStack;
+            rayStack.clear();
+            f32 rootNear = 0.0f;
+            if (rayAABBEnter(ro, invRd, best.distance + 1e-3f, bvh.nodes[0].bmin, bvh.nodes[0].bmax, rootNear)) {
+                rayStack.push_back({0u, rootNear});
+            }
             while (!rayStack.empty()) {
-                const auto& node=bvh.nodes[rayStack.back()];
+                const auto cur = rayStack.back();
                 rayStack.pop_back();
-                // Since rd = invWorld * d (unnormalized) and |d| == 1, tLocal is already exact world-space meters!
-                if (!rayAABB(ro, invRd, best.distance + 1e-3f, node.bmin, node.bmax)) continue;
+                if (cur.tNear > best.distance + 1e-3f) continue;
+                const auto& node = bvh.nodes[cur.node];
                 if (node.triCount > 0u) {
                     for (u32 k = 0; k < node.triCount; ++k) {
                         u32 ti = bvh.triIndices[node.leftFirst + k];
@@ -1950,8 +2109,21 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
                         }
                     }
                 } else {
-                    rayStack.push_back(node.leftFirst);
-                    rayStack.push_back(node.leftFirst+1u);
+                    const u32 c0 = node.leftFirst;
+                    const u32 c1 = c0 + 1u;
+                    f32 t0 = 0.0f, t1 = 0.0f;
+                    const f32 limit = best.distance + 1e-3f;
+                    const bool h0 = rayAABBEnter(ro, invRd, limit, bvh.nodes[c0].bmin, bvh.nodes[c0].bmax, t0);
+                    const bool h1 = rayAABBEnter(ro, invRd, limit, bvh.nodes[c1].bmin, bvh.nodes[c1].bmax, t1);
+                    if (h0 && h1) {
+                        // Push farther child first so nearer child pops first and shrinks best.distance early!
+                        if (t0 < t1) { rayStack.push_back({c1, t1}); rayStack.push_back({c0, t0}); }
+                        else         { rayStack.push_back({c0, t0}); rayStack.push_back({c1, t1}); }
+                    } else if (h0) {
+                        rayStack.push_back({c0, t0});
+                    } else if (h1) {
+                        rayStack.push_back({c1, t1});
+                    }
                 }
             }
         }
@@ -2099,7 +2271,8 @@ void PhysicsWorld::moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm:
                         }
                     }
                 }
-                for (const auto& inst : m_staticInstances) {
+                const auto& capCandidates = nearby(sp - glm::vec3(radius), sp + glm::vec3(radius));
+                for (const auto& inst : capCandidates) {
                     if (!sphereOverlapAABB(sp, radius, inst.worldMin, inst.worldMax)) continue;
                     if (inst.entity != INVALID_ENTITY && scene.registry().has<MeshRenderer>(inst.entity) &&
                         !scene.registry().get<MeshRenderer>(inst.entity).visible) continue;

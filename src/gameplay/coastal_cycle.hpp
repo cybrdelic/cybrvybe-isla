@@ -1,4 +1,5 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include "scene/isla_vista/breeze.hpp"
 #include "renderer/renderer.hpp"
 #include <array>
@@ -10,10 +11,19 @@ struct Tide {
     float height,dx,dz;
 };
 inline Tide swell(glm::vec3 p,float time,float storm){
-    float a=.26f*p.z+.09f*p.x+1.64f*time,b=.51f*p.z-.14f*p.x+2.28f*time;
-    float h=.12f+.13f*storm;
-    return {h*(std::sin(a)+.34f*std::sin(b))+.085f*std::sin(.042f*time),
-            h*(.09f*std::cos(a)-.0476f*std::cos(b)),h*(.26f*std::cos(a)+.1734f*std::cos(b))};
+    // Fade geometric vertex swell smoothly out beyond nearshore Z=130..210m so distant ocean
+    // stays silk-flat and delegates all horizon waves to the ray-footprint Nyquist-filtered shader.
+    const float nearFade = 1.f - glm::smoothstep(130.f, 210.f, p.z);
+    if (nearFade <= 1e-4f) return {0.f, 0.f, 0.f};
+    const float a = .21f*p.z + .07f*p.x + 1.48f*time;
+    const float b = .37f*p.z - .13f*p.x + 1.97f*time;
+    const float c = .15f*p.z + .19f*p.x + 1.19f*time;
+    const float h = (.085f + .095f*storm) * nearFade;
+    return {
+        h*(std::sin(a) + .42f*std::sin(b) + .28f*std::sin(c)) + .04f*nearFade*std::sin(.042f*time),
+        h*(.07f*std::cos(a) - .0546f*std::cos(b) + .0532f*std::cos(c)),
+        h*(.21f*std::cos(a) + .1554f*std::cos(b) + .0420f*std::cos(c))
+    };
 }
 struct CoastalCycle {
     bool running=false;
@@ -59,7 +69,7 @@ struct CoastalCycle {
             initial={env.sunDir,env.sunColor,env.sunIntensity,env.envMapIntensity,env.cloudCover,env.cloudOffset,
                 env.fogDensity,windSpeed,settings.rainIntensity,settings.rainWetness,settings.puddleCoverage};
             // Prepare the hidden pool during play setup, before moving through the district.
-            if(std::getenv("IV_CPU_RAIN") || street_perf::baseline) scene.prepareStormRain();
+            if(aether::envCStr("IV_CPU_RAIN") || street_perf::baseline) scene.prepareStormRain();
             wet=initial.film;
             brush.point=pos;
             auto& reg=scene.registry();
@@ -82,11 +92,11 @@ struct CoastalCycle {
         brush={pos,vel,car?1.65f:.67f};
         // A weather front takes six minutes to pass. Surface water persists
         // after the cloud passes and dries more slowly in shade.
-        static const bool autoWeather = std::getenv("IV_AUTO_WEATHER") != nullptr;
+        static const bool autoWeather = aether::envCStr("IV_AUTO_WEATHER") != nullptr;
         float cover=autoWeather ? glm::smoothstep(.12f,.92f,-std::cos(time*.017453293f)) : 0.f;
         float rain=autoWeather ? std::max(initial.rain,.73f*glm::smoothstep(.58f,.98f,cover)) : initial.rain;
-        static const bool testStorm=std::getenv("CYBRVYBE_AGENT_SESSION") && std::getenv("IV_FORCE_STORM");
-        static const bool residualWet=std::getenv("CYBRVYBE_AGENT_SESSION") && std::getenv("IV_RESIDUAL_WET");
+        static const bool testStorm=aether::envCStr("CYBRVYBE_AGENT_SESSION") && aether::envCStr("IV_FORCE_STORM");
+        static const bool residualWet=aether::envCStr("CYBRVYBE_AGENT_SESSION") && aether::envCStr("IV_RESIDUAL_WET");
         if(testStorm){cover=1.f;rain=.73f;wet=.88f;}
         else if(residualWet){cover=0.06f;rain=0.f;wet=0.72f;}
         float daylight=.5f+.5f*std::cos(time*.005236f);

@@ -30,12 +30,12 @@ def compile_check(path):
     flags=' '.join(l.split(' = ')[1] for l in rule.splitlines() if l.startswith(('  DEFINES','  INCLUDES')))
     run(f'{dev} && cl /nologo /EHsc /std:c++20 /Zs /utf-8 /DNDEBUG /MD /bigobj {flags} "{root/path}"',name,root/'build-fast')
 def correctness():
-    ast.parse(read('src/scene/isla_vista/build_vehicles_rt.py'))
+    ast.parse(read('tools/isla_vista_lab/build_vehicles_rt.py'))
     shader=section('src/gpu/shader_compiler.cpp','class ShaderIncluder','static std::atomic<int> g_glslangRefCount')
     contact=section('src/physics/physics.cpp','static bool boxContact','PhysicsRayHit PhysicsWorld::sweepCamera')
     triangle=section('src/physics/physics.cpp','static glm::vec3 closestPointOnTriangle','\n}\n')+'\n}\n'
     sweep=section('src/physics/physics.cpp','                float t=0;\n                for (int iter=0;iter<32','\n            }\n        }\n    }\n    // Live O(N) camera sweep')
-    pair=section('src/gameplay/vehicle_sim.cpp','static void resolvePairs','void VehicleManager::syncVehicleTransforms')
+    pair=section('src/gameplay/vehicle_damage.cpp','void resolvePairs','} // namespace veh_detail')
     code=r'''
 #include <filesystem>
 #include <fstream>

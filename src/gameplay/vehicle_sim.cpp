@@ -1,83 +1,7 @@
-#include "gameplay/del_playa_route.hpp"
-#include "gameplay/vehicle_sim.hpp"
-#include "gameplay/trial_store.hpp"
-#include "gameplay/vehicle_dynamics.hpp"
-#include "gameplay/destruction.hpp"
-#include "scene/gltf_loader.hpp"
-#include "gameplay/camera.hpp"
-#include "core/log.hpp"
-#include "core/job_system.hpp"
-
-#include <algorithm>
-#include <execution>
-#include "core/street_perf.hpp"
-#include <cmath>
-#include <filesystem>
-#include <glm/gtc/matrix_transform.hpp>
-#include <string_view>
+#include "gameplay/vehicle_internal.hpp"
 
 namespace aether {
-
-namespace {
-
-// Cut the visible world-space panel before its animation group moves away.
-// Entries that cannot be cut keep their original mesh and transform.
-bool breakPanel(Scene& scene,DestructionSystem* destruction,Scene::DynamicPropGroup& group,
-                bool& broken,glm::vec3 point,glm::vec3 impulse,glm::vec3 velocity){
-    if(!destruction || broken || group.entries.empty()) return false;
-    const auto before=group.entries.size();
-    std::erase_if(group.entries,[&](const auto& entry){
-        const auto& reg=scene.registry();
-        const auto& tf=reg.get<Transform>(entry.entity);
-        const auto& mesh=scene.meshes()[reg.get<MeshRenderer>(entry.entity).meshId];
-        if(std::abs(tf.scale.x*tf.scale.y*tf.scale.z)<1.e-12f) return false;
-        const glm::vec3 p=glm::inverse(tf.matrix())*glm::vec4(point,1);
-        const float reach=std::clamp(.38f+.22f*glm::length(impulse),.45f,1.35f);
-        if(glm::length((p-glm::clamp(p,mesh.aabbMin,mesh.aabbMax))*tf.scale)>reach) return false;
-        return destruction->fractureEntity(scene,entry.entity,point,impulse,velocity,true);
-    });
-    broken=group.entries.empty();
-    return group.entries.size()!=before;
-}
-bool breakSide(Scene& scene,DestructionSystem* destruction,DrivableVehicle& v,bool left,
-               glm::vec3 point,glm::vec3 impulse,glm::vec3 velocity){
-    auto& pane=left?v.leftPane:v.rightPane;
-    auto& flag=left?v.leftBroken:v.rightBroken;
-    if(flag) return false;
-    if(pane.entries.empty()) return breakPanel(scene,destruction,v.glassSideGroup,v.sideGlassBroken,point,impulse,velocity);
-    return breakPanel(scene,destruction,pane,flag,point,impulse,velocity);
-}
-// Deform the actual outer panel in world metres. Transport normals through
-// the inverse transpose of the displacement gradient, preserving authored seams.
-void dentPanels(Scene& scene,DrivableVehicle& v,glm::vec3 at,glm::vec3 inward,float depth,float radius){
-    if(v.trafficDir!=0 || depth<=0 || glm::length(inward)<.01f) return;
-    const auto push=glm::normalize(inward)*std::min(depth,.24f*radius);
-    for(auto* group:{&v.bodyGroup,&v.frontCrushGroup,&v.rearCrushGroup,&v.doorFLGroup,&v.doorFRGroup}){
-        for(const auto& entry:group->entries){
-            auto& reg=scene.registry();
-            auto& m=scene.meshes()[reg.get<MeshRenderer>(entry.entity).meshId];
-            if(!m.dynamic) continue;
-            {
-                auto& tf=reg.get<Transform>(entry.entity);
-                glm::vec3 local=glm::inverse(tf.matrix())*glm::vec4(at,1);
-                if(glm::length((glm::clamp(local,m.aabbMin,m.aabbMax)-local)*tf.scale)>radius) continue;
-            }
-            const auto world=reg.get<Transform>(entry.entity).matrix();
-            const auto linear=glm::mat3(world);
-            if(std::abs(glm::determinant(linear))<1e-12f) continue;
-            const auto scale=glm::vec3(glm::length(linear[0]),glm::length(linear[1]),glm::length(linear[2]));
-            auto& panel=v.panels[reg.get<MeshRenderer>(entry.entity).meshId];
-            if(panel.rest.empty()) panel.bind(m,scale);
-            panel.impact(glm::vec3(glm::inverse(world)*glm::vec4(at,1))*panel.scale,
-                         (glm::inverse(linear)*push)*panel.scale,radius);
-        }
-    }
-}
-
-constexpr f32 kG = 9.80665f;
-constexpr f32 kRpmPerRadS = 60.0f / 6.28318530718f;
-constexpr f32 kSubstepDt = 1.0f / 240.0f;
-
+namespace veh_detail {
 f32 lookupCurve(const std::vector<std::pair<f32, f32>>& curve, f32 x) {
     if (curve.empty()) return 0.0f;
     if (x <= curve.front().first) return curve.front().second;
@@ -130,242 +54,14 @@ bool rayBoxIntersect(const glm::vec3& ro, const glm::vec3& rd, const glm::vec3& 
     return true;
 }
 
-VehicleProfile makeSupraProfile() {
-    VehicleProfile p{};
-    p.id = "supra27_rt";
-    p.displayName = "Toyota Supra (2JZ-GTE)";
-    p.glbRelPath = "assets/isla_vista/vehicles/supra27_rt.glb";
-    p.kind = 0;
-    p.mass = 1510.0f;
-    p.length = 4.521f;
-    p.width = 2.02f;
-    p.height = 1.275f;
-    p.wheelbase = 2.550f;
-    p.track = 1.523f;
-    p.cgHeight = 0.44f;
-    p.frontFraction = 0.53f;
-    p.unsprung[0] = 36.0f; p.unsprung[1] = 38.0f;
-    p.spring[0] = 52000.0f; p.spring[1] = 48000.0f;
-    p.damper[0] = 4400.0f; p.damper[1] = 4200.0f;
-    p.antiroll[0] = 16500.0f; p.antiroll[1] = 13500.0f;
-    p.tireRate = 255000.0f;
-    p.travel = 0.090f;
-    p.grip = 1.22f;
-    p.lateralGripRatio = 0.94f;
-    p.dragArea = 0.62f;
-    p.rolling = 0.012f;
-    p.coldKPa = 240.0f;
-    p.ratedNm = 445.0f;
-    p.idleRPM = 820.0f;
-    p.redlineRPM = 7200.0f;
-    p.stallRPM = 2800.0f;
-    p.finalDrive = 3.133f;
-    p.reverseRatio = 3.280f;
-    p.gears = {3.827f, 2.360f, 1.685f, 1.312f, 1.000f, 0.793f};
-    p.torqueCurve = {
-        {0.0f, 0.0f}, {800.0f, 195.0f}, {1800.0f, 265.0f}, {3000.0f, 380.0f},
-        {4200.0f, 445.0f}, {5400.0f, 435.0f}, {6400.0f, 390.0f}, {7000.0f, 330.0f}, {7400.0f, 0.0f}
-    };
-    p.efficiency = 0.94f;
-    p.frontDriveMin = 0.0f; // Pure RWD Torsen LSD!
-    p.frontDriveMax = 0.0f;
-    p.hasTurbo = true;
-    p.hasDoors = true;
-    p.solidAxles = false;
-    p.driverSeatEyeLocal = {0.34f, 1.07f, -0.22f};
-    p.driverSeatHipLocal = {0.34f, 0.42f, -0.26f};
-    p.doorEntryAnchorLocal = {1.38f, 0.72f, 0.05f};
-    p.steeringTiltRad = 0.36f;
-    return p;
-}
+} // namespace veh_detail
 
-// Kind 3 is reserved by the on-foot trial recorder.
-VehicleProfile makeNovaProfile() {
-    VehicleProfile p{};
-    p.id = "nova80_rt";
-    p.displayName = "NOVA 80-X V12";
-    p.glbRelPath = "assets/isla_vista/vehicles/nova80_rt.glb";
-    p.kind = 4;
-    p.mass = 1240.f;
-    p.length = 4.881f;
-    p.width = 2.1501f;
-    p.height = 1.161f;
-    p.wheelbase = 2.86f;
-    p.track = 1.761f;
-    p.cgHeight = .39f;
-    p.frontFraction = .5f;
-    for (int axle = 0; axle < 2; ++axle) {
-        p.unsprung[axle] = 39.f;
-        p.spring[axle] = 68000.f;
-        p.damper[axle] = 4600.f;
-        p.antiroll[axle] = axle == 0 ? 15500.f : 12200.f;
-    }
-    p.tireRate = 235000.f;
-    p.travel = .11f;
-    p.grip = 1.18f;
-    p.dragArea = .661f;
-    p.rolling = .012f;
-    p.ratedNm = 432.18f;
-    p.idleRPM = 900.f;
-    // Match the prototype's 430 rad/s full throttle shift at 90% of range.
-    p.redlineRPM = 4462.f;
-    p.stallRPM = 1900.f;
-    p.finalDrive = 40.f/11.f;
-    p.gears = {3.f,2.f,43.f/29.f,39.f/33.f,35.f/37.f,.8f};
-    // Mean indicated torque across one firing interval, accounting for prototype losses.
-    p.torqueCurve = {{0.f,0.f},{900.f,421.58f},{1800.f,432.18f},
-                     {3400.f,429.75f},{5200.f,13.07f},{7200.f,0.f}};
-    p.frontDriveMin = p.frontDriveMax = 0.f;
-    p.hasDoors = false;
-    p.driverSeatEyeLocal = {.30f,.93f,-.04f};
-    p.driverSeatHipLocal = {.30f,.225f,-.045f};
-    p.doorEntryAnchorLocal = {1.38f,.65f,.04f};
-    return p;
-}
-
-VehicleProfile makeRav4Profile() {
-    // Exact Canadian 2008 Toyota RAV4 4WD spec from cybr-drive/vehicles/rav4.json!
-    VehicleProfile p{};
-    p.id = "rav4_47_rt";
-    p.displayName = "Toyota RAV4 4WD (2AZ-FE)";
-    p.glbRelPath = "assets/isla_vista/vehicles/rav4_47_rt.glb";
-    p.kind = 1;
-    p.mass = 1562.0f;
-    p.length = 4.650f;
-    p.width = 1.98f;
-    p.height = 1.687f;
-    p.wheelbase = 2.664f;
-    p.track = 1.560f;
-    p.cgHeight = 0.60f;
-    p.frontFraction = 0.57f;
-    p.unsprung[0] = 44.0f; p.unsprung[1] = 39.0f;
-    p.spring[0] = 38000.0f; p.spring[1] = 33000.0f;
-    p.damper[0] = 3200.0f; p.damper[1] = 2850.0f;
-    p.antiroll[0] = 9800.0f; p.antiroll[1] = 3500.0f;
-    p.tireRate = 212000.0f;
-    p.travel = 0.115f;
-    p.grip = 1.06f;
-    p.lateralGripRatio = 0.85f;
-    p.dragArea = 0.91f;
-    p.rolling = 0.0135f;
-    p.coldKPa = 220.0f;
-    p.ratedNm = 224.0f;
-    p.idleRPM = 740.0f;
-    p.redlineRPM = 6300.0f;
-    p.stallRPM = 2500.0f;
-    p.finalDrive = 3.080f;
-    p.reverseRatio = 3.141f;
-    p.gears = {3.938f, 2.194f, 1.411f, 1.019f};
-    p.torqueCurve = {
-        {0.0f, 0.0f}, {750.0f, 112.0f}, {1500.0f, 169.0f}, {2500.0f, 202.0f},
-        {4000.0f, 224.0f}, {5000.0f, 216.0f}, {6000.0f, 197.0f}, {6300.0f, 175.0f}, {6500.0f, 0.0f}
-    };
-    p.efficiency = 0.935f;
-    p.frontDriveMin = 0.50f;
-    p.frontDriveMax = 1.00f;
-    p.lockReleaseKmh = 40.0f;
-    p.hasTurbo = false;
-    p.hasDoors = true;
-    p.solidAxles = false;
-    p.driverSeatEyeLocal = {0.42f, 1.32f, 0.10f};
-    p.driverSeatHipLocal = {0.42f, 0.68f, 0.04f};
-    p.doorEntryAnchorLocal = {1.42f, 0.92f, 0.25f};
-    p.steeringTiltRad = 0.44f;
-    return p;
-}
-
-VehicleProfile makeWillysProfile() {
-    VehicleProfile p{};
-    p.id = "willys_mb_rt";
-    p.displayName = "1944 Willys MB 4x4";
-    p.glbRelPath = "assets/isla_vista/vehicles/willys_mb_rt.glb";
-    p.kind = 2;
-    p.mass = 1060.0f;
-    p.length = 3.370f;
-    p.width = 1.66f;
-    p.height = 1.679f;
-    p.wheelbase = 2.032f;
-    p.track = 1.225f;
-    p.cgHeight = 0.64f;
-    p.frontFraction = 0.51f;
-    p.unsprung[0] = 48.0f; p.unsprung[1] = 46.0f;
-    p.spring[0] = 28000.0f; p.spring[1] = 30000.0f;
-    p.damper[0] = 2400.0f; p.damper[1] = 2500.0f;
-    p.antiroll[0] = 4500.0f; p.antiroll[1] = 4500.0f;
-    p.tireRate = 185000.0f;
-    p.travel = 0.160f;
-    p.grip = 0.98f;
-    p.lateralGripRatio = 0.82f;
-    p.dragArea = 1.15f;
-    p.rolling = 0.017f;
-    p.coldKPa = 195.0f;
-    p.ratedNm = 148.0f;
-    p.idleRPM = 640.0f;
-    p.redlineRPM = 4200.0f;
-    p.stallRPM = 1750.0f;
-    p.finalDrive = 4.88f;
-    p.reverseRatio = 3.55f;
-    p.gears = {2.665f, 1.564f, 1.000f};
-    p.torqueCurve = {
-        {0.0f, 0.0f}, {600.0f, 110.0f}, {1400.0f, 138.0f}, {2000.0f, 148.0f},
-        {3000.0f, 132.0f}, {3800.0f, 108.0f}, {4400.0f, 0.0f}
-    };
-    p.efficiency = 0.90f;
-    p.frontDriveMin = 0.50f;
-    p.frontDriveMax = 0.50f;
-    p.hasTurbo = false;
-    p.hasDoors = false; // Authentic open-sided WWII Willys MB Jeep!
-    p.solidAxles = true;
-    p.driverSeatEyeLocal = {0.34f, 1.36f, -0.32f};
-    p.driverSeatHipLocal = {0.34f, 0.74f, -0.36f};
-    p.doorEntryAnchorLocal = {1.12f, 0.80f, -0.25f};
-    p.steeringTiltRad = 0.56f;
-    return p;
-}
-
-VehicleProfile makeVehicleProfile(u8 kind) {
-    switch (kind) {
-    case 0u: return makeSupraProfile();
-    case 1u: return makeRav4Profile();
-    case 2u: return makeWillysProfile();
-    case 4u: return makeNovaProfile();
-    default: return makeWillysProfile();
-    }
-}
-
-} // namespace
-
-void VehicleManager::appendHeadlights(Scene& scene) const {
-    // stepDynamicEffects restores the manual lights every frame. Transient
-    // beams must follow that reset, even when a parked car skips integration.
-    auto& lights = scene.dynamicLights();
-    for (const auto& v : m_vehicles) {
-        if (!v.headlightsOn || v.headLightsBroken || lights.size() >= MAX_DYNAMIC_LIGHTS) continue;
-        const bool vintage = v.profile.kind == 2u;
-        // Emit outside each optical cover. Preserve total power in the
-        // one-slot fallback and use the same crush transform as the reflectors.
-        const glm::vec3 center = vintage ? glm::vec3(.36f,.94f,1.43f) :
-            v.profile.kind==1 ? glm::vec3(.59f,.82f,2.16f) :
-            v.profile.kind==4 ? glm::vec3(.67f,.53f,2.30f) : glm::vec3(.60f,.64f,2.18f);
-        const int count=lights.size()+2<=MAX_DYNAMIC_LIGHTS ? 2 : 1;
-        const auto& frame = v.lightsHeadGroup.entries.empty() ? v.currentWorldMatrix : v.lightsHeadGroup.rootMatrix;
-        for(int k=0;k<count;++k) {
-            const float side=count==1 ? 0.f : (k==0 ? 1.f : -1.f);
-            DynamicLightGPU light{};
-            const auto origin=frame*glm::vec4(side*center.x,center.y,center.z,1);
-            const auto aim=v.currentWorldMatrix*glm::vec4(.009f*side,-.012f,1,0);
-            light.posRadius=glm::vec4(glm::vec3(origin),.066f);
-            light.dirSpot=glm::vec4(glm::normalize(glm::vec3(aim)),std::cos(glm::radians(32.f)));
-            light.spotParams=glm::vec4(std::cos(glm::radians(14.f)),78.f,1.f,vintage ? 1.f : 2.f);
-            light.colorIntensity=vintage ? glm::vec4(1,.79f,.51f,14000.f/count) : glm::vec4(1,.955f,.88f,26000.f/count);
-            lights.push_back(light);
-        }
-    }
-}
+using namespace veh_detail;
 
 void VehicleManager::clear() {
     m_vehicles.clear();
     m_sharedTemplates.clear();
+    m_cachedObbs.clear();
     walkers.clear();
     m_phase = SeatPhase::OnFoot;
     m_activeIdx = -1;
@@ -401,8 +97,8 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
     } else {
         const fs::path repoRoot = fs::path(AETHER_SHADER_DIR).parent_path();
         fs::path glbPath = repoRoot / prof.glbRelPath;
-        const char* lowPoly=std::getenv("IV_LOW_POLY_VEHICLES");
-        const char* legacyVeh=std::getenv("IV_LEGACY_VEHICLES");
+        const char* lowPoly=aether::envCStr("IV_LOW_POLY_VEHICLES");
+        const char* legacyVeh=aether::envCStr("IV_LEGACY_VEHICLES");
         if (lowPoly && std::string_view(lowPoly)=="1" && glbPath.parent_path().filename()=="vehicles") {
             const auto lean=glbPath.parent_path().parent_path()/"vehicles_opt"/glbPath.filename();
             if (fs::is_regular_file(lean)) glbPath=lean;
@@ -538,6 +234,7 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
 
     DrivableVehicle v{};
     v.profile = prof;
+    v.sharedMeshInstance = sharedTraffic;
     v.rpm = prof.idleRPM;
     v.cgOffset = (prof.frontFraction - 0.5f) * prof.wheelbase;
     v.driveFront = prof.frontDriveMax;
@@ -615,8 +312,13 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
             }
         };
 
-        if(nm.starts_with("Filament") && nm.size()>8 && nm[8]>='0' && nm[8]<='7')
+        if(nm.starts_with("Filament") && nm.size()>8 && nm[8]>='0' && nm[8]<='7') {
             v.lampElements[nm[8]-'0'].entries.push_back({e,locM});
+            // Keep brake/blinker/reverse/headlight filaments retained in TLAS with mask=0 when off (ZERO full TLAS rebuilds while driving!)
+            if (!scene.registry().has<VisualEffect>(e)) {
+                scene.registry().emplace<VisualEffect>(e, VisualEffect{});
+            }
+        }
         else if (nm.find("Wheel_FL") == 0u)      assignWheel(0);
         else if (nm.find("Wheel_FR") == 0u) assignWheel(1);
         else if (nm.find("Wheel_RL") == 0u) assignWheel(2);
@@ -724,7 +426,7 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
                 if(mesh.dynamic && !v.panels.contains(id)){
                     auto& panel=v.panels[id];
                     panel.bind(mesh,glm::abs(scene.registry().get<Transform>(entry.entity).scale));
-                    if(!std::getenv("IV_CPU_PANELS")) panel.prepareDevice(mesh);
+                    if(!aether::envCStr("IV_CPU_PANELS")) panel.prepareDevice(mesh);
                 }
             }
     }
@@ -737,122 +439,6 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
     AETHER_INFO("VehicleSim", "Spawned drivable %s at (%.1f, %.2f, %.1f) yaw=%.1f deg",
                 prof.displayName.c_str(), spawnXZ.x, v.baseY, spawnXZ.z, glm::degrees(spawnYawRad));
     return true;
-}
-
-void VehicleManager::spawnVehicles(Scene& scene, const PhysicsWorld& physics, const std::vector<SceneVehicleSpawn>& specs) {
-    if (!m_vehicles.empty() || specs.empty()) return;
-    for (const auto& s : specs) {
-        loadOneVehicle(scene, physics, makeVehicleProfile(s.kind), s.pos, s.yawRad);
-    }
-    if (m_vehicles.empty()) return;
-    std::vector<DynamicVehicleOBB> obbs;
-    obbs.reserve(m_vehicles.size());
-    for (std::size_t vi = 0; vi < m_vehicles.size(); ++vi) {
-        const auto& vv = m_vehicles[vi];
-        DynamicVehicleOBB o{};
-        o.vehicleIndex = static_cast<i32>(vi);
-        o.world = vv.currentWorldMatrix;
-        o.invWorld = vv.currentInvWorldMatrix;
-        o.halfExtents = (vv.boundsMaxLocal - vv.boundsMinLocal) * 0.5f;
-        const glm::vec3 ctrL = (vv.boundsMinLocal + vv.boundsMaxLocal) * 0.5f;
-        o.world = vv.currentWorldMatrix * glm::translate(glm::mat4(1.0f), ctrL);
-        o.invWorld = glm::inverse(o.world);
-        glm::vec3 wMin(1e9f), wMax(-1e9f);
-        for (int cx = -1; cx <= 1; cx += 2) {
-            for (int cy = -1; cy <= 1; cy += 2) {
-                for (int cz = -1; cz <= 1; cz += 2) {
-                    const glm::vec3 p = glm::vec3(o.world * glm::vec4(cx * o.halfExtents.x, cy * o.halfExtents.y, cz * o.halfExtents.z, 1.0f));
-                    wMin = glm::min(wMin, p);
-                    wMax = glm::max(wMax, p);
-                }
-            }
-        }
-        o.worldMin = wMin;
-        o.worldMax = wMax;
-        obbs.push_back(o);
-    }
-    physics.setDynamicVehicleOBBs(std::move(obbs));
-    scene.rebuildEmissiveLights();
-    scene.bumpTopologyVersion();
-}
-
-void VehicleManager::spawnFromSceneManifest(Scene& scene, const PhysicsWorld& physics) {
-    spawnVehicles(scene, physics, scene.environment().vehicleSpawns);
-}
-
-void VehicleManager::spawnIslaVistaVehicles(Scene& scene, const PhysicsWorld& physics) {
-    // Park the drivable vehicles along Del Playa near 6570,
-    // clear of preset 17 (6570 reference facade) and preset 32 walk/momentum check paths!
-    spawnVehicles(scene, physics, {
-        {0u, {103.8f, 0.0f, 32.1f}, -1.7489f},                                 // Toyota Supra 27 right outside 6570 East!
-        {1u, {110.8f, 0.0f, 33.0f}, -1.7489f},                                 // Toyota RAV4-47 parked behind Supra!
-        {2u, { 72.0f, 0.0f, del_playa::center(72.0f) + 3.45f}, 1.3927f},       // 1944 Willys MB parked cleanly curbside facing East!
-        {4u, {117.8f, 0.0f, 34.25f}, -1.7489f},                                // NOVA 80-X V12
-    });
-}
-
-void VehicleManager::startTraffic(Scene& scene,const PhysicsWorld& physics) {
-    const bool eastEnabled = std::getenv("IV_ENABLE_EAST_BLOCK") != nullptr;
-    for(int dir:{1,-1}){
-        if(std::any_of(m_vehicles.begin(),m_vehicles.end(),[dir](const auto& v){return v.trafficDir==dir;})) continue;
-        float x=dir>0?48.f:(eastEnabled?427.f:204.f);
-        if(loadOneVehicle(scene,physics,dir>0?makeRav4Profile():makeSupraProfile(),
-            {x,0,del_playa::center(x)+dir*2.22f},dir>0?1.3927f:-1.7489f,true)){
-            auto& v=m_vehicles.back();
-            v.trafficDir=dir; v.range='D'; v.engineRunning=true;
-        }
-    }
-}
-
-static VehicleInput driveRoute(DrivableVehicle& v,const VehicleManager& cars,glm::vec3 player,float dt){
-    VehicleInput cmd{};
-    const int dir=v.trafficDir;
-    static const bool eastEnabled = std::getenv("IV_ENABLE_EAST_BLOCK") != nullptr;
-    static constexpr float stopsFull[2][7]={{393,350,298,217,128,85,49},{62,92,144,230,292,364,430}};
-    static constexpr float stopsHero[2][7]={{196,174,152,128,104,78,52},{62,88,116,144,168,188,204}};
-    const auto& stops = eastEnabled ? stopsFull : stopsHero;
-    constexpr int lastStop=sizeof(stopsFull[0])/sizeof(float)-1;
-    float remaining=dir*(stops[dir>0][v.stopIndex]-v.x);
-    const float speed=std::abs(v.vz);
-    const float offset=v.z-del_playa::center(v.x);
-    float lane=dir*(2.1f+(v.x>257.f?.52f:1.04f)*(1-glm::smoothstep(2.f,14.f,remaining)));
-    float gap=std::max(0.f,remaining);
-    auto yield=[&](float x,float z,float clearance,float nose){
-        float ahead=(x-v.x)*dir;
-        if(ahead<=0 || ahead>25) return;
-        float lateral=z-del_playa::center(x);
-        if(std::abs(lateral-lane)<clearance || (ahead<6 && std::abs(lateral-offset)<clearance))
-            gap=std::min(gap,std::max(0.f,ahead-nose));
-    };
-    for(auto& car:cars.vehicles()){
-        if(&car==&v) continue;
-        float side=(car.z-del_playa::center(car.x))*dir;
-        float ahead=(car.x-v.x)*dir;
-        if(ahead>-7 && ahead<20 && side>-.25f && side<1.04f) lane=dir*3.18f;
-        yield(car.x,car.z,.5f*(v.profile.width+car.profile.width)+.12f,5.8f);
-    }
-    auto avoid=[&](glm::vec3 p){if(std::abs(p.y-v.baseY)<2) yield(p.x,p.z,1.65f,4.f);};
-    avoid(player);
-    for(auto p:cars.walkers) avoid(p);
-    if(v.damage01>.78f) gap=0;
-    if(v.stopIndex==lastStop && v.curbWait>0){
-        v.engineRunning=false; v.range='P'; cmd.handbrake=true; cmd.brake=1; return cmd;
-    }
-    if(v.curbWait>0){
-        v.curbWait=std::max(0.f,v.curbWait-dt);
-        if(v.curbWait==0 && v.stopIndex<lastStop) ++v.stopIndex;
-    }else if(remaining<.42f && speed<.22f) v.curbWait=6.f;
-    if((gap<.36f && speed<.24f)||v.curbWait>0){
-        v.range='P'; cmd.handbrake=true; cmd.brake=1; return cmd;
-    }
-    v.range='D'; v.reverseHoldTimer=0;
-    float desired=std::min(7.7f-2.f*cars.roadWetness,std::sqrt(4.2f*gap));
-    float heading=std::atan2(float(dir),dir*del_playa::slope(v.x+dir*4.f))-std::atan2((lane-offset)*dir,5.f+.4f*speed);
-    cmd.steer=std::clamp(2.45f*std::remainder(heading-v.yaw,6.2831853f)-.48f*v.dyaw,-.74f,.74f);
-    cmd.throttle=std::clamp(.115f*(desired-v.vz)+.052f,0.f,.45f);
-    cmd.brake=std::clamp(.42f*(speed-desired),0.f,1.f);
-    if(cmd.brake>0) cmd.throttle=0;
-    return cmd;
 }
 
 i32 VehicleManager::findNearestEnterableVehicle(const glm::vec3& playerPos, f32 maxDist) const {
@@ -1323,346 +909,6 @@ void VehicleManager::stepVehicleSubstep(DrivableVehicle& v, const VehicleInput& 
     v.simTime += dt;
 }
 
-static void stressDoor(Scene& scene,DrivableVehicle& v,bool left,float severity,glm::vec3 point,glm::vec3 normal,glm::vec3 velocity){
-    auto& group=left?v.doorFLGroup:v.doorFRGroup;
-    int k=left?0:1;
-    if(group.entries.empty() || severity<.43f) return;
-    auto& piece=v.released[k];
-    v.hingeWear[k]+=severity*severity*1.27f;
-    if(v.hingeWear[k]<1 || !piece.parts.entries.empty()) return;
-    glm::vec3 lo(1e5f),hi(-1e5f);
-    // Fit support points to the actual assembled door in its hinge frame.
-    for(auto& entry:group.entries){
-        const auto& m=scene.meshes()[scene.registry().get<MeshRenderer>(entry.entity).meshId];
-        for(size_t i=0;i<m.positionCount();++i){
-            auto x=glm::vec3(entry.localMatrix*glm::vec4(m.positionAt(i),1));
-            lo=glm::min(lo,x);hi=glm::max(hi,x);
-            if(i%std::max<size_t>(1,m.positionCount()/32)==0) piece.samples.push_back(x);
-        }
-    }
-    if(piece.samples.empty()) return;
-    piece.center=.5f*(lo+hi);
-    piece.pos=glm::vec3(group.rootMatrix*glm::vec4(piece.center,1));
-    piece.basis=glm::mat3(group.rootMatrix);
-    piece.velocity=velocity-normal*2.1f+glm::vec3(0,1.4f,0);
-    piece.omega=glm::cross(point-piece.pos,-normal*3.f)+glm::vec3(1,0,.7f);
-    piece.parts=std::move(group);
-    group={};
-    auto& pane=left?v.leftPane:v.rightPane;
-    if(!(left?v.leftBroken:v.rightBroken))
-        piece.parts.entries.insert(piece.parts.entries.end(),pane.entries.begin(),pane.entries.end());
-    pane.entries.clear();
-}
-static void stressBumper(Scene& scene, DrivableVehicle& v, bool front, float severity, glm::vec3 point, glm::vec3 normal, glm::vec3 velocity) {
-    auto& group = front ? v.frontCrushGroup : v.rearCrushGroup;
-    const int k = front ? 2 : 3;
-    if (group.entries.empty() || severity < 0.48f) return;
-    auto& piece = v.released[k];
-    v.hingeWear[k] += severity * severity * 1.45f;
-    if (v.hingeWear[k] < 1.0f || !piece.parts.entries.empty()) return;
-    glm::vec3 lo(1e5f), hi(-1e5f);
-    for (auto& entry : group.entries) {
-        const auto& m = scene.meshes()[scene.registry().get<MeshRenderer>(entry.entity).meshId];
-        for (size_t i = 0; i < m.positionCount(); ++i) {
-            auto x = glm::vec3(entry.localMatrix * glm::vec4(m.positionAt(i), 1.0f));
-            lo = glm::min(lo, x); hi = glm::max(hi, x);
-            if (i % std::max<size_t>(1, m.positionCount() / 24) == 0) piece.samples.push_back(x);
-        }
-    }
-    if (piece.samples.empty()) return;
-    piece.center = 0.5f * (lo + hi);
-    piece.pos = glm::vec3(group.rootMatrix * glm::vec4(piece.center, 1.0f));
-    piece.basis = glm::mat3(group.rootMatrix);
-    piece.velocity = velocity * 0.45f + normal * (1.8f + 2.4f * severity) + glm::vec3(0.f, 1.35f + severity, 0.f);
-    piece.omega = glm::cross(point - piece.pos, normal * 3.5f) + glm::vec3(1.8f, 1.2f, -1.5f);
-    piece.parts = std::move(group);
-    group = {};
-}
-static bool stepReleased(Scene& scene,const PhysicsWorld& physics,DrivableVehicle::Detached& d,float dt){
-    if(d.parts.entries.empty() || d.asleep) return false;
-    d.age+=dt;
-    d.velocity.y-=9.81f*dt;
-    const auto basisBefore=d.basis;
-    const float speed=glm::length(d.velocity),w=glm::length(d.omega);
-    if(w>1e-5f) d.basis=glm::mat3_cast(glm::angleAxis(w*dt,d.omega/w))*d.basis;
-    auto dir=speed>.001f?d.velocity/speed:glm::vec3(0,-1,0);
-    auto hit=physics.raycast(scene,d.pos,dir,2.5f+speed*dt,true,nullptr,0,false,false,false);
-    const auto start=d.pos;
-    d.pos+=d.velocity*dt;
-    // Sweep actual extremal samples as the detached panel rotates. The centre
-    // alone misses corner strikes on narrow railings and steps.
-    std::array<float,6> supportExtent{};
-    std::array<glm::vec3,6> tips{};
-    for(auto point:d.samples){
-        const auto rel=point-d.center;
-        const auto p=d.basis*rel;
-        for(int axis=0;axis<3;++axis){
-            int side=2*axis+(p[axis]<0);
-            if(std::abs(p[axis])>supportExtent[side]){
-                supportExtent[side]=std::abs(p[axis]);tips[side]=rel;
-            }
-        }
-    }
-    float first=1.001f;
-    for(int i=0;i<6;++i){
-        if(!supportExtent[i])continue;
-        const auto a=start+basisBefore*tips[i];
-        const auto delta=d.pos+d.basis*tips[i]-a;
-        const auto length=glm::length(delta);
-        if(length<1.e-6f)continue;
-        const auto n=delta/length;
-        auto contact=physics.raycast(scene,a-.002f*n,n,length+.002f,true,nullptr,0,false,false,false);
-        if(!contact.hit)continue;
-        float t=std::max(0.f,contact.distance-.002f)/length;
-        if(t<first){first=t;hit=contact;}
-    }
-    if(hit.hit){
-        float depth=0;
-        for(auto x:d.samples) depth=std::max(depth,glm::dot(hit.point-d.pos-d.basis*(x-d.center),hit.normal));
-        if(depth>0){
-            d.pos+=hit.normal*(depth+.003f);
-            d.velocity-=hit.normal*(1.18f*std::min(0.f,glm::dot(d.velocity,hit.normal)));
-            d.velocity*=.84f;d.omega*=.82f;
-            if(hit.normal.y>.6f && glm::length(d.velocity)+glm::length(d.omega)<.14f) d.asleep=true;
-        }
-    }
-    if(d.pos.y < -30 || (d.age>12 && d.pos.y < -5)){
-        scene.setDynamicPropTransform(d.parts,glm::mat4(1),false,true);
-        d.asleep=true;
-        return true;
-    }
-    auto root=glm::translate(glm::mat4(1),d.pos)*glm::mat4(d.basis)*glm::translate(glm::mat4(1),-d.center);
-    scene.setDynamicPropTransform(d.parts,root,d.pos.y>-30,true);
-    return true;
-}
-// Keep grouped exterior paint and upholstery intact. Only separately authored
-// brittle components contained in the cabin can leave their parent transform.
-static bool breakCabin(Scene& scene,DestructionSystem* debris,DrivableVehicle& v,
-                       float severity,glm::vec3 impact,glm::vec3 impulse,glm::vec3 velocity){
-    if(!debris || severity<.67f) return false;
-    auto& r=scene.registry();
-    return std::erase_if(v.bodyGroup.entries,[&](const auto& entry){
-        auto meshId=r.get<MeshRenderer>(entry.entity).meshId;
-        auto& m=scene.meshes()[meshId];
-        if(!m.name.starts_with("Chassis_Body") ||
-           !(m.name.ends_with("_lens") || m.name.ends_with("_glass") || m.name.ends_with(" smoke"))) return false;
-        const auto lo=m.aabbMin,hi=m.aabbMax;
-        if(lo.z<-.35f || hi.z>.86f || lo.y<.4f || hi.y>1.35f || glm::length(hi-lo)>1) return false;
-        glm::vec3 point=r.get<Transform>(entry.entity).matrix()*glm::vec4((lo+hi)*.5f,1);
-        if(glm::distance(point,impact)>.65f+severity)return false;
-        if(!debris->fractureEntity(scene,entry.entity,impact,impulse,velocity,true)) return false;
-        v.panels.erase(meshId);
-        return true;
-    })!=0;
-}
-static void damageCorner(DrivableVehicle& v,glm::vec2 localHit,float sev){
-    for(auto& wheel:v.wheels){
-        const auto hub=wheel.restHubLocal;
-        const float distance=glm::length(localHit-glm::vec2(hub.x,hub.z));
-        const float exposure=1.f-handling::ramp(distance,.45f,1.55f);
-        const float hit=exposure*sev;
-        wheel.damperDamage=std::min(1.f,wheel.damperDamage+hit);
-        const float yield=std::max(0.f,hit-.24f);
-        const float side=hub.x>0?1.f:-1.f;
-        wheel.toe=std::clamp(wheel.toe+side*yield*(localHit.y>=hub.z?-.135f:.135f),-.20f,.20f);
-        wheel.camber=std::clamp(wheel.camber+side*yield*.27f,-.35f,.35f);
-        wheel.springLoss=std::min(1.f,wheel.springLoss+yield*wheel.damperDamage*1.45f);
-        if(wheel.springLoss>.8f) {wheel.punctured=true;wheel.leakRate=std::max(wheel.leakRate,130.f);}
-    }
-}
-
-void VehicleManager::solveVehicleObstaclesAndCrashes(DrivableVehicle& v, glm::vec3 previous,
-                                                     Scene& scene, const PhysicsWorld& physics,
-                                                     WeaponAudioEngine& audio, DestructionSystem* destruction) {
-    const f32 speed = std::hypot(v.vx, v.vz);
-    if (speed < 0.05f && std::abs(v.dyaw) < 0.02f) return;
-
-    const f32 c = std::cos(v.yaw);
-    const f32 sn = std::sin(v.yaw);
-    const glm::vec3 fwdW(sn, 0.0f, c);
-    const glm::vec3 leftW(c, 0.0f, -sn);
-
-    const f32 halfL = v.profile.length * 0.50f;
-    const f32 halfW = v.profile.width * 0.48f;
-
-    auto applyCrashImpulse = [&](Entity obstacle,const glm::vec3& hitPt, const glm::vec3& hitN, f32 penDepth, bool isFront, bool isRear) {
-        // Push chassis cleanly out of wall/obstacle
-        v.x += hitN.x * penDepth;
-        v.z += hitN.z * penDepth;
-
-        const glm::vec3 velW = leftW * v.vx + fwdW * v.vz;
-        const f32 vNorm = glm::dot(velW, hitN);
-        const glm::vec3 rArm = hitPt - glm::vec3(v.x,v.baseY+v.h+.58f,v.z);
-        const f32 crossY = rArm.z * hitN.x - rArm.x * hitN.z;
-        const float longitudinal=v.profile.wheelbase*.46f, transverse=v.profile.track*.28f;
-        const float radiusSq=longitudinal*longitudinal+transverse*transverse;
-        const float impactSpd=-(vNorm+crossY*v.dyaw);
-        const glm::vec3 tangent(-hitN.z,0,hitN.x);
-        const float armT=-glm::dot(rArm,hitN);
-        const auto j=vehicle_dynamics::collide(impactSpd,glm::dot(velW,tangent)+armT*v.dyaw,
-            1+crossY*crossY/radiusSq,1+armT*armT/radiusSq,crossY*armT/radiusSq,.46f);
-        if(j.normal<=0) return;
-        const glm::vec3 newVelW=velW+hitN*j.normal+tangent*j.tangent;
-        v.vx=glm::dot(newVelW,leftW);
-        v.vz=glm::dot(newVelW,fwdW);
-        v.dyaw+=(crossY*j.normal+armT*j.tangent)/radiusSq;
-        // Pitch & roll suspension shock from collision (+dp pitches nose DOWN on frontal hit!)
-        v.dp += (isFront ? +1.0f : (isRear ? -1.0f : 0.0f)) * std::min(impactSpd * 0.18f, 2.2f);
-        v.dr += glm::dot(hitN, leftW) * std::min(impactSpd * 0.22f, 2.4f);
-
-        if (impactSpd > 2.2f) {
-            const int side=isFront?0:isRear?1:glm::dot(hitN,leftW)>0?2:3;
-            auto* slot=&v.recent.front();
-            for(auto& contact:v.recent){
-                if(contact.obstacle==obstacle && contact.side==side && contact.until>v.contactClock)return;
-                if(contact.until<slot->until)slot=&contact;
-            }
-            *slot={obstacle,side,v.contactClock+.25};
-            syncVehicleTransforms(scene,v);
-            const f32 sev = std::clamp((impactSpd - 2.0f) / 14.0f, 0.1f, 1.0f);
-            v.damage01 = std::clamp(v.damage01 + sev * 0.35f, 0.0f, 1.0f);
-            v.alignmentError=std::clamp(v.alignmentError+glm::dot(hitN,leftW)*sev*.035f,-.045f,.045f);
-            if (isFront) v.frontCrush01 = std::clamp(v.frontCrush01 + sev * 0.55f, 0.0f, 1.0f);
-            if (isRear)  v.rearCrush01  = std::clamp(v.rearCrush01  + sev * 0.55f, 0.0f, 1.0f);
-            if(destruction && sev>.2f) destruction->damageSurface(scene,obstacle,hitPt,hitN,-hitN*(sev*6.f),1+4*sev);
-            dentPanels(scene,v,hitPt,hitN,.17f*sev,.52f+.55f*sev);
-            damageCorner(v,glm::vec2(glm::dot(rArm,leftW),glm::dot(rArm,fwdW)),sev);
-            audio.playCarCrash(sev);
-
-            const auto shock=hitN*(sev*4.f);
-            bool cracked=breakCabin(scene,destruction,v,sev,hitPt,shock,newVelW);
-            if(isFront && sev>.32f) cracked|=breakPanel(scene,destruction,v.lightsHeadGroup,v.headLightsBroken,hitPt,shock,newVelW);
-            if(isFront && sev>.55f) cracked|=breakPanel(scene,destruction,v.glassWindshieldGroup,v.windshieldBroken,hitPt,shock,newVelW);
-            if(isFront) stressBumper(scene, v, true, sev, hitPt, hitN, newVelW);
-            if(isRear && sev>.35f) cracked|=breakPanel(scene,destruction,v.lightsTailGroup,v.tailLightsBroken,hitPt,shock,newVelW);
-            if(isRear && sev>.55f) cracked|=breakPanel(scene,destruction,v.glassRearGroup,v.rearGlassBroken,hitPt,shock,newVelW);
-            if(isRear) stressBumper(scene, v, false, sev, hitPt, hitN, newVelW);
-            if(!isFront && !isRear && sev>.5f) cracked|=breakSide(scene,destruction,v,glm::dot(rArm,leftW)>0,hitPt,shock,newVelW);
-            if(!isFront && !isRear) stressDoor(scene,v,glm::dot(rArm,leftW)>0,sev,hitPt,hitN,newVelW);
-            // Real crash sparks & concrete/plaster impact dust bursts (zero fastDryRR penalty!)
-            scene.tireTraces.emitSparkBurst(hitPt, hitN, newVelW, sev);
-            if (sev > 0.28f) scene.tireTraces.emitDustOrSteam(hitPt + hitN * 0.15f, hitN * 1.2f + glm::vec3(0.f, 0.65f, 0.f), sev * 0.85f, false);
-            if(cracked) audio.playGlassShatter(2.5f);
-        }
-    };
-
-    const float nose=halfL-.25f*v.frontCrush01, tail=halfL-.25f*v.rearCrush01;
-    const float high=std::clamp(v.profile.height*.8f,.95f,1.55f),low=.22f;
-    const auto offset=fwdW*((nose-tail)*.5f)+glm::vec3(0,(high+low)*.5f,0);
-    const glm::vec3 half(halfW,(high-low)*.5f,(nose+tail)*.5f);
-    for(int pass=0;pass<3;++pass){
-        glm::vec3 target(v.x,v.baseY+v.h,v.z);
-        auto hit=physics.sweepVehicle(scene,previous+offset,target+offset,leftW,half);
-        if(!hit.hit)break;
-        float longitudinal=glm::dot(hit.point-target,fwdW);
-        applyCrashImpulse(hit.entity,hit.point,hit.normal,hit.penetration+.001f,
-                          longitudinal>nose*.67f,longitudinal<-tail*.67f);
-        previous={v.x,v.baseY+v.h,v.z};
-    }
-
-}
-
-static void resolvePairs(std::vector<DrivableVehicle>& cars,WeaponAudioEngine& audio,
-                         void (*onDamage)(DrivableVehicle&,glm::vec2,glm::vec2,float,float,void*)=nullptr,
-                         void* context=nullptr){
-  for(size_t selfIdx=0;selfIdx<cars.size();++selfIdx){
-    auto& v=cars[selfIdx];
-    const float c=std::cos(v.yaw), sn=std::sin(v.yaw);
-    const glm::vec2 axA[2]={{c,-sn},{sn,c}};
-    const float extA[2]={v.profile.width*.48f,v.profile.length*.5f};
-    for(size_t j=selfIdx+1;j<cars.size();++j){
-        const glm::vec2 cA(v.x,v.z);
-        auto& o=cars[j];
-        if(v.baseY+v.h>=o.baseY+o.h+o.profile.height ||
-           o.baseY+o.h>=v.baseY+v.h+v.profile.height) continue;
-        // Circumscribed horizontal bounds reject distant traffic before SAT.
-        const float reach=extA[0]+extA[1]+o.profile.width*.5f+o.profile.length*.5f;
-        if(std::abs(v.x-o.x)>reach || std::abs(v.z-o.z)>reach) continue;
-        const f32 oC = std::cos(o.yaw), oS = std::sin(o.yaw);
-        const glm::vec2 cB(o.x, o.z);
-        const glm::vec2 axB[2] = { {oC, -oS}, {oS, oC} };
-        const f32 extB[2] = { o.profile.width * 0.48f, o.profile.length * 0.50f };
-        const glm::vec2 d = cA - cB;
-
-        f32 minPen = 1e9f;
-        glm::vec2 bestAxis(1.0f, 0.0f);
-        bool separated = false;
-        const glm::vec2 axes[4] = { axA[0], axA[1], axB[0], axB[1] };
-        for (const glm::vec2& ax : axes) {
-            const f32 rA = extA[0] * std::abs(glm::dot(ax, axA[0])) + extA[1] * std::abs(glm::dot(ax, axA[1]));
-            const f32 rB = extB[0] * std::abs(glm::dot(ax, axB[0])) + extB[1] * std::abs(glm::dot(ax, axB[1]));
-            const f32 dist = std::abs(glm::dot(d, ax));
-            const f32 ov = (rA + rB) - dist;
-            if (ov <= 0.0f) { separated = true; break; }
-            if (ov < minPen) {
-                minPen = ov;
-                bestAxis = (glm::dot(d, ax) >= 0.0f) ? ax : -ax;
-            }
-        }
-        if (!separated && minPen > 0.002f) {
-            v.poseDirty=o.poseDirty=true;
-            const float a=1/v.profile.mass,b=1/o.profile.mass;
-            const auto correction=bestAxis*(minPen/(a+b));
-            v.x+=correction.x*a; v.z+=correction.y*a;
-            o.x-=correction.x*b; o.z-=correction.y*b;
-            const auto rel=axA[0]*v.vx+axA[1]*v.vz-axB[0]*o.vx-axB[1]*o.vz;
-            // A shared contact along the overlapping tangential interval
-            // gives equal and opposite impulses even on an off-centre hit.
-            const glm::vec2 tangent(-bestAxis.y,bestAxis.x);
-            auto extent=[&](const glm::vec2* ax,const float* half){
-                return half[0]*std::abs(glm::dot(ax[0],tangent))+half[1]*std::abs(glm::dot(ax[1],tangent));
-            };
-            const float ta=glm::dot(cA,tangent),tb=glm::dot(cB,tangent);
-            const float ra=extent(axA,extA),rb=extent(axB,extB);
-            const float contact=.5f*(std::max(ta-ra,tb-rb)+std::min(ta+ra,tb+rb));
-            const float armA=contact-ta,armB=contact-tb;
-            auto invYaw=[](const auto& p){
-                const float l=p.wheelbase*.46f,w=p.track*.28f;
-                return 1.f/(p.mass*(l*l+w*w));
-            };
-            const float ia=invYaw(v.profile),ib=invYaw(o.profile);
-            const float closing=-(glm::dot(rel,bestAxis)+armA*v.dyaw-armB*o.dyaw);
-            if(closing<=0) continue;
-            // Use the same contact point on both separated hulls.
-            const float armTA=extA[0]*std::abs(glm::dot(axA[0],bestAxis))+extA[1]*std::abs(glm::dot(axA[1],bestAxis));
-            const float armTB=-extB[0]*std::abs(glm::dot(axB[0],bestAxis))-extB[1]*std::abs(glm::dot(axB[1],bestAxis));
-            const auto response=vehicle_dynamics::collide(closing,glm::dot(rel,tangent)+armTA*v.dyaw-armTB*o.dyaw,
-                a+b+ia*armA*armA+ib*armB*armB,a+b+ia*armTA*armTA+ib*armTB*armTB,
-                ia*armA*armTA+ib*armB*armTB,.38f);
-            const auto impulse=bestAxis*response.normal+tangent*response.tangent;
-            v.dyaw+=(response.normal*armA+response.tangent*armTA)*ia;
-            o.dyaw-=(response.normal*armB+response.tangent*armTB)*ib;
-            const bool event=closing>2.2f && v.contactClock>=v.pairUntil[j];
-            if(event) v.pairUntil[j]=v.contactClock+.25;
-            const float hitY=.5f*(std::max(v.baseY+v.h,o.baseY+o.h)+
-                std::min(v.baseY+v.h+v.profile.height,o.baseY+o.h+o.profile.height));
-            auto apply=[&](DrivableVehicle& car,const glm::vec2* axes,glm::vec2 dv){
-                const float side=glm::dot(dv,axes[0]),longitudinal=glm::dot(dv,axes[1]);
-                car.vx+=side; car.vz+=longitudinal;
-                if(!event) return;
-                const float severity=std::clamp(glm::length(dv)/14.f,0.f,1.f);
-                if(onDamage) {
-                    const float width=car.profile.width*.48f, length=car.profile.length*.5f;
-                    const auto n=glm::dot(dv,bestAxis)>0 ? bestAxis : -bestAxis;
-                    const float normalExtent=width*std::abs(glm::dot(axes[0],n))+length*std::abs(glm::dot(axes[1],n));
-                    const auto offset=tangent*(contact-glm::dot(glm::vec2(car.x,car.z),tangent))-n*normalExtent;
-                    const glm::vec2 local(std::clamp(glm::dot(offset,axes[0]),-width,width),
-                                          std::clamp(glm::dot(offset,axes[1]),-length,length));
-                    onDamage(car,local,n,severity,hitY,context);
-                }
-                car.damage01=std::min(1.f,car.damage01+.35f*severity);
-                car.alignmentError=std::clamp(car.alignmentError+.002f*side,-.045f,.045f);
-                auto& crush=longitudinal<0?car.frontCrush01:car.rearCrush01;
-                crush=std::min(1.f,crush+.035f*std::abs(longitudinal));
-            };
-            apply(v,axA,impulse*a);
-            apply(o,axB,-impulse*b);
-            if(event) audio.playCarCrash(std::min(1.f,closing/14.f));
-        }
-    }
-  }
-}
-
 void VehicleManager::syncVehicleTransforms(Scene& scene, DrivableVehicle& v) {
     // Sprung chassis world transform pivoted around real longitudinal CG!
     const glm::vec3 cgL(0.0f, v.profile.cgHeight, v.cgOffset);
@@ -1780,7 +1026,7 @@ void VehicleManager::updateRayTracedAcoustics(const DrivableVehicle& v, const Sc
         physics.setIgnoreVehicleIdx(m_activeIdx);
         for (int ri = sliceBase; ri < sliceBase + 4; ++ri) {
             const glm::vec3 dir = glm::normalize(kAcousticDirs[ri]);
-            const PhysicsRayHit h = physics.raycast(scene, carPos, dir, 28.0f, true, nullptr, 0, false, false, false, true);
+            const PhysicsRayHit h = physics.raycast(scene, carPos, dir, 20.0f, true, nullptr, 0, false, false, false, true);
             if (!h.hit) continue;
             ++enclosedCount;
             // Two-way path length from engine/exhaust/suspension -> reflector -> listener ears!
@@ -1939,16 +1185,36 @@ void VehicleManager::update(Scene& scene,
         }
     }
 
-    // 2. Step EVERY vehicle (active driven car gets full 240 Hz substeps; stationary parked cars keep tire/roll settle active)
-    static const bool serialPanels=std::getenv("IV_SERIAL_PANELS")!=nullptr;
+    // 2. Step EVERY vehicle (active driven car gets 240 Hz substeps; walking with only kinematic traffic uses 1 step!)
+    static const bool serialPanels=aether::envCStr("IV_SERIAL_PANELS")!=nullptr;
     bool anyVisualMoved = false;
-    const int steps=std::clamp(int(std::ceil(safeDt/kSubstepDt)),1,24);
-    const float subDt=safeDt/steps;
+    bool needHighRateSubsteps = isDriving();
+    if (!needHighRateSubsteps) {
+        for (std::size_t vi = 0; vi < m_vehicles.size(); ++vi) {
+            const auto& vv = m_vehicles[vi];
+            if (static_cast<i32>(vi) == m_activeIdx) { needHighRateSubsteps = true; break; }
+            for (const auto& d : vv.released) if (!d.asleep && !d.parts.entries.empty()) { needHighRateSubsteps = true; break; }
+            if (needHighRateSubsteps) break;
+            for (const auto& [id, panel] : vv.panels) if (panel.ticks) { needHighRateSubsteps = true; break; }
+            if (needHighRateSubsteps) break;
+            if (!vv.trafficDir || vv.damage01 >= 0.05f) {
+                const bool mv = (std::hypot(vv.vx, vv.vz) > 0.03f) || (std::abs(vv.dyaw) > 0.01f) ||
+                                (std::abs(vv.dh) > 0.01f) || (std::abs(vv.dr) > 0.01f) || (std::abs(vv.dp) > 0.01f) ||
+                                (std::abs(vv.roll) > 0.01f) || (std::abs(vv.pitch) > 0.01f);
+                if (mv) { needHighRateSubsteps = true; break; }
+            }
+        }
+    }
+    const int steps = needHighRateSubsteps ? std::clamp(int(std::ceil(safeDt / kSubstepDt)), 1, 8) : 1;
+    const float subDt = safeDt / steps;
     for(int sub=0;sub<steps;++sub){
+    bool subMoved = false;
     for (std::size_t vi = 0; vi < m_vehicles.size(); ++vi) {
         auto& v = m_vehicles[vi];
         v.contactClock+=subDt;
-        for(auto& d:v.released) anyVisualMoved|=stepReleased(scene,physics,d,subDt);
+        if (!sub) {
+            for(auto& d:v.released) anyVisualMoved|=stepReleased(scene,physics,d,std::min(safeDt, 1.f/60.f));
+        }
         if(!sub) v.suspensionDelta=0;
         v.hornCooldown=std::max(0.f,v.hornCooldown-subDt);
         const bool isActive = (static_cast<i32>(vi) == m_activeIdx);
@@ -2013,8 +1279,11 @@ void VehicleManager::update(Scene& scene,
                 v.yaw += yawRate * safeDt;
                 v.x += std::sin(v.yaw) * v.vz * safeDt;
                 v.z += std::cos(v.yaw) * v.vz * safeDt;
-                for (auto& w : v.wheels) {
+                for (std::size_t wi = 0; wi < v.wheels.size(); ++wi) {
+                    auto& w = v.wheels[wi];
                     w.spinAngle += (v.vz / std::max(0.25f, w.radius)) * safeDt;
+                    w.steer = (wi < 2u) ? v.steerAngle : 0.0f;
+                    w.y = 0.0f;
                 }
                 static u32 trafficProbeTick = 0;
                 if (((++trafficProbeTick + vi) & 3u) == 0u) {
@@ -2028,6 +1297,7 @@ void VehicleManager::update(Scene& scene,
                 v.stopLights = cmd.brake > 0.12f;
                 v.poseDirty = true;
                 anyVisualMoved = true;
+                subMoved = true;
                 continue;
             }
         }
@@ -2044,16 +1314,25 @@ void VehicleManager::update(Scene& scene,
             audio.playCarHorn(v.profile.kind);
         }
 
-        // Per-wheel vertical BVH terrain raycast (4 rays starting safely below overhangs, ignoring own vehicle OBB)
+        // Per-wheel vertical BVH terrain raycast (4 rays on even substeps, plane-extrapolated on odd substeps -> 2x fewer rays at 240 Hz!)
         physics.setIgnoreVehicleIdx(static_cast<i32>(vi));
         const f32 c = std::cos(v.yaw), sn = std::sin(v.yaw);
+        const bool probeWheelsThisSub = (sub == 0) || ((sub & 1) == 0);
         for (int i = 0; i < 4; ++i) {
             auto& w = v.wheels[i];
+            w.film+=(roadWetness-w.film)*(1-std::exp(-subDt*(roadWetness>w.film?4.f:1.3f)));
+            if (!probeWheelsThisSub) {
+                if (w.grounded) {
+                    const f32 dx = (c * v.vx + sn * v.vz) * subDt;
+                    const f32 dz = (-sn * v.vx + c * v.vz) * subDt;
+                    w.roadH += w.roadGx * dx + w.roadGz * dz;
+                }
+                continue;
+            }
             const f32 wx = v.x + c * w.restHubLocal.x + sn * w.restHubLocal.z;
             const f32 wz = v.z - sn * w.restHubLocal.x + c * w.restHubLocal.z;
             const auto rh=physics.raycast(scene,{wx,v.baseY+v.h+.85f,wz},{0,-1,0},4.5f,true,nullptr,0,false,false,false,true);
             w.surfaceRoughness=.12f; w.rollingScale=1.f;
-            w.film+=(roadWetness-w.film)*(1-std::exp(-subDt*(roadWetness>w.film?4.f:1.3f)));
             w.roadGrip=1; w.offRoad=false; w.roadGx=w.roadGz=0;
             // A long ray can see a road several metres below a falling car.
             w.grounded = rh.hit && rh.normal.y > 0.5f &&
@@ -2132,8 +1411,9 @@ void VehicleManager::update(Scene& scene,
         v.poseDirty=true;
         solveVehicleObstaclesAndCrashes(v,beforeMove,scene,physics,audio,destruction);
         anyVisualMoved=true;
+        subMoved=true;
     }
-    if(anyVisualMoved) {
+    if(subMoved) {
         struct Effects { VehicleManager* owner; Scene& scene; WeaponAudioEngine& audio; DestructionSystem* debris; };
         Effects effects{this,scene,audio,destruction};
         resolvePairs(m_vehicles,audio,[](DrivableVehicle& car,glm::vec2 local,glm::vec2 normal,float severity,float hitY,void* ctx){
@@ -2160,12 +1440,12 @@ void VehicleManager::update(Scene& scene,
                 breakGroup(car.tailLightsBroken,car.lightsTailGroup,.35f);
                 breakGroup(car.rearGlassBroken,car.glassRearGroup,.55f);
                 stressBumper(fx.scene, car, false, severity, point, n, velocity);
-            }
-            fx.scene.tireTraces.emitSparkBurst(point, n, velocity, severity);
-            if (severity > 0.30f) fx.scene.tireTraces.emitDustOrSteam(point + n * 0.15f, n * 1.1f + glm::vec3(0.f, 0.7f, 0.f), severity * 0.85f, false); else if(severity>.5f) {
+            } else if(severity>.5f) {
                 stressDoor(fx.scene,car,local.x>0,severity,point,n,velocity);
                 shattered|=breakSide(fx.scene,fx.debris,car,local.x>0,point,n*(severity*4.f),velocity);
             }
+            fx.scene.tireTraces.emitSparkBurst(point, n, velocity, severity);
+            if (severity > 0.30f) fx.scene.tireTraces.emitDustOrSteam(point + n * 0.15f, n * 1.1f + glm::vec3(0.f, 0.7f, 0.f), severity * 0.85f, false);
             if(shattered) fx.audio.playGlassShatter(2.f);
             if(street_perf::enabled){
                 street_perf::append("bodyImpact",street_perf::elapsed(begin,dents));
@@ -2217,9 +1497,11 @@ void VehicleManager::update(Scene& scene,
         anyVisualMoved=true;
         if(street_perf::enabled) street_perf::append("panelSolve",street_perf::elapsed(start,street_perf::Clock::now()));
     }
-    for(auto& car:m_vehicles){
+    for(std::size_t vi = 0; vi < m_vehicles.size(); ++vi){
+        auto& car = m_vehicles[vi];
         if(car.poseDirty || car.settleHistory){
             syncVehicleTransforms(scene,car);
+            if(destruction) destruction->syncVehicleDecals(scene, static_cast<i32>(vi), car.currentWorldMatrix);
             anyVisualMoved=true;
         }
         car.settleHistory=car.poseDirty;
@@ -2228,11 +1510,14 @@ void VehicleManager::update(Scene& scene,
     physics.setIgnoreVehicleIdx(-1);
 
     {
-        std::vector<DynamicVehicleOBB> obbs;
-        obbs.reserve(m_vehicles.size());
+        const bool rebuildAll = (m_cachedObbs.size() != m_vehicles.size());
+        if (rebuildAll) m_cachedObbs.resize(m_vehicles.size());
+        bool obbChanged = rebuildAll;
         for (std::size_t vi = 0; vi < m_vehicles.size(); ++vi) {
             const auto& vv = m_vehicles[vi];
-            DynamicVehicleOBB o{};
+            if (!rebuildAll && !vv.settleHistory) continue; // settleHistory == previous poseDirty!
+            obbChanged = true;
+            DynamicVehicleOBB& o = m_cachedObbs[vi];
             o.vehicleIndex = static_cast<i32>(vi);
             o.halfExtents = (vv.boundsMaxLocal - vv.boundsMinLocal) * 0.5f;
             const glm::vec3 ctrL = (vv.boundsMinLocal + vv.boundsMaxLocal) * 0.5f;
@@ -2250,9 +1535,8 @@ void VehicleManager::update(Scene& scene,
             }
             o.worldMin = wMin;
             o.worldMax = wMax;
-            obbs.push_back(o);
         }
-        physics.setDynamicVehicleOBBs(std::move(obbs));
+        if (obbChanged) physics.setDynamicVehicleOBBs(m_cachedObbs);
     }
 
     if (anyVisualMoved) {
@@ -2369,10 +1653,10 @@ void VehicleManager::update(Scene& scene,
             camera.markMoved();
         }
 
-        if(std::getenv("CYBRVYBE_AGENT_SESSION") && std::getenv("CYBR_TEST_DRIVE") && std::getenv("IV_LAMP_VIEW")){
-            const float side=std::getenv("IV_LAMP_FRONT")?1.f:-1.f;
+        if(aether::envCStr("CYBRVYBE_AGENT_SESSION") && aether::envCStr("CYBR_TEST_DRIVE") && aether::envCStr("IV_LAMP_VIEW")){
+            const float side=aether::envCStr("IV_LAMP_FRONT")?1.f:-1.f;
             const float y=v.profile.kind==1 ? .96f : .70f;
-            const float offset=std::getenv("IV_LAMP_OPPOSITE") ? -1.65f : 1.65f;
+            const float offset=aether::envCStr("IV_LAMP_OPPOSITE") ? -1.65f : 1.65f;
             camera.position=v.currentWorldMatrix*glm::vec4(offset*side,y+.66f,side*5.55f,1);
             camera.orbitTarget=v.currentWorldMatrix*glm::vec4(0,y,side*1.60f,1);
             const auto dir=glm::normalize(camera.orbitTarget-camera.position);
@@ -2383,151 +1667,6 @@ void VehicleManager::update(Scene& scene,
         }
         // Update live 16-ray ray-traced engine & suspension audio!
         updateRayTracedAcoustics(v, scene, physics, camera, cockpitFirstPerson, audio, safeDt);
-    }
-}
-
-VehicleRayHit VehicleManager::raycastVehicles(const glm::vec3& origin, const glm::vec3& dir, f32 maxDist) const {
-    VehicleRayHit best{};
-    best.distance = maxDist;
-    for (std::size_t i = 0; i < m_vehicles.size(); ++i) {
-        const auto& v = m_vehicles[i];
-        const glm::vec3 roL = glm::vec3(v.currentInvWorldMatrix * glm::vec4(origin, 1.0f));
-        const glm::vec3 rdL = glm::normalize(glm::vec3(v.currentInvWorldMatrix * glm::vec4(dir, 0.0f)));
-        const f32 hTot = std::max(0.6f, v.boundsMaxLocal.y - v.boundsMinLocal.y);
-        const bool isWillys = (v.profile.kind == 2u);
-
-        struct SubBox { glm::vec3 bmin; glm::vec3 bmax; int fixedWheel; };
-        const SubBox boxes[7] = {
-            // Lower body / bumpers / sills
-            {{v.boundsMinLocal.x, v.boundsMinLocal.y, v.boundsMinLocal.z},
-             {v.boundsMaxLocal.x, v.boundsMinLocal.y + hTot * 0.48f, v.boundsMaxLocal.z}, -1},
-            // Hood / beltline / rear deck
-            {{v.boundsMinLocal.x * 0.93f, v.boundsMinLocal.y + hTot * 0.42f, v.boundsMinLocal.z * 0.97f},
-             {v.boundsMaxLocal.x * 0.93f, v.boundsMinLocal.y + hTot * 0.65f, v.boundsMaxLocal.z * 0.96f}, -1},
-            // Cabin greenhouse (Willys only has upright windshield frame)
-            {{v.boundsMinLocal.x * 0.80f, v.boundsMinLocal.y + hTot * 0.56f, isWillys ? 0.10f : (v.boundsMinLocal.z * 0.68f)},
-             {v.boundsMaxLocal.x * 0.80f, v.boundsMaxLocal.y,                 isWillys ? 0.56f : (v.boundsMaxLocal.z * 0.44f)}, -1},
-            // 4 Anatomical wheels/tires
-            {v.wheels[0].restHubLocal - glm::vec3(0.18f, v.wheels[0].radius, v.wheels[0].radius),
-             v.wheels[0].restHubLocal + glm::vec3(0.18f, v.wheels[0].radius, v.wheels[0].radius), 0},
-            {v.wheels[1].restHubLocal - glm::vec3(0.18f, v.wheels[1].radius, v.wheels[1].radius),
-             v.wheels[1].restHubLocal + glm::vec3(0.18f, v.wheels[1].radius, v.wheels[1].radius), 1},
-            {v.wheels[2].restHubLocal - glm::vec3(0.18f, v.wheels[2].radius, v.wheels[2].radius),
-             v.wheels[2].restHubLocal + glm::vec3(0.18f, v.wheels[2].radius, v.wheels[2].radius), 2},
-            {v.wheels[3].restHubLocal - glm::vec3(0.18f, v.wheels[3].radius, v.wheels[3].radius),
-             v.wheels[3].restHubLocal + glm::vec3(0.18f, v.wheels[3].radius, v.wheels[3].radius), 3},
-        };
-
-        for (int bi = 0; bi < 7; ++bi) {
-            f32 tHit = 0.0f;
-            glm::vec3 nL(0.0f, 1.0f, 0.0f);
-            if (!rayBoxIntersect(roL, rdL, boxes[bi].bmin, boxes[bi].bmax, best.distance, tHit, nL)) continue;
-            const glm::vec3 ptL = roL + rdL * tHit;
-            const glm::vec3 ptW = glm::vec3(v.currentWorldMatrix * glm::vec4(ptL, 1.0f));
-            const f32 dW = glm::distance(origin, ptW);
-            if (dW >= best.distance) continue;
-
-            u8 partKind = 0;
-            if (boxes[bi].fixedWheel >= 0) {
-                partKind = static_cast<u8>(6 + boxes[bi].fixedWheel);
-            } else {
-                const f32 hFrac = (ptL.y - v.boundsMinLocal.y) / hTot;
-                if (bi == 2 && hFrac > 0.56f && ptL.z > 0.12f && std::abs(nL.x)<.5f) {
-                    if (v.windshieldBroken) continue; // Let bullets pass through already-shattered windshield
-                    partKind = 1;
-                } else if (!isWillys && bi == 2 && hFrac > 0.54f && std::abs(ptL.x) > v.boundsMaxLocal.x * 0.62f) {
-                    if (ptL.x>0 ? v.leftBroken || (v.leftPane.entries.empty() && v.sideGlassBroken) : v.rightBroken || (v.rightPane.entries.empty() && v.sideGlassBroken)) continue;
-                    partKind = 2;
-                } else if (!isWillys && bi == 2 && hFrac > 0.56f && ptL.z < -0.35f) {
-                    if (v.rearGlassBroken) continue;
-                    partKind = 3;
-                } else if (ptL.z > v.boundsMaxLocal.z - 0.35f && hFrac > 0.28f && hFrac < 0.62f) {
-                    partKind = 4;
-                } else if (ptL.z < v.boundsMinLocal.z + 0.35f && hFrac > 0.32f && hFrac < 0.68f) {
-                    partKind = 5;
-                }
-            }
-
-            best.hit = true;
-            best.vehicleIndex = static_cast<i32>(i);
-            best.distance = dW;
-            best.point = ptW;
-            best.normal = glm::normalize(glm::mat3(v.currentWorldMatrix) * nL);
-            best.partKind = partKind;
-        }
-    }
-    return best;
-}
-
-void VehicleManager::onBulletHitVehicle(const VehicleRayHit& hit,
-                                        const glm::vec3& rayDir,
-                                        u8 weaponType,
-                                        Scene& scene,
-                                        WeaponAudioEngine& audio,
-                                        DestructionSystem* destruction) {
-    if (!hit.hit || hit.vehicleIndex < 0 || static_cast<std::size_t>(hit.vehicleIndex) >= m_vehicles.size()) return;
-    auto& v = m_vehicles[static_cast<std::size_t>(hit.vehicleIndex)];
-    const f32 kick = (weaponType == 2u) ? 0.55f : ((weaponType == 3u) ? 0.22f : 0.34f);
-
-    // Physical bullet recoil rock into the car's suspension springs (car visibly rocks on its shocks when shot!)
-    const glm::vec3 leftW(std::cos(v.yaw), 0.0f, -std::sin(v.yaw));
-    const glm::vec3 fwdW(std::sin(v.yaw), 0.0f, std::cos(v.yaw));
-    v.dr += glm::dot(rayDir, leftW) * kick;
-    v.dp -= glm::dot(rayDir, fwdW) * kick * 0.7f;
-    v.dh -= kick * 0.05f;
-    v.damage01 = std::clamp(v.damage01 + 0.025f, 0.0f, 1.0f);
-
-    if (hit.partKind >= 6 && hit.partKind <= 9) {
-        // Shot a tire -> BLOW OUT TIRE with air hiss & drop corner onto flat rim!
-        auto& w = v.wheels[hit.partKind - 6];
-        if (!w.punctured) {
-            w.punctured = true;
-            w.leakRate = 520.0f;
-            audio.playMaterialImpact(4u, hit.distance); // TirePop!
-        }
-        return;
-    }
-    const auto inherited=leftW*v.vx+fwdW*v.vz;
-    auto panel=[&](auto& group,bool& broken){
-        return breakPanel(scene,destruction,group,broken,hit.point,rayDir*2.4f,inherited);
-    };
-    bool cracked=false;
-    switch(hit.partKind){
-        case 1: cracked=panel(v.glassWindshieldGroup,v.windshieldBroken); break;
-        case 2: cracked=breakSide(scene,destruction,v,glm::dot(hit.point-glm::vec3(v.x,0,v.z),leftW)>0,
-                                  hit.point,rayDir*2.4f,inherited); break;
-        case 3: cracked=panel(v.glassRearGroup,v.rearGlassBroken); break;
-        case 4: cracked=panel(v.lightsHeadGroup,v.headLightsBroken); break;
-        case 5: cracked=panel(v.lightsTailGroup,v.tailLightsBroken); break;
-    }
-    if(hit.partKind==0) dentPanels(scene,v,hit.point,-hit.normal,.017f,.16f);
-    if(cracked) audio.playGlassShatter(hit.distance);
-    else audio.playMaterialImpact(2u,hit.distance);
-}
-
-void VehicleManager::resolveCharacterCollision(glm::vec3& playerPos, glm::vec3& playerVel, f32 radius) const {
-    if (m_phase != SeatPhase::OnFoot) return;
-    for (const auto& v : m_vehicles) {
-        const glm::vec3 pL = glm::vec3(v.currentInvWorldMatrix * glm::vec4(playerPos, 1.0f));
-        if (pL.y > v.boundsMaxLocal.y + 0.15f || pL.y + 1.75f < v.boundsMinLocal.y) continue;
-        const f32 ex = std::max(std::abs(v.boundsMinLocal.x), std::abs(v.boundsMaxLocal.x)) + radius;
-        const f32 ez = std::max(std::abs(v.boundsMinLocal.z), std::abs(v.boundsMaxLocal.z)) + radius;
-        const f32 dx = ex - std::abs(pL.x);
-        const f32 dz = ez - std::abs(pL.z);
-        if (dx > 0.0f && dz > 0.0f) {
-            glm::vec3 pushL(0.0f);
-            if (dx < dz) pushL.x = (pL.x >= 0.0f) ? dx : -dx;
-            else         pushL.z = (pL.z >= 0.0f) ? dz : -dz;
-            const glm::vec3 pushW = glm::mat3(v.currentWorldMatrix) * pushL;
-            playerPos.x += pushW.x;
-            playerPos.z += pushW.z;
-            const glm::vec3 nW = glm::normalize(glm::vec3(pushW.x, 0.0f, pushW.z) + glm::vec3(1e-6f));
-            const f32 vn = glm::dot(glm::vec3(playerVel.x, 0.0f, playerVel.z), nW);
-            if (vn < 0.0f) {
-                playerVel.x -= nW.x * vn;
-                playerVel.z -= nW.z * vn;
-            }
-        }
     }
 }
 

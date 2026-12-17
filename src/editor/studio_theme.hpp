@@ -1,4 +1,5 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include <imgui.h>
 #include <filesystem>
 #include <cstdlib>
@@ -19,7 +20,7 @@ inline void setup() {
     auto& s=ImGui::GetStyle();
     ImGui::StyleColorsDark();
 #ifdef _WIN32
-    if (auto* dir=std::getenv("WINDIR")) {
+    if (auto* dir=aether::envCStr("WINDIR")) {
         auto folder=std::filesystem::path(dir)/"Fonts";
         auto add=[&](const char* name,float size) {
             auto path=folder/name;

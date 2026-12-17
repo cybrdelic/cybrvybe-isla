@@ -1,3 +1,4 @@
+#include "core/engine_config.hpp"
 #include "scene/scene.hpp"
 #include "scene/gltf_loader.hpp"
 #include "core/log.hpp"
@@ -1192,7 +1193,7 @@ int Scene::spawnCatalogAsset(int catalogIdx, glm::vec3 worldPos, f32 yawDeg, f32
         ok = spawnGltfCands({"C:/Users/alexf/Documents/ChatGPT/cybr/output/sculta-human-study/performance-pass/Gameplay 2K.glb",
                              "C:/Users/alexf/Documents/ChatGPT/cybr/output/sculta-human-study/performance-pass/Master.glb"});
     } else if (slug == "human_vitruvian") {
-        std::string usr = std::getenv("USERPROFILE") ? std::getenv("USERPROFILE") : "C:/Users/alexf";
+        std::string usr = aether::envCStr("USERPROFILE") ? aether::envCStr("USERPROFILE") : "C:/Users/alexf";
         ok = spawnGltfCands({"assets/characters/vitruvian_complete_pbr.gltf",
                              usr + "/.gemini/antigravity/brain/a85ae531-3b0d-45ab-8927-9425a309846a/scratch/vitruvian/vitruvian_complete_pbr.gltf"},
                             false, "Idle");

@@ -293,9 +293,13 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
         vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 
-        InstanceGPU inst = instances[instIdx];
-        bool isPacked = (inst.flags & 8u) != 0u;
-        IndexBuffer ib = IndexBuffer(inst.indexAddress);
+        uint instFlags  = instances[instIdx].flags;
+        uint instMatId  = instances[instIdx].materialId;
+        uint instEntId  = instances[instIdx].entityId;
+        uint64_t vAddr  = instances[instIdx].vertexAddress;
+        uint64_t iAddr  = instances[instIdx].indexAddress;
+        bool isPacked   = (instFlags & 8u) != 0u;
+        IndexBuffer ib  = IndexBuffer(iAddr);
 
         uint i0 = ib.i[primIdx * 3u + 0u];
         uint i1 = ib.i[primIdx * 3u + 1u];
@@ -306,9 +310,9 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         vec4 col;
         vec3 rawT = vec3(0.0);
         float tanSign = 1.0;
-        bool needTan = !forceOpaque && (materials[inst.materialId].normalTex >= 0);
+        bool needTan = !forceOpaque && (materials[instMatId].normalTex >= 0);
         if (isPacked) {
-            PackedVertexBuffer pvb = PackedVertexBuffer(inst.vertexAddress);
+            PackedVertexBuffer pvb = PackedVertexBuffer(vAddr);
             PackedVertexGPU v0 = pvb.v[i0];
             PackedVertexGPU v1 = pvb.v[i1];
             PackedVertexGPU v2 = pvb.v[i2];
@@ -333,7 +337,7 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
                 tanSign = (abs(t0.w) > 0.5) ? sign(t0.w) : 1.0;
             }
         } else {
-            VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+            VertexBuffer vb = VertexBuffer(vAddr);
             VertexGPU v0 = vb.v[i0];
             VertexGPU v1 = vb.v[i1];
             VertexGPU v2 = vb.v[i2];
@@ -351,16 +355,21 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         vec3 rawN = n0 * b.x + n1 * b.y + n2 * b.z;
         vec2 uv = uv0 * b.x + uv1 * b.y + uv2 * b.z;
 
-        vec3 localNFallback = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : vec3(0.0, 1.0, 0.0);
+        float rawNSq = dot(rawN, rawN);
+        bool hasRawN = (rawNSq > 1e-12);
+        vec3 normRawN = hasRawN ? (rawN * inversesqrt(rawNSq)) : vec3(0.0, 1.0, 0.0);
         vec3 edgeCross = cross((p1 - p0) * 256.0, (p2 - p0) * 256.0);
-        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-20) ? normalize(edgeCross) : localNFallback;
-        vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
+        float ecSq = dot(edgeCross, edgeCross);
+        vec3 localGeomN = (ecSq > 1e-20) ? (edgeCross * inversesqrt(ecSq)) : normRawN;
+        vec3 localN = hasRawN ? normRawN : localGeomN;
 
-        mat3 m3 = mat3(inst.model);
+        // Fetch object-to-world straight from RT hardware instead of reading 128 B model+prevModel from InstanceGPU SSBO!
+        mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        mat3 m3 = mat3(o2w);
         vec3 c0 = cross(m3[1], m3[2]);
         float detSign = (dot(m3[0], c0) < 0.0) ? -1.0 : 1.0;
         mat3 normMat = mat3(c0 * detSign, cross(m3[2], m3[0]) * detSign, cross(m3[0], m3[1]) * detSign);
-        res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
+        res.pos = o2w * vec4(localPos, 1.0);
 #ifdef PRIMARY_CAR_COORDS
         res.partPos = localPos;
 #endif
@@ -369,10 +378,10 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         res.normal = safeNormalize(normMat * localN, res.geomN);
         res.uv = uv;
         res.color = col;
-        res.materialId = inst.materialId;
-        res.entityId = inst.entityId;
-        res.isDynamic = (inst.flags & 2u) != 0u;
-        res.isWind = (inst.flags & 4u) != 0u;
+        res.materialId = instMatId;
+        res.entityId = instEntId;
+        res.isDynamic = (instFlags & 2u) != 0u;
+        res.isWind = (instFlags & 4u) != 0u;
 
         res.frontFace = (dot(res.geomN, dir) < 0.0);
         if (!res.frontFace) {
@@ -605,17 +614,25 @@ void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, fl
             vec3 dUdP = dB1 * duv1.x + dB2 * duv2.x;
             vec3 dVdP = dB1 * duv1.y + dB2 * duv2.y;
 
-            // Step by 1 OUTPUT display pixel (automatically applies exact DLSS-RR log2(renderScale) mip bias!)
+            // Step by 1 OUTPUT display pixel using analytical pinhole basis differentials (replaces 4 mat4 muls + 4 normalizes)
             float effScale = ((uSettings.flags & RF_DLSS_ACTIVE) != 0u || uSettings.renderScale < 0.99)
                            ? max(0.35, uSettings.renderScale) : 1.0;
             vec2 outRes = vec2(uSettings.width, uSettings.height) / effScale;
             vec2 duvStep = 1.0 / max(vec2(64.0), outRes);
-            vec2 ndcX = (uv + vec2(duvStep.x, 0.0)) * 2.0 - 1.0;
-            vec2 ndcY = (uv + vec2(0.0, duvStep.y)) * 2.0 - 1.0;
-            vec4 vtX = uCam.invProj * vec4(ndcX, 1.0, 1.0);
-            vec4 vtY = uCam.invProj * vec4(ndcY, 1.0, 1.0);
-            vec3 rdX = normalize((uCam.invView * vec4(normalize(vtX.xyz / vtX.w), 0.0)).xyz);
-            vec3 rdY = normalize((uCam.invView * vec4(normalize(vtY.xyz / vtY.w), 0.0)).xyz);
+            float fwdDot = dot(dir, uCam.forward.xyz);
+            vec3 rdX, rdY;
+            if (fwdDot > 0.05) {
+                vec3 rd0 = dir / fwdDot;
+                rdX = normalize(rd0 + uCam.invView[0].xyz * (uCam.invProj[0][0] * 2.0 * duvStep.x));
+                rdY = normalize(rd0 + uCam.invView[1].xyz * (uCam.invProj[1][1] * 2.0 * duvStep.y));
+            } else {
+                vec2 ndcX = (uv + vec2(duvStep.x, 0.0)) * 2.0 - 1.0;
+                vec2 ndcY = (uv + vec2(0.0, duvStep.y)) * 2.0 - 1.0;
+                vec4 vtX = uCam.invProj * vec4(ndcX, 1.0, 1.0);
+                vec4 vtY = uCam.invProj * vec4(ndcY, 1.0, 1.0);
+                rdX = normalize((uCam.invView * vec4(normalize(vtX.xyz / vtX.w), 0.0)).xyz);
+                rdY = normalize((uCam.invView * vec4(normalize(vtY.xyz / vtY.w), 0.0)).xyz);
+            }
 
             float dN = dot(res.pos - origin, res.geomN);
             float denX = dot(rdX, res.geomN);
@@ -643,6 +660,8 @@ bool traceShadowOpaqueRange(vec3 origin, vec3 dir, float tMin, float maxDist) {
 }
 
 float evalSoftRainExposure(vec3 pos, vec3 geomN) {
+    vec3 toCamR = pos - uCam.position.xyz;
+    if (dot(toCamR, toCamR) > 1296.0) return 1.0; // >36m away: assume sky-exposed (avoids shelter ray on distant trees/hills)
     const vec3 baseDir = vec3(0.048, 0.998, -0.036);
     vec3 o = pos + geomN * 0.035;
     if (geomN.y < 0.45) {

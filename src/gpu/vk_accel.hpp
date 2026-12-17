@@ -37,6 +37,7 @@ struct GpuMeshBLAS {
     bool hasPrevVb = false;
     bool refitThisFrame = false;
     bool packedVertices = false;
+    u8 blasCategory = 0; // 0=other, 1=ocean, 2=resident, 3=foliage, 4=vehicle, 5=player
 
     u32 ringSize() const { return (dynamic && thirdVertexBuffer.address != 0ull) ? 3u : 2u; }
     const GpuBuffer& vbSlot(u32 idx) const {
@@ -76,8 +77,12 @@ public:
         u32 stormKey=~0u;
         u64 layoutTopology=0;
         std::array<std::vector<std::pair<u32,u32>>,16> localDynamic;
-        // One byte per retained output record. Unlike vector<bool>, two workers
-        // writing adjacent slots cannot race on a packed word.
+        struct ActiveSlot { u32 mrIdx; u32 outIdx; };
+        std::vector<ActiveSlot> activeSlots;
+        std::array<u64, 8> poolVersions{};
+        u32 colliderVersion = ~0u;
+        u32 dirtyColliderRev = ~0u;
+        // One byte bitmask per retained output record: bit0 (0x01) = TLAS dirty, bit1 (0x02) = Metadata dirty.
         std::vector<u8> changed;
         std::vector<u8> prevChanged;
         bool prevAnyChanged=true;
@@ -86,33 +91,63 @@ public:
             prevChanged = changed;
         }
         template<class T>
-        size_t upload(void* mapped,const std::vector<T>& data,bool resized=false,bool dualSlot=false) const {
-            if(data.empty())return 0;
+        size_t upload(void* mapped,const std::vector<T>& data,bool resized=false,bool dualSlot=false,
+                      u8 maskBits=0x03u, VkDeviceSize* outMinOff=nullptr, VkDeviceSize* outMaxEnd=nullptr) const {
+            if(data.empty()) {
+                if (outMinOff) *outMinOff = 0;
+                if (outMaxEnd) *outMaxEnd = 0;
+                return 0;
+            }
             if(resized || !valid || changed.size()!=data.size() || (dualSlot && prevChanged.size()!=data.size())){
-                std::memcpy(mapped,data.data(),data.size()*sizeof(T));
-                return data.size()*sizeof(T);
+                const size_t fullBytes = data.size() * sizeof(T);
+                std::memcpy(mapped,data.data(),fullBytes);
+                if (outMinOff) *outMinOff = 0;
+                if (outMaxEnd) *outMaxEnd = static_cast<VkDeviceSize>(fullBytes);
+                return fullBytes;
             }
-            // Coalesce adjacent dirty blocks into sequential mapped writes. The
-            // two consumers have identical slot order and different strides.
-            constexpr size_t block=32;
-            constexpr u8 zero[block]{};
-            size_t start=0,bytes=0;
-            auto copy=[&](size_t end){
-                if(start==end)return;
-                const size_t size=(end-start)*sizeof(T);
-                std::memcpy(static_cast<u8*>(mapped)+start*sizeof(T),data.data()+start,size);
-                bytes+=size;
-            };
-            for(size_t i=0;i<data.size();i+=block){
-                const auto n=std::min(block,data.size()-i);
-                bool clean = !std::memcmp(changed.data()+i,zero,n);
-                if(clean && dualSlot) clean = !std::memcmp(prevChanged.data()+i,zero,n);
-                if(clean){
-                    copy(i);
-                    start=i+n;
+            // Exact dirty-run coalescing with 8-byte fast zero-skip (eliminates 32-slot WC PCIe amplification!)
+            const u8* cPtr = changed.data();
+            const u8* pPtr = dualSlot ? prevChanged.data() : nullptr;
+            const size_t n = data.size();
+            const u64 mask64 = 0x0101010101010101ull * static_cast<u64>(maskBits);
+            size_t bytes = 0;
+            size_t minIdx = n, maxIdx = 0;
+            size_t i = 0;
+            while (i < n) {
+                // Fast skip clean 8-slot chunks
+                while (i + 8 <= n) {
+                    u64 w = 0;
+                    std::memcpy(&w, cPtr + i, 8);
+                    if (pPtr) {
+                        u64 pw = 0;
+                        std::memcpy(&pw, pPtr + i, 8);
+                        w |= pw;
+                    }
+                    if ((w & mask64) != 0ull) break;
+                    i += 8;
                 }
+                while (i < n && (((cPtr[i] | (pPtr ? pPtr[i] : 0u)) & maskBits) == 0u)) ++i;
+                if (i >= n) break;
+                const size_t runStart = i;
+                ++i;
+                // Coalesce tiny <=1 clean gaps between adjacent dirty slots
+                while (i < n) {
+                    if (((cPtr[i] | (pPtr ? pPtr[i] : 0u)) & maskBits) != 0u) {
+                        ++i;
+                    } else if (i + 1 < n && (((cPtr[i + 1] | (pPtr ? pPtr[i + 1] : 0u)) & maskBits) != 0u)) {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
+                const size_t runBytes = (i - runStart) * sizeof(T);
+                std::memcpy(static_cast<u8*>(mapped) + runStart * sizeof(T), data.data() + runStart, runBytes);
+                bytes += runBytes;
+                if (runStart < minIdx) minIdx = runStart;
+                if (i > maxIdx) maxIdx = i;
             }
-            copy(data.size());
+            if (outMinOff) *outMinOff = (minIdx < maxIdx) ? static_cast<VkDeviceSize>(minIdx * sizeof(T)) : 0;
+            if (outMaxEnd) *outMaxEnd = (minIdx < maxIdx) ? static_cast<VkDeviceSize>(maxIdx * sizeof(T)) : 0;
             return bytes;
         }
         // The converted records already live in vk and metadata. Store only
@@ -120,6 +155,7 @@ public:
         struct StaticInput {
             Transform transform{};
             u32 meshId=INVALID_ENTITY;
+            u32 breezeVersion=0u;
         };
         std::vector<StaticInput> staticInputs;
         bool allStaticUnchanged=false;
@@ -137,6 +173,7 @@ public:
                                          u32 frameSlot=0u, bool dualSlot=false);
     void streamGeometry(const VkContext& ctx,VkCommandBuffer cmd,glm::vec3 eye,u32 slot,bool pressure);
     void setStreamEye(const glm::vec3& eye) { m_streamEye = eye; m_hasStreamEye = true; }
+    void setPipelineCache(VkPipelineCache cache) { m_deformPipelineCache = cache; }
     void shutdown(const VkContext& ctx);
 
     VkAccelerationStructureKHR tlas() const { return m_tlas; }
@@ -148,6 +185,7 @@ private:
 
     VkPipeline m_deformPipeline=VK_NULL_HANDLE;
     VkPipelineLayout m_deformLayout=VK_NULL_HANDLE;
+    VkPipelineCache m_deformPipelineCache=VK_NULL_HANDLE;
     bool m_deformTried=false;
     struct StreetPage {
         u32 mesh,part;
@@ -164,7 +202,12 @@ private:
     bool m_hasStreamEye = false;
     InstanceBatch m_interactiveBatch;
     std::vector<GpuMeshBLAS> m_meshes;
+    std::vector<u32> m_dynamicMeshIndices;
     std::vector<f32> m_meshMaxDist;
+    u32 m_cachedTlasSizeCount = ~0u;
+    VkBuildAccelerationStructureFlagsKHR m_cachedTlasSizeFlags = 0;
+    VkBuildAccelerationStructureModeKHR m_cachedTlasSizeMode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    VkAccelerationStructureBuildSizesInfoKHR m_cachedTlasSizeInfo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
     u32 m_syncedClearVersion = 0;
     u32 m_syncedTopologyVersion = 0;
 

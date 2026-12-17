@@ -56,15 +56,18 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     bool coldCache = (uSettings.frameIndex < 6u);
     uint maxDiffuse = (uSettings.accumFrameCount > 1u)
                     ? 5u
-                    : ((SPEC_FAST_PATH == 2u && useRadCache && isCacheQuery && !coldCache) ? 1u
-                       : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces)));
-    uint hardMaxSteps = (SPEC_FAST_PATH == 2u && useRadCache && isCacheQuery && !coldCache)
-                      ? (startWasDelta ? 4u : 1u)
+                    : ((SPEC_FAST_PATH == 2u && SPEC_COASTAL_SKY != 0u && useRadCache && isCacheQuery && !coldCache) ? 0u
+                       : ((SPEC_FAST_PATH != 0u && useRadCache && isCacheQuery && !coldCache) ? 1u
+                          : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces))));
+    uint hardMaxSteps = (SPEC_FAST_PATH != 0u && useRadCache && isCacheQuery && !coldCache)
+                      ? (startWasDelta ? 3u
+                                       : ((SPEC_FAST_PATH == 2u && SPEC_COASTAL_SKY != 0u) ? 0u : 1u))
                       : (maxDiffuse + (startWasDelta ? 8u : 4u));
     for (uint step = 0u; step <= hardMaxSteps; ++step) {
         float rayTMin = inMedium ? 0.000008 : 0.0012;
         bool forceOpaqueSpec = (SPEC_FAST_PATH != 0u) || (diffuseCount >= 1u);
-        HitSurface hit = traceRayQueryIndirect(ro, rd, rayTMin, 500.0, 0x01u, forceOpaqueSpec);
+        float maxSpecT = (SPEC_COASTAL_SKY != 0u && (!startWasDelta || SPEC_FAST_PATH == 2u)) ? 200.0 : 500.0;
+        HitSurface hit = traceRayQueryIndirect(ro, rd, rayTMin, maxSpecT, 0x01u, forceOpaqueSpec);
 
         if (!lockedFirstHit) {
             if (hit.hit) {
@@ -243,7 +246,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             mediumSigma = vec3(0.0);
         }
         vec3 V = -rd;
-        SurfaceSample surf = (uSettings.accumFrameCount <= 1u && (!startWasDelta || SPEC_FAST_PATH == 2u))
+        SurfaceSample surf = (SPEC_FAST_PATH != 0u || (uSettings.accumFrameCount <= 1u && !startWasDelta))
             ? resolveSurfaceIndirect(mat, hit, V, diffuseCount)
             : resolveSurface(mat, hit, V);
         if (!startWasDelta || diffuseCount > 0u) {
@@ -306,24 +309,25 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 float nJit = (rand01(seed) - 0.5) * 0.14;
                 float jitSpan = min(qCellSize * (queryDeltaFirst ? 0.75 : 0.90), hit.t * 0.45);
                 queryPos += (hit.tangent * tentJit.x + hit.bitangent * tentJit.y) * jitSpan + hit.geomN * (nJit * jitSpan);
+                bool allowAltSpec = (SPEC_COASTAL_SKY != 0u) || (uSettings.envMapParams.z < -1.5);
                 uint queryTag;
-                uint queryIdx = hashRadianceCellLodWithTag(queryPos, queryN, qLod, qCellSize, queryTag);
+                uint queryIdx = lookupRadianceCell2Way(queryPos, queryN, qLod, qCellSize, allowAltSpec, queryTag);
                 if (!screenStabSpec && radCache[queryIdx].keyTag != queryTag && qLod < 5u) {
                     uint pLod = qLod + 1u;
                     float pSize = qCellSize * 2.0;
                     vec3 pPos = hit.pos + (hit.tangent * tentJit.x + hit.bitangent * tentJit.y) * min(pSize * 0.85, hit.t * 0.48);
-                    queryIdx = hashRadianceCellLodWithTag(pPos, queryN, pLod, pSize, queryTag);
+                    queryIdx = lookupRadianceCell2Way(pPos, queryN, pLod, pSize, allowAltSpec, queryTag);
                 }
                 if (radCache[queryIdx].keyTag == queryTag) {
                     vec4 cached = radCache[queryIdx].resolvedRad;
-                    float minWeight = queryDeltaFirst ? 0.08 : ((queryPrimary || screenStabSpec) ? 0.22 : 0.18);
+                    float minWeight = (SPEC_FAST_PATH != 0u) ? 0.045 : (queryDeltaFirst ? 0.08 : ((queryPrimary || screenStabSpec) ? 0.22 : 0.18));
                     if (cached.w > minWeight) {
                         vec3 shIrr = evalRadCacheL1SH(cached.rgb * cacheLMax, radCache[queryIdx].resolvedShDir.xyz, surf.normal, queryN);
                         vec3 tail = surf.albedo * shIrr;
                         if (mat.flags > 0.15) {
                             uint backTag;
-                            uint backIdx = hashRadianceCellLodWithTag(queryPos, -queryN, qLod, qCellSize, backTag);
-                            if (radCache[backIdx].keyTag == backTag && radCache[backIdx].resolvedRad.w > 0.20) {
+                            uint backIdx = lookupRadianceCell2Way(queryPos, -queryN, qLod, qCellSize, allowAltSpec, backTag);
+                            if (radCache[backIdx].keyTag == backTag && radCache[backIdx].resolvedRad.w > minWeight) {
                                 tail += thinTransmission(surf.albedo,mat.flags) * (radCache[backIdx].resolvedRad.rgb * cacheLMax);
                             }
                         }
@@ -381,7 +385,8 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     : ((uSettings.envMapParams.z < -1.5 && pureSpecularChain) ? cloudSunRay(offsetPos, jitterSun) : beamFraction(offsetPos));
                 vec3 sunIrradiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * sunBeam;
                 float cosSun = dot(surf.normal, jitterSun);
-                if (cosSun > 0.0 && dot(hit.geomN, jitterSun) > 0.0 && ((SPEC_FAST_PATH == 1u) ? traceShadowOpaque(offsetPos, jitterSun, 400.0) : traceShadow(offsetPos, jitterSun, 400.0))) {
+                float spSunMaxT = (SPEC_COASTAL_SKY != 0u) ? 220.0 : 400.0;
+                if (sunBeam > 0.008 && cosSun > 0.0 && dot(hit.geomN, jitterSun) > 0.0 && ((SPEC_FAST_PATH != 0u) ? traceShadowOpaque(offsetPos, jitterSun, spSunMaxT) : traceShadow(offsetPos, jitterSun, spSunMaxT))) {
                     if (SPEC_FAST_PATH == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
                         sunIrradiance *= evalPyroRatioTransmittance(offsetPos, jitterSun, 24.0, seed);
                     }
@@ -402,7 +407,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                             : (suffixThroughput * sunC);
                         suffixRadiance += cAdd;
                     }
-                } else if (mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 && ((SPEC_FAST_PATH == 1u) ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, jitterSun, 400.0) : traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, 400.0))) {
+                } else if (sunBeam > 0.008 && mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 && ((SPEC_FAST_PATH != 0u) ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, jitterSun, spSunMaxT) : traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, spSunMaxT))) {
                     // A front irradiance cell must never contain back illumination.
                     vec3 lightBack = INV_PI * sunIrradiance * lightScale;
                     vec3 irrBack = islaLeaf(mat.flags) ? vec3(0.) : lightBack * abs(cosSun) * mat.flags;
@@ -673,7 +678,8 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     HitSurface wrHit = traceRayQueryIndirect(wReflOrig, wRefl, 0.002, 64.0, 0x01u, true);
                     vec3 reflRad = vec3(0.0);
                     if (!wrHit.hit) {
-                        reflRad = evalSkyAtmosphere(wRefl, false) * smoothstep(-0.04, 0.45, wRefl.y);
+                        vec3 wrSky = (SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(wRefl, false) : evalSkyAtmosphere(wRefl, false);
+                        reflRad = wrSky * smoothstep(-0.04, 0.45, wRefl.y);
                     } else {
                         float wrF, wrT, wrS;
                         SurfaceSample wrSurf = resolveSurfaceIndirectById(wrHit.materialId, wrHit, -wRefl, 1u, wrF, wrT, wrS);
@@ -682,9 +688,11 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                         }
                         bool gotWrCache = false;
                         if (useRadCache && wrT < 0.1 && wrSurf.roughness > 0.12) {
+                            float wrSize;
+                            uint wrLod = selectRadianceCacheCascade(wrHit.pos, uCam.position.xyz, wrSize);
                             uint wrTag;
-                            uint wrIdx = hashRadianceCellWithTag(wrHit.pos, wrHit.geomN, uCam.position.xyz, wrTag);
-                            if (radCache[wrIdx].keyTag == wrTag && radCache[wrIdx].resolvedRad.w > 0.05) {
+                            uint wrIdx = lookupRadianceCell2Way(wrHit.pos, wrHit.geomN, wrLod, wrSize, (SPEC_COASTAL_SKY != 0u) || (uSettings.envMapParams.z < -1.5), wrTag);
+                            if (radCache[wrIdx].keyTag == wrTag && radCache[wrIdx].resolvedRad.w > 0.045) {
                                 reflRad += wrSurf.albedo * (radCache[wrIdx].resolvedRad.rgb * cacheLMax) * 0.95;
                                 gotWrCache = true;
                             }
@@ -693,8 +701,9 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                             vec3 sDirW2 = normalize(uSettings.sunDirIntensity.xyz);
                             float nsW2 = dot(wrSurf.normal, sDirW2);
                             if (nsW2 > 0.0 && traceShadowOpaque(wrHit.pos + wrHit.geomN * 0.003, sDirW2, 200.0)) {
+                                float wrBeam = (SPEC_COASTAL_SKY != 0u) ? sampleCloudBeamMap(wrHit.pos, sDirW2) : beamFraction(wrHit.pos);
                                 reflRad += wrSurf.albedo * (1.0 - wrSurf.metallic) * INV_PI * nsW2
-                                         * (uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * beamFraction(wrHit.pos));
+                                         * (uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * wrBeam);
                             }
                         }
                     }

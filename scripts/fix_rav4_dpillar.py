@@ -78,9 +78,9 @@ def rebuild(p,n,c,f):
         keys=[0,.16,.32,.56,.76,.91,1]
         guide=V([
             [[.701,-1.577],[.717,-1.626],[.711,-1.683],[.697,-1.757],[.668,-1.800],[.620,-1.815],[.601,-1.795]],
-            [[.663,-1.558],[.683,-1.606],[.679,-1.649],[.666,-1.695],[.641,-1.733],[.608,-1.741],[.589,-1.725]],
-            [[.648,-1.555],[.656,-1.588],[.655,-1.619],[.644,-1.652],[.624,-1.677],[.596,-1.686],[.578,-1.676]],
-            [[.631,-1.565],[.636,-1.582],[.636,-1.596],[.625,-1.615],[.610,-1.634],[.588,-1.646],[.569,-1.644]]])
+            [[.678,-1.576],[.683,-1.611],[.678,-1.646],[.666,-1.695],[.641,-1.733],[.608,-1.741],[.589,-1.725]],
+            [[.654,-1.584],[.657,-1.606],[.656,-1.629],[.646,-1.652],[.624,-1.677],[.596,-1.686],[.578,-1.676]],
+            [[.640,-1.587],[.641,-1.6],[.640,-1.613],[.632,-1.631],[.615,-1.641],[.588,-1.646],[.569,-1.644]]])
         cross=CubicSpline(keys,guide,axis=1)(t)
         profiles=[base]+[np.stack([q[:,0],t*0+y,q[:,1]],1) for q,y in zip(cross,[1.42,1.493,1.535,1.561])]
         # Traverse OEM roof trailing edge in the same direction as the cut.
@@ -102,6 +102,14 @@ def rebuild(p,n,c,f):
         for k in range(5):
             w=(1-k/5)**2
             normals[-1-k]=unit(normals[-1-k]*(1-w)+w*unit((1-t[:,None])*n[roof[0]]+t[:,None]*n[roof[-1]]))
+        # Use the original side return normal field near the forward hem.
+        # The normal transition decays both along the crown and across the roll.
+        mask=(side*p[:,0]>.61)&(p[:,1]>1.3)&(p[:,2]<-1.4)&(side*n[:,0]>.65)&(~np.isin(labels,list(parts.values())))
+        dist_,ii=cKDTree(p[mask]).query(grid,k=5)
+        ref=unit(np.sum(n[mask][ii]/(dist_[:,:,:,None]+.001)**2,axis=2))
+        weight=np.clip(1-dist_[:,:,0]/.031,0,1)*np.clip((.51-t)/.25,0,1)
+        weight*=np.clip((1.574-grid[:,:,1])/.016,0,1)
+        normals=unit(normals+(ref-normals)*weight[:,:,None])
         ids=[path]
         for k,ring in enumerate(grid[1:],1):
             ids.append(list(range(len(rows),len(rows)+len(t))))
@@ -125,7 +133,10 @@ def rebuild(p,n,c,f):
                     faces.append(tri if side==1 else tri[::-1])
         info.append(dict(side=side,cutVertices=len(path),stations=len(yy),roofEdge=p[roof].tolist()))
     r=V(rows);f=V(faces);i,j=np.unique(f,return_inverse=True)
-    return r[i,:3],r[i,3:6],r[i,6:],j.reshape(-1,3),dict(removed=int(drop.sum()),cutY=cutoff,sections=info)
+    a,u,v=r[f,:3].transpose(1,0,2)
+    dots=(unit(np.cross(u-a,v-a))*r[f,3:6].mean(1)).sum(1)
+    print("Opposed face normals",sum(dots<0),"minimum",dots.min())
+    return r[i,:3],r[i,3:6],r[i,6:],j.reshape(-1,3),dict(removed=int(drop.sum()),cutY=cutoff,sections=info,opposed=int(sum(dots<0)))
 def data(d,b,i):
     q=d['meshes'][i]['primitives'][0]
     return [arr(d,b,q['attributes'][k]).astype(float) for k in ('POSITION','NORMAL','COLOR_0')]+[arr(d,b,q['indices']).reshape(-1,3).astype(int)]
@@ -161,6 +172,15 @@ def main():
     compare([read(BASE/'vehicles'/path.name),read(dest)])
     (QA/'repair.json').write_text(json.dumps(info,indent=2))
     print(info)
-if __name__=='__main__':main()
+if __name__=='__main__':
+    from astra_fleet import stage,verify
+    main()
+    dest=BASE/'vehicles_v6/rav4_47_rt.glb'
+    result=verify(dest,stage(dest))
+    compare([read(BASE/'vehicles'/dest.name),read(dest)])
+    ledger=QA/'fleet.json'
+    data=json.loads(ledger.read_text()) if ledger.exists() else {}
+    data[dest.name]=result
+    ledger.write_text(json.dumps(data,indent=2))
 
 

@@ -412,6 +412,7 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
     feat2.features.shaderInt64 = VK_TRUE;
     feat2.features.samplerAnisotropy = VK_TRUE;
     feat2.features.textureCompressionBC = m_supportsBC ? VK_TRUE : VK_FALSE;
+    feat2.features.shaderStorageImageExtendedFormats = availFeat2.features.shaderStorageImageExtendedFormats;
     feat2.pNext = &vk11;
 
     f32 queuePriority = 1.0f;

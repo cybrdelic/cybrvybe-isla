@@ -179,7 +179,53 @@ target_compile_definitions(aether_deps INTERFACE
     VMA_DYNAMIC_VULKAN_FUNCTIONS=1
 )
 
-# 7. CYBR MOTION (Zero-Python Pure C++20 76-Muscle Active Ragdoll & Zero-Root RL)
+# 7. Jolt Physics v5.2.0 (isolated behind aether_jolt_bridge static lib: zero header/macro leakage into aether_core!)
+set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
+set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
+set(CPP_EXCEPTIONS_ENABLED ON CACHE BOOL "" FORCE)
+set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "" FORCE)
+set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    joltphysics
+    GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+    GIT_TAG v5.2.0
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR Build
+    BINARY_DIR "${CMAKE_BINARY_DIR}/_deps_local/jolt-build"
+)
+FetchContent_MakeAvailable(joltphysics)
+
+add_library(aether_jolt_bridge STATIC
+    src/physics/jolt_destruction_world.cpp
+)
+target_include_directories(aether_jolt_bridge PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(aether_jolt_bridge PRIVATE
+    Jolt
+    aether_deps
+    aether_volk
+)
+target_compile_definitions(aether_jolt_bridge PRIVATE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+if (MSVC)
+    target_compile_options(aether_jolt_bridge PRIVATE /W3 /O2 /MP /EHsc)
+endif()
+
+# 8. CYBR MOTION (Zero-Python Pure C++20 76-Muscle Active Ragdoll & Zero-Root RL)
 set(_default_cybr_motion "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cybr-motion")
 if(NOT EXISTS "${_default_cybr_motion}/CMakeLists.txt")
     set(_default_cybr_motion "${CMAKE_CURRENT_SOURCE_DIR}/../cybr-motion")
@@ -194,11 +240,15 @@ add_subdirectory("${CYBR_MOTION_DIR}" "${CMAKE_BINARY_DIR}/_deps/cybr_motion-bui
 # Core static library shared between CLI (cybrvybe_engine) and GUI (cybrvybe_studio)
 set(AETHER_CORE_SOURCES
     src/core/log.cpp
+    src/core/engine_config.cpp
     src/core/job_system.cpp
     src/scene/mesh.cpp
     src/scene/skeleton.cpp
+    src/scene/aether_pack_io.cpp
     src/scene/gltf_loader.cpp
     src/scene/scene.cpp
+    src/scene/scene_character.cpp
+    src/scene/scene_weather_fx.cpp
     src/scene/showcases.cpp
     src/scene/isla_vista/module.cpp
     src/scene/isla_vista/world_upgrade.cpp
@@ -212,6 +262,8 @@ set(AETHER_CORE_SOURCES
     src/gpu/vk_resources.cpp
     src/gpu/shader_compiler.cpp
     src/gpu/vk_accel.cpp
+    src/gpu/vk_accel_blas.cpp
+    src/gpu/vk_accel_tlas.cpp
     src/gpu/render_graph.cpp
     src/gpu/dlss_context.cpp
     src/renderer/renderer.cpp
@@ -219,12 +271,28 @@ set(AETHER_CORE_SOURCES
     src/renderer/renderer_capture.cpp
     src/gameplay/camera.cpp
     src/gameplay/character_controller.cpp
+    src/gameplay/character_weapons.cpp
+    src/gameplay/character_camera.cpp
     src/gameplay/controller.cpp
-    src/gameplay/destruction.cpp
+    src/gameplay/fracture_bank.cpp
+    src/gameplay/building_blueprint.cpp
+    src/gameplay/bay_carver.cpp
+    src/gameplay/structural_solver.cpp
+    src/gameplay/collapse_orchestrator.cpp
+    src/gameplay/destruction_core.cpp
+    src/gameplay/destruction_carve.cpp
+    src/gameplay/destruction_internals.cpp
+    src/gameplay/destruction_ballistics.cpp
+    src/gameplay/street_life.cpp
     src/gameplay/street_walk.cpp
     src/gameplay/vehicle_sim.cpp
+    src/gameplay/vehicle_damage.cpp
+    src/gameplay/vehicle_traffic.cpp
+    src/gameplay/weapon_audio.cpp
     src/editor/scene_modifiers.cpp
     src/editor/ui.cpp
+    src/app/cli_options.cpp
+    src/app/self_tests.cpp
     src/app_entry.cpp
 )
 
@@ -269,6 +337,7 @@ target_link_libraries(aether_core PUBLIC
     aether_volk
     aether_imgui
     aether_deps
+    aether_jolt_bridge
     cybr::motion
     glfw
     glslang

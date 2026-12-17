@@ -15,7 +15,7 @@ struct Push {
 };
 static_assert(sizeof(Push)==32);
 
-inline void create(const VkContext& ctx,VkPipelineLayout& layout,VkPipeline& pipeline) {
+inline void create(const VkContext& ctx,VkPipelineLayout& layout,VkPipeline& pipeline,VkPipelineCache cache=VK_NULL_HANDLE) {
     ShaderCompiler compiler;
     auto module=compiler.createComputeShaderModule(ctx.device(),"deform.comp");
     if (!module) return;
@@ -30,7 +30,7 @@ inline void create(const VkContext& ctx,VkPipelineLayout& layout,VkPipeline& pip
         ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
         ci.stage.module=module;
         ci.stage.pName="main";
-        if(vkCreateComputePipelines(ctx.device(),VK_NULL_HANDLE,1,&ci,nullptr,&pipeline)!=VK_SUCCESS)
+        if(vkCreateComputePipelines(ctx.device(),cache,1,&ci,nullptr,&pipeline)!=VK_SUCCESS)
             pipeline=VK_NULL_HANDLE;
     }
     vkDestroyShaderModule(ctx.device(),module,nullptr);
@@ -113,9 +113,10 @@ inline void capture(size_t index,const MeshData& mesh) {
 inline void verify(const VkContext& ctx,const std::vector<GpuMeshBLAS>& meshes){
     if(checks.empty())return;
     size_t last=~size_t(0);
-    u32 n[6]{};
-    float worst[6]{};
+    u32 n[7]{};
+    float worst[7]{};
     for(const auto& check:checks){
+        if(check.kind>=7u) continue;
         const auto& vb=meshes.at(check.mesh).currVB();
         if(check.mesh!=last) {
             AETHER_CHECK_VK(vmaInvalidateAllocation(ctx.allocator(),vb.allocation,0,vb.size));
@@ -135,6 +136,7 @@ inline void verify(const VkContext& ctx,const std::vector<GpuMeshBLAS>& meshes){
     AETHER_INFO("DeformCheck","palm %u %.9g hair %u %.9g skin %u %.9g",
         n[1],worst[1],n[2],worst[2],n[3],worst[3]);
     if(n[5]) AETHER_INFO("PanelCheck","vertices %u max %.9g",n[5],worst[5]);
+    if(n[6]) AETHER_INFO("RodCageCheck","vertices %u max %.9g",n[6],worst[6]);
     checks.clear();
 }
 } // namespace aether::deformation

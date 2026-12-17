@@ -4,7 +4,7 @@ import runpy
 import numpy as np
 from PIL import Image
 import trimesh
-source=Path(__file__).resolve().parents[1]/'src/scene/isla_vista/build_vehicles_rt.py'
+source=Path(__file__).resolve().parents[1]/'tools/isla_vista_lab/build_vehicles_rt.py'
 api=runpy.run_path(str(source))
 x,y=np.meshgrid(np.linspace(0,1,9),np.linspace(0,1,9))
 uv=np.stack((x.ravel(),y.ravel()),axis=-1)

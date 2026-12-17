@@ -1872,9 +1872,11 @@ void PhysAnimV7Controller::syncRagdollFloorAndWalls(const TerrainSample& terrain
     const double px = (m_state == State::Ragdoll) ? m_d->qpos[0] : m_rootPos[0];
     const double py = (m_state == State::Ragdoll) ? m_d->qpos[1] : m_rootPos[1];
     const double pz = (m_state == State::Ragdoll) ? m_d->qpos[2] : (m_rootPos[2] + 0.90);
-    double zFloor = 0.0;
+    double zFloor = m_rootPos[2];
     double nFloor[3] = {0.0, 0.0, 1.0};
-    rayGroundNormal(px, py, pz + 0.60, zFloor, nFloor);
+    if (m_state == State::Ragdoll) {
+        rayGroundNormal(px, py, pz + 0.60, zFloor, nFloor);
+    }
     if (m_floorMid >= 0) {
         if (m_state == State::Ragdoll) {
             // Non-retreating one-way ragdoll floor:

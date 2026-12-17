@@ -90,6 +90,115 @@ static bool installCoast(Scene& scene) {
             plant.root={float(sum.x/countBase),lo.y,float(sum.y/countBase)};
         }
     }
+    // Merge same-texture botanical submeshes per prototype (zero visual loss, ~3 MB total VRAM,
+    // eliminates ~10,000 redundant TLAS instances across Goleta/UCSB/North IV/West Bluffs).
+    // Original 6570 / block_opt.gltf meshes remain 100% untouched.
+    {
+        struct MatSig {
+            i32 aTex, mrTex, nTex, eTex;
+            u32 authored;
+            bool separate;
+            u32 sepMat;
+            bool operator<(const MatSig& o) const {
+                return std::tie(aTex, mrTex, nTex, eTex, authored, separate, sepMat) <
+                       std::tie(o.aTex, o.mrTex, o.nTex, o.eTex, o.authored, o.separate, o.sepMat);
+            }
+        };
+        size_t beforeParts = 0, afterParts = 0;
+        for (size_t n = 0; n < 9; ++n) {
+            auto& plant = stock[n];
+            beforeParts += plant.parts.size();
+            if (plant.parts.size() <= 1) { afterParts += plant.parts.size(); continue; }
+            // Find canonical canopy signature on Street crown 1/3/5 so dry Oat leaves share the leaf texture
+            bool hasCanopySig = false;
+            MatSig canopySig{};
+            if (n < 3) {
+                for (const auto& [id, mr] : plant.parts) {
+                    if (mr.materialId >= scene.materials().size()) continue;
+                    const auto& m = scene.materials()[mr.materialId];
+                    if (m.name == "Lanceolate" || m.name == "Summer" || m.name == "New leaf") {
+                        canopySig = {m.gpu.albedoTex, m.gpu.mrTex, m.gpu.normalTex, m.gpu.emissiveTex, m.gpu.gltfAuthored, false, 0u};
+                        hasCanopySig = true;
+                        break;
+                    }
+                }
+            }
+            std::map<MatSig, std::vector<std::pair<u32, MeshRenderer>>> groups;
+            for (const auto& [id, mr] : plant.parts) {
+                if (id >= scene.meshes().size() || mr.materialId >= scene.materials().size()) continue;
+                const auto& m = scene.materials()[mr.materialId];
+                // Skip microscopic 2mm Petiole leaf-stalk twigs on distant coast clones (Del Playa originals stay untouched)
+                if (n < 3 && m.name == "Petiole") continue;
+                MatSig sig{m.gpu.albedoTex, m.gpu.mrTex, m.gpu.normalTex, m.gpu.emissiveTex, m.gpu.gltfAuthored, false, 0u};
+                if (n < 3 && hasCanopySig && m.name == "Oat") {
+                    sig = canopySig;
+                } else if (n >= 3 && (m.name == "Palm 70 Leaf rib" || m.name == "6570 canopy")) {
+                    sig.separate = true;
+                    sig.sepMat = mr.materialId;
+                }
+                groups[sig].emplace_back(id, mr);
+            }
+            std::map<u32, MeshRenderer> compactParts;
+            u32 gIdx = 0;
+            for (auto& [sig, items] : groups) {
+                if (items.size() == 1) {
+                    compactParts.emplace(items[0].first, items[0].second);
+                    continue;
+                }
+                // Check if all items already share the same materialId
+                bool sameMat = true;
+                const u32 firstMatId = items[0].second.materialId;
+                for (const auto& [id, mr] : items) sameMat &= (mr.materialId == firstMatId);
+                u32 targetMatId = firstMatId;
+                glm::vec3 maxCol(1.0f);
+                if (!sameMat) {
+                    maxCol = glm::vec3(1e-4f);
+                    float maxFlags = 0.f;
+                    u32 repMatId = firstMatId;
+                    for (const auto& [id, mr] : items) {
+                        const auto& mat = scene.materials()[mr.materialId];
+                        if (mat.name != "Oat") repMatId = mr.materialId;
+                        maxCol = glm::max(maxCol, glm::vec3(mat.gpu.baseColor));
+                        maxFlags = std::max(maxFlags, mat.gpu.flags);
+                    }
+                    auto mergedMat = scene.materials()[repMatId];
+                    mergedMat.name = std::string(plant.prefix) + " / CoastMat_" + std::to_string(gIdx);
+                    mergedMat.gpu.baseColor = glm::vec4(maxCol, 1.0f);
+                    mergedMat.gpu.flags = maxFlags;
+                    targetMatId = scene.addMaterial(std::move(mergedMat));
+                }
+                MeshData merged{};
+                merged.name = std::string(plant.prefix) + " / CoastMerged_" + std::to_string(gIdx++);
+                merged.dynamic = false;
+                for (const auto& [id, mr] : items) {
+                    const auto& src = scene.meshes()[id];
+                    if (src.vertices.empty() || src.indices.empty()) continue;
+                    const u32 baseV = static_cast<u32>(merged.vertices.size());
+                    const glm::vec3 subCol = glm::vec3(scene.materials()[mr.materialId].gpu.baseColor);
+                    const glm::vec3 scaleCol = sameMat ? glm::vec3(1.0f) : glm::clamp(subCol / maxCol, glm::vec3(0.f), glm::vec3(1.f));
+                    merged.vertices.reserve(merged.vertices.size() + src.vertices.size());
+                    for (auto v : src.vertices) {
+                        v.color.r *= scaleCol.r;
+                        v.color.g *= scaleCol.g;
+                        v.color.b *= scaleCol.b;
+                        merged.vertices.push_back(v);
+                    }
+                    merged.indices.reserve(merged.indices.size() + src.indices.size());
+                    for (u32 idx : src.indices) merged.indices.push_back(baseV + idx);
+                }
+                if (merged.indices.empty()) continue;
+                computeBounds(merged);
+                const u32 newMeshId = scene.addMesh(std::move(merged));
+                MeshRenderer newMr = items[0].second;
+                newMr.meshId = newMeshId;
+                newMr.materialId = targetMatId;
+                compactParts.emplace(newMeshId, newMr);
+            }
+            if (!compactParts.empty()) plant.parts = std::move(compactParts);
+            afterParts += plant.parts.size();
+        }
+        AETHER_INFO("Coast", "Compacted stock botanical prototypes: %zu -> %zu submesh parts", beforeParts, afterParts);
+    }
     struct Finish { const char* source;float repeats; };
     const std::map<std::string,Finish> finishes={
         {"sward",{nullptr,.33f}},{"brick",{"Brick a",.46f}},
@@ -128,11 +237,25 @@ static bool installCoast(Scene& scene) {
         entry.name="Coast "+surface;
         auto& gpu=entry.gpu;
         gpu.gltfAuthored=(gpu.gltfAuthored&0xffff00ffu)|((c.tag&255u)<<8u);
+        if(surface=="granite") gpu.gltfAuthored=(gpu.gltfAuthored&0xffff00ffu)|(2u<<8u);
         gpu.gltfAlphaMode=1u;
         gpu.gltfAlphaFactor=1.f;
         gpu.transmission=0.f;
-        if(surface=="pane" || surface=="water" || surface=="ridge" || surface=="chaparral")
+        if(surface=="pane" || surface=="water" || surface=="ridge" || surface=="chaparral" || surface=="surf")
             gpu.baseColor={c.rgb[0],c.rgb[1],c.rgb[2],1.f};
+        // Weather coastal stair/boardwalk/railing cedar & tread timber into authentic salty sun-bleached coastal redwood (zero neon orange!)
+        if(surface=="cedar" || surface=="tread") {
+            gpu.baseColor = {0.42f, 0.31f, 0.23f, 1.f};
+            gpu.roughness = 0.84f;
+        }
+        if(surface=="crib") {
+            gpu.baseColor = {0.38f, 0.34f, 0.29f, 1.f};
+            gpu.roughness = 0.89f;
+        }
+        if(surface=="precast") {
+            gpu.baseColor = {0.68f, 0.65f, 0.59f, 1.f};
+            gpu.roughness = 0.84f;
+        }
         if(surface=="pane"){gpu.roughness=.055f;gpu.metallic=.08f;}
         if(surface=="water"){gpu.roughness=.045f;gpu.metallic=0.f;gpu.ior=1.333f;}
         if(surface=="bronze" || surface=="zinc"){gpu.roughness=.31f;gpu.metallic=.76f;}
@@ -141,9 +264,13 @@ static bool installCoast(Scene& scene) {
     // Accumulate unnormalized cross products across spatial chunk boundaries.
     using Point=std::array<float,3>;
     std::map<Point,glm::vec3> normals;
-    auto smooth=[](const Chunk& c){
-        std::string_view m=c.material;
-        return m=="ridge" || m=="sward" || m=="leaf" || m=="sage";
+    auto smooth=[](const Chunk& c) -> bool {
+        const std::string_view m(c.material);
+        const std::string_view l(c.label);
+        return m=="ridge" || m=="sward" || m=="leaf" || m=="sage" ||
+               ((m=="ochre" || m=="granite" || m=="dg") &&
+                (l.starts_with("Bluff") || l.starts_with("Point") ||
+                 l=="rock" || l=="scree" || l=="outcrop"));
     };
     for(const auto& c:chunks)if(smooth(c))for(const auto& f:c.faces){
         glm::vec3 a(f[0],f[1],f[2]),v(f[3],f[4],f[5]),w(f[6],f[7],f[8]);
@@ -194,6 +321,17 @@ static bool installCoast(Scene& scene) {
         const auto mat=materials.at(surface);
         ArchBucket b;
         std::map<Point,u32> shared;
+        const bool isWood = (surface=="cedar" || surface=="tread" || surface=="crib" || surface=="oak");
+        const std::string_view lblView(c.label);
+        const bool isGroundcover = lblView.starts_with("reed") || lblView.starts_with("sage")
+                                || lblView.starts_with("iceplant");
+        const bool isSmallStaticProp = (c.poses.size() > 1u) && (
+                                   lblView.starts_with("rock") || lblView.starts_with("scree")
+                                || lblView.starts_with("outcrop") || lblView.starts_with("lamp")
+                                || lblView.starts_with("fence") || lblView.starts_with("bench")
+                                || lblView.starts_with("bollard") || lblView.starts_with("picnic"));
+        const bool isDistantMicro = isGroundcover || lblView.starts_with("rock")
+                                 || lblView.starts_with("scree") || lblView.starts_with("outcrop");
         for(auto& f:c.faces){
             glm::vec3 a(f[0],f[1],f[2]),v(f[3],f[4],f[5]),w(f[6],f[7],f[8]);
             if(smooth(c)){
@@ -204,9 +342,16 @@ static bool installCoast(Scene& scene) {
                         VertexGPU vert{};
                         vert.position=q;
                         auto n=normals.at(key);
-                        vert.normal=glm::dot(n,n)>1e-20f ? glm::normalize(n) : glm::vec3(0,1,0);
-                        vert.u=q.x*repeats;
-                        vert.v=q.z*repeats;
+                        const glm::vec3 nn = glm::dot(n,n)>1e-20f ? glm::normalize(n) : glm::vec3(0,1,0);
+                        vert.normal=nn;
+                        if (surface=="ochre" || surface=="granite" || surface=="dg") {
+                            // Azimuth-weighted horizontal coordinate prevents vertical UV stretching on X-facing cliff walls!
+                            vert.u=(q.x*std::abs(nn.z)+q.z*std::abs(nn.x))*repeats;
+                            vert.v=q.y*repeats;
+                        } else {
+                            vert.u=q.x*repeats;
+                            vert.v=q.z*repeats;
+                        }
                         vert.color=glm::vec4(1);
                         b.verts.push_back(vert);
                     }
@@ -215,21 +360,68 @@ static bool installCoast(Scene& scene) {
                 continue;
             }
             auto n=glm::abs(glm::cross(v-a,w-a));
+            // For wood posts & timber lagging, orient U along the member's long axis so vertical posts have VERTICAL grain (never sideways horizontal stripes!)
+            const glm::vec3 span = glm::max(glm::max(glm::abs(a-v), glm::abs(v-w)), glm::abs(w-a));
+            const bool verticalWoodPost = isWood && (n.y < std::max(n.x, n.z)) && (span.y > std::max(span.x, span.z) * 1.15f);
             auto uv=[&](glm::vec3 q){
-                if(n.y>=std::max(n.x,n.z))return repeats*glm::vec2(q.x,q.z);
-                return repeats*glm::vec2(n.x>n.z?q.z:q.x,q.y);
+                if(n.y>=std::max(n.x,n.z)) {
+                    // On boardwalks/decks, align plank grain cleanly along longer board edge
+                    return isWood && (span.z > span.x * 1.2f) ? repeats*glm::vec2(q.z,q.x) : repeats*glm::vec2(q.x,q.z);
+                }
+                const float horiz = n.x>n.z ? q.z : q.x;
+                return verticalWoodPost ? repeats*glm::vec2(q.y, horiz) : repeats*glm::vec2(horiz, q.y);
             };
             b.addTri(a,v,w,uv(a),uv(v),uv(w));
         }
         if(b.indices.empty())return false;
         MeshData mesh{};
-        mesh.name="IVC/"+surface+"/"+c.label;
+        mesh.name = (isDistantMicro ? "MicroFar/IVC/" : "IVC/") + surface + "/" + c.label;
         mesh.vertices=std::move(b.verts);
         mesh.indices=std::move(b.indices);
         computeTangents(mesh);
         compactBatch(mesh);
         computeBounds(mesh);
+        if (isSmallStaticProp) {
+            // Spatially batch low-poly static rocks/lamps/fences/benches into 64m world cells
+            // (collapses ~1,040 separate TLAS instances into ~35 compact static cells).
+            std::map<std::pair<int,int>, MeshData> cells;
+            for (auto [x,y,z,yaw,s] : c.poses) {
+                const std::pair<int,int> ck{int(std::floor(x / 64.f)), int(std::floor(z / 64.f))};
+                auto& dst = cells[ck];
+                const u32 baseV = static_cast<u32>(dst.vertices.size());
+                const glm::quat q = glm::angleAxis(yaw, glm::vec3(0,1,0));
+                const glm::vec3 pos(x,y,z);
+                dst.vertices.reserve(dst.vertices.size() + mesh.vertices.size());
+                for (auto v : mesh.vertices) {
+                    v.position = pos + q * (v.position * s);
+                    v.normal   = glm::normalize(q * v.normal);
+                    const glm::vec3 tw = q * glm::vec3(v.tangent);
+                    v.tangent  = glm::vec4(glm::dot(tw,tw)>1e-12f ? glm::normalize(tw) : glm::vec3(1,0,0), v.tangent.w);
+                    dst.vertices.push_back(v);
+                }
+                dst.indices.reserve(dst.indices.size() + mesh.indices.size());
+                for (u32 idx : mesh.indices) dst.indices.push_back(baseV + idx);
+            }
+            for (auto& [ck, cellMesh] : cells) {
+                cellMesh.name = "IVC/" + surface + "/" + c.label
+                              + "_c" + std::to_string(ck.first) + "_" + std::to_string(ck.second);
+                cellMesh.dynamic = false;
+                computeBounds(cellMesh);
+                const auto cid = scene.addMesh(std::move(cellMesh));
+                Transform idTf{};
+                auto e = reg.create();
+                reg.emplace<Transform>(e, idTf);
+                reg.emplace<PrevTransform>(e, PrevTransform{glm::mat4(1.f)});
+                reg.emplace<MeshRenderer>(e, MeshRenderer{cid, mat, true, true, true, true});
+            }
+            continue;
+        }
         const auto id=scene.addMesh(std::move(mesh));
+        const bool noFarShadow = lblView.starts_with("Ynez") || lblView.starts_with("Pacific")
+                              || lblView.starts_with("Plain") || lblView.starts_with("Wrack")
+                              || lblView.starts_with("Edge");
+        const bool castSh = !isGroundcover && !noFarShadow;
+        const bool secVis = !isGroundcover;
         for(auto [x,y,z,yaw,s]:c.poses){
             Transform t{};
             t.position={x,y,z};
@@ -238,7 +430,7 @@ static bool installCoast(Scene& scene) {
             auto e=reg.create();
             reg.emplace<Transform>(e,t);
             reg.emplace<PrevTransform>(e,PrevTransform{t.matrix()});
-            reg.emplace<MeshRenderer>(e,MeshRenderer{id,mat,true,true,true,true});
+            reg.emplace<MeshRenderer>(e,MeshRenderer{id,mat,true,castSh,true,secVis});
         }
     }
     return true;

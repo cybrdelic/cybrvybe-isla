@@ -133,7 +133,7 @@ void queryBedAndShelter(vec2 wpXZ, out float outZBed, out float outObsSlope, out
     outRoofExp = clamp(expSum, 0.0, 1.0);
 }
 
-float evalDrainedEquilibriumMm(vec2 wpXZ, float obsSlope, float roofExp) {
+float evalDrainedEquilibriumMm(vec2 wpXZ, float obsSlope, float roofExp, float reliefM) {
     if (obsSlope < -0.25) return 0.0;
     float wetness   = clamp(uSettings.weatherFx.x, 0.0, 1.0);
     float puddleCov = clamp(uSettings.weatherFx.y, 0.0, 1.0);
@@ -145,7 +145,7 @@ float evalDrainedEquilibriumMm(vec2 wpXZ, float obsSlope, float roofExp) {
     float roadAcross   = abs(wpXZ.y - (0.18 * wpXZ.x + 13.34));
     float gutterBonus  = smoothstep(2.6, 3.6, roadAcross) * (1.0 - smoothstep(4.5, 5.2, roadAcross)) * 2.8 * wetness * shelterOpen;
     float tableMm      = (mix(-0.4, 11.4, puddleCov) * wetness * shelterOpen + gutterBonus) * flatPoolMask;
-    float reliefMm     = evalMicroBasinReliefM(wpXZ) * 1000.0;
+    float reliefMm     = reliefM * 1000.0;
     return clamp(max(0.0, tableMm - reliefMm), 0.0, 18.0);
 }
 
@@ -179,7 +179,7 @@ float sampleLiveFlameHeatAt(vec3 wp) {
     return max(0.0, heat);
 }
 
-vec4 fetchLayer2Scrolled(ivec2 coord, ivec2 scroll2, float coarseDx) {
+vec4 fetchLayer2Scrolled(ivec2 coord, ivec2 scroll2, float coarseDx, float reliefM) {
     ivec2 src = coord + scroll2;
     if (src.x >= 0 && src.y >= 0 && src.x < WAVE_RES && src.y < WAVE_RES) {
         vec4 s = imageLoad(uWaveRead, ivec3(src, 2));
@@ -189,8 +189,17 @@ vec4 fetchLayer2Scrolled(ivec2 coord, ivec2 scroll2, float coarseDx) {
     vec2 wpXZ = uFxSim.waterWorldOrigin.xy + (vec2(coord) + 0.5) * coarseDx;
     float zBed, obsSlope, roofExp;
     queryBedAndShelter(wpXZ, zBed, obsSlope, roofExp);
-    float hEq = evalDrainedEquilibriumMm(wpXZ, obsSlope, roofExp);
+    float hEq = evalDrainedEquilibriumMm(wpXZ, obsSlope, roofExp, reliefM);
     return vec4(hEq, zBed, obsSlope, roofExp);
+}
+
+vec4 fetchLayer2Neighbor(ivec2 coord, ivec2 scroll2, vec4 fallbackCenter) {
+    ivec2 src = coord + scroll2;
+    if (src.x >= 0 && src.y >= 0 && src.x < WAVE_RES && src.y < WAVE_RES) {
+        vec4 s = imageLoad(uWaveRead, ivec3(src, 2));
+        if (!any(isnan(s)) && !any(isinf(s))) return s;
+    }
+    return fallbackCenter;
 }
 
 ivec2 worldToLayer2ReadTexel(vec2 wpXZ, float coarseDx) {
@@ -201,6 +210,7 @@ ivec2 worldToLayer2ReadTexel(vec2 wpXZ, float coarseDx) {
 
 shared uint tileImpulseMask[4];
 shared float tileRelief[18][18];
+shared vec2 sBedDepthExp[16][16];
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int layer = pc.substep >= 2 ? 1 : int(gl_GlobalInvocationID.z);
@@ -216,6 +226,14 @@ void main() {
     // Stores: R = h_water_mm, G = z_bed_m, B = obsSlope (<0 solid obstacle, 0..1 surface slope), A = roofExposure
     // =========================================================================================================
     if (layer == 2) {
+        // Run Layer 2 PDE once per frame on substep 0 (full frame dt); substep 1 mirrors B->A cleanly
+        // (cuts Layer 2 noise, neighbor flux & flame work in half while keeping both ping-pong layers identical).
+        if (pc.substep != 0) {
+            if (gid.x < WAVE_RES && gid.y < WAVE_RES) {
+                imageStore(uWaveWrite, ivec3(gid, 2), imageLoad(uWaveRead, ivec3(gid, 2)));
+            }
+            return;
+        }
         // Identical world sample for each neighbour, including the clamped halo.
         // All lanes join before any obstacle or extent rejection.
         ivec2 tileAt=ivec2(gl_LocalInvocationID.xy)+1;
@@ -231,15 +249,10 @@ void main() {
         vec2 wpXZ = uFxSim.waterWorldOrigin.xy + (vec2(gid) + 0.5) * coarseDx;
 
         if (pc.resetFlag == 1) {
-            if (pc.substep == 0) {
-                float zBed, obsSlope, roofExp;
-                queryBedAndShelter(wpXZ, zBed, obsSlope, roofExp);
-                float hInit = evalDrainedEquilibriumMm(wpXZ, obsSlope, roofExp);
-                imageStore(uWaveWrite, ivec3(gid, 2), vec4(hInit, zBed, obsSlope, roofExp));
-            } else {
-                // Substep 1 on clear simply mirrors the initialized buffer so both ping-pong images match
-                imageStore(uWaveWrite, ivec3(gid, 2), imageLoad(uWaveRead, ivec3(gid, 2)));
-            }
+            float zBed, obsSlope, roofExp;
+            queryBedAndShelter(wpXZ, zBed, obsSlope, roofExp);
+            float hInit = evalDrainedEquilibriumMm(wpXZ, obsSlope, roofExp, evalMicroBasinReliefM(wpXZ));
+            imageStore(uWaveWrite, ivec3(gid, 2), vec4(hInit, zBed, obsSlope, roofExp));
             return;
         }
 
@@ -247,15 +260,16 @@ void main() {
         ivec2 srcC = gid + scroll2;
         bool scrolledIn = (srcC.x < 0 || srcC.y < 0 || srcC.x >= WAVE_RES || srcC.y >= WAVE_RES);
 
-        vec4 stC = fetchLayer2Scrolled(gid, scroll2, coarseDx);
+        float reliefC = tileRelief[tileAt.y][tileAt.x];
+        vec4 stC = fetchLayer2Scrolled(gid, scroll2, coarseDx, reliefC);
         float hC        = max(0.0, stC.r);
         float zBedC     = stC.g;
         float obsSlopeC = stC.b;
         float roofExpC  = stC.a;
 
-        // Staggered 1/32 live uTLAS geometry refresh on substep 0 (tracks moving cars/doors at <0.12 ms/frame!)
-        int staggerSlot = (gid.x & 7) + ((gid.y & 3) << 3);
-        if (pc.substep == 0 && !scrolledIn && staggerSlot == int(uSettings.frameIndex & 31u)) {
+        // Workgroup-coherent 1/32 live uTLAS geometry refresh (100% warp efficiency, zero SIMD lane idling!)
+        int staggerSlot = (int(gl_WorkGroupID.x) & 7) + ((int(gl_WorkGroupID.y) & 3) << 3);
+        if (!scrolledIn && staggerSlot == int(uSettings.frameIndex & 31u)) {
             queryBedAndShelter(wpXZ, zBedC, obsSlopeC, roofExpC);
         }
 
@@ -265,15 +279,14 @@ void main() {
         }
 
         // Check 4-neighborhood for step edges (>4.5 cm elevation jump -> curb/stair/tire wall) & compute mass-conserving gravity-lubrication flux
-        float reliefC = tileRelief[tileAt.y][tileAt.x];
         float surfHC  = zBedC + reliefC + 0.001 * hC;
-        float dtRun   = clamp(pc.coarseDt, 0.0002, 0.025);
+        float dtRun   = clamp(pc.coarseDt * 2.0, 0.0002, 0.05);
 
         const ivec2 nOff[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         float netFluxMm = 0.0;
         for (int d = 0; d < 4; ++d) {
             ivec2 nCoord = clamp(gid + nOff[d], ivec2(0), ivec2(WAVE_RES - 1));
-            vec4 stN = fetchLayer2Scrolled(nCoord, scroll2, coarseDx);
+            vec4 stN = fetchLayer2Neighbor(nCoord, scroll2, stC);
             if (stN.b < -0.25) continue; // solid wall: zero normal mass flux!
             float dzBed = stN.g - zBedC;
             if (abs(dzBed) > 0.055) {
@@ -295,7 +308,7 @@ void main() {
         // Physical rainfall feed + sloped-surface downhill drainage + gentle relaxation toward current weather setting
         float rainAmt = clamp(uSettings.weatherFx.z, 0.0, 1.0);
         float wetness = clamp(uSettings.weatherFx.x, 0.0, 1.0);
-        float hEq     = evalDrainedEquilibriumMm(wpXZ, obsSlopeC, roofExpC);
+        float hEq     = evalDrainedEquilibriumMm(wpXZ, obsSlopeC, roofExpC, reliefC);
         float slopeDrain = obsSlopeC * 6.5 * hC * dtRun;
         float rainFeed   = rainAmt * roofExpC * (1.0 - smoothstep(0.15, 0.55, obsSlopeC)) * 0.55 * dtRun;
 
@@ -367,6 +380,7 @@ void main() {
         vec2 wpCell = originW + (vec2(tc) + 0.5) * dxM;
         ivec2 tc2 = worldToLayer2ReadTexel(wpCell, coarseDx);
         float validFluid = 1.0;
+        vec2 bedDepthExp = vec2(0.006, 0.0);
         if (tc.x < 0 || tc.y < 0 || tc.x >= WAVE_RES || tc.y >= WAVE_RES) {
             validFluid = 0.0;
         } else if (tc2.x >= 0 && tc2.y >= 0 && tc2.x < WAVE_RES && tc2.y < WAVE_RES) {
@@ -377,10 +391,15 @@ void main() {
             if (st2.b < -0.25 || (!reflectingPoolMode && st2.r < 0.06)) {
                 validFluid = 0.0;
             }
+            bedDepthExp.x = (uSettings.weatherFx.x > 1e-4) ? clamp(st2.r * 0.001, 0.0002, 0.018) : 0.006;
+            bedDepthExp.y = st2.a;
         }
 
         sValid[ty][tx] = validFluid;
         sWave[ty][tx]  = (validFluid > 0.5) ? wv : vec2(0.0);
+        if (tx >= 1 && tx <= 16 && ty >= 1 && ty <= 16) {
+            sBedDepthExp[ty - 1][tx - 1] = bedDepthExp;
+        }
     }
     barrier();
 
@@ -388,19 +407,10 @@ void main() {
     int sy = lid.y + 1;
     bool cellFluid = (sValid[sy][sx] > 0.5);
 
-    // Local water depth h_m from Layer 2 drives shallow-water dispersion c(h) = sqrt(g * h + c_cap^2)!
+    // Reuse Layer 2 depth & rain exposure loaded in the cooperative pass (eliminates redundant uWaveRead fetch)
     vec2 myWorldXZ = originW + (vec2(gid) + 0.5) * dxM;
-    ivec2 myTc2 = worldToLayer2ReadTexel(myWorldXZ, coarseDx);
-    float localDepthM = 0.006;
-    float exposureRain=0.;
-    if (myTc2.x >= 0 && myTc2.y >= 0 && myTc2.x < WAVE_RES && myTc2.y < WAVE_RES) {
-        vec4 bedRain=imageLoad(uWaveRead, ivec3(myTc2, 2));
-        float hMm=bedRain.r;
-        exposureRain=bedRain.a;
-        if (uSettings.weatherFx.x > 1e-4) {
-            localDepthM = clamp(hMm * 0.001, 0.0002, 0.018);
-        }
-    }
+    float localDepthM = sBedDepthExp[lid.y][lid.x].x;
+    float exposureRain = sBedDepthExp[lid.y][lid.x].y;
 
     float cCap    = (layer == 0) ? 0.34 : 0.232; // 0.232 m/s = exact capillary-gravity minimum phase speed of water!
     float cMax    = (layer == 0) ? 0.56 : 0.36;

@@ -1,6 +1,6 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include <chrono>
-#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -9,8 +9,8 @@
 // Runs only inside an explicitly instrumented private session.
 namespace aether::street_perf {
 using Clock=std::chrono::steady_clock;
-inline const bool enabled=std::getenv("CYBRVYBE_AGENT_SESSION") && std::getenv("CYBRVYBE_PROFILE");
-inline const bool baseline=enabled && std::getenv("CYBRVYBE_BASELINE");
+inline const bool enabled=engineConfig().session.profile;
+inline const bool baseline=engineConfig().session.baseline;
 inline Clock::time_point last{},previous{};
 inline std::string row;
 inline double elapsed(Clock::time_point a,Clock::time_point b){

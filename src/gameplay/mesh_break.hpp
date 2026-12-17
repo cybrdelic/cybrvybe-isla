@@ -2,6 +2,7 @@
 #include "scene/mesh.hpp"
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 namespace aether::mesh_break {
 constexpr unsigned triangleBudget=640;
@@ -54,32 +55,72 @@ inline void bisect(const Soup& src,glm::vec3 center,glm::vec3 normal,Soup& neg,S
     const auto u=glm::normalize(glm::cross(normal,std::abs(normal.y)<.8f?glm::vec3(0,1,0):glm::vec3(1,0,0)));
     const auto v=glm::cross(normal,u);
     auto match=[](glm::vec3 a,glm::vec3 b){return glm::distance(a,b)<.00003f;};
-    while(!cuts.empty()){
-        std::vector<glm::vec3> ring{cuts.back().a,cuts.back().b};
-        cuts.pop_back();
-        while(!match(ring.front(),ring.back())){
-            auto it=std::find_if(cuts.begin(),cuts.end(),[&](auto e){return match(e.a,ring.back()) || match(e.b,ring.back());});
-            if(it==cuts.end()) break;
-            ring.push_back(match(it->a,ring.back())?it->b:it->a);
-            *it=cuts.back(); cuts.pop_back();
+    // O(E) spatial hash for contour loop closing (preserves exact 3e-5 m Euclidean tolerance via 27-cell lookup)
+    constexpr float kCellInv = 1.0f / 0.00003f;
+    auto cellKey = [](int ix, int iy, int iz) -> u64 {
+        return (static_cast<u64>(static_cast<u32>(ix)) * 73856093ull) ^
+               (static_cast<u64>(static_cast<u32>(iy)) * 19349663ull) ^
+               (static_cast<u64>(static_cast<u32>(iz)) * 83492791ull);
+    };
+    auto toCell = [&](glm::vec3 p) -> glm::ivec3 {
+        return glm::ivec3(static_cast<int>(std::floor(p.x * kCellInv)),
+                          static_cast<int>(std::floor(p.y * kCellInv)),
+                          static_cast<int>(std::floor(p.z * kCellInv)));
+    };
+    std::vector<u8> used(cuts.size(), 0u);
+    std::unordered_map<u64, std::vector<size_t>> grid;
+    grid.reserve(cuts.size() * 2u + 8u);
+    for (size_t i = 0; i < cuts.size(); ++i) {
+        const auto ca = toCell(cuts[i].a);
+        const auto cb = toCell(cuts[i].b);
+        grid[cellKey(ca.x, ca.y, ca.z)].push_back(i);
+        const u64 kb = cellKey(cb.x, cb.y, cb.z);
+        if (kb != cellKey(ca.x, ca.y, ca.z)) grid[kb].push_back(i);
+    }
+    for (size_t startIdx = cuts.size(); startIdx-- > 0;) {
+        if (used[startIdx]) continue;
+        used[startIdx] = 1u;
+        std::vector<glm::vec3> ring{cuts[startIdx].a, cuts[startIdx].b};
+        while (!match(ring.front(), ring.back())) {
+            const glm::vec3 tip = ring.back();
+            const auto ct = toCell(tip);
+            size_t found = cuts.size();
+            for (int dx = -1; dx <= 1 && found == cuts.size(); ++dx) {
+                for (int dy = -1; dy <= 1 && found == cuts.size(); ++dy) {
+                    for (int dz = -1; dz <= 1 && found == cuts.size(); ++dz) {
+                        auto it = grid.find(cellKey(ct.x + dx, ct.y + dy, ct.z + dz));
+                        if (it == grid.end()) continue;
+                        for (size_t idx : it->second) {
+                            if (used[idx]) continue;
+                            if (match(cuts[idx].a, tip) || match(cuts[idx].b, tip)) {
+                                found = idx;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (found == cuts.size()) break;
+            used[found] = 1u;
+            ring.push_back(match(cuts[found].a, tip) ? cuts[found].b : cuts[found].a);
         }
-        if(ring.size()<4 || !match(ring.front(),ring.back())) continue;
+        if (ring.size() < 4 || !match(ring.front(), ring.back())) continue;
         ring.pop_back();
         glm::vec3 pivot(0);
-        for(auto p:ring) pivot+=p;
-        pivot/=float(ring.size());
-        auto cap=[&](glm::vec3 p,float sign){
+        for (auto p : ring) pivot += p;
+        pivot /= float(ring.size());
+        auto cap = [&](glm::vec3 p, float sign) {
             VertexGPU a;
-            a.position=p; a.normal=sign*normal; a.tangent=glm::vec4(u,sign);
-            a.u=glm::dot(p-center,u); a.v=glm::dot(p-center,v);
-            a.color=glm::vec4(.74f,.71f,.66f,1);
+            a.position = p; a.normal = sign * normal; a.tangent = glm::vec4(u, sign);
+            a.u = glm::dot(p - center, u); a.v = glm::dot(p - center, v);
+            a.color = glm::vec4(.74f, .71f, .66f, 1);
             return a;
         };
-        for(size_t k=0;k<ring.size();++k){
-            auto a=ring[k], b=ring[(k+1)%ring.size()];
-            if(glm::dot(glm::cross(a-pivot,b-pivot),normal)<0) std::swap(a,b);
-            triangle(neg,cap(pivot,1),cap(a,1),cap(b,1));
-            triangle(pos,cap(pivot,-1),cap(b,-1),cap(a,-1));
+        for (size_t k = 0; k < ring.size(); ++k) {
+            auto a = ring[k], b = ring[(k + 1) % ring.size()];
+            if (glm::dot(glm::cross(a - pivot, b - pivot), normal) < 0) std::swap(a, b);
+            triangle(neg, cap(pivot, 1), cap(a, 1), cap(b, 1));
+            triangle(pos, cap(pivot, -1), cap(b, -1), cap(a, -1));
         }
     }
 }

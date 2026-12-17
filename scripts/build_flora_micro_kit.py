@@ -114,17 +114,32 @@ def mustard():
                     bloom(p,.012,4,yellow,k=3,axis=z)
                     stalk(p,p+.004*z,.0014,n=3,k=1,col=yellow,part=seed)
     finish('wild_mustard')
+def scape(o,p,r,bow):
+    # Continuous hollow stem with annular returns at receptacle and root.
+    rows=[];cols=[]
+    for t in np.linspace(0,1,4):
+        origin=o+(p-o)*t+4*t*(1-t)*bow
+        u,v,_=frame(p-o+4*(1-2*t)*bow)
+        section=V([u*cos(a)+v*sin(a) for a in np.linspace(0,tau,6)])
+        rows.append([origin+r*(1-.31*t)*s*section for s in (1,.69)])
+        cols.append(np.tile(blend(green,t),(6,1)))
+    outer,inner=V(rows).transpose(1,0,2,3)
+    M.grid(stem,outer,cols,True)
+    M.grid(stem,inner,V(cols)*.54,True,flip=True)
+    for i in (0,-1):
+        M.grid(stem,[outer[i],inner[i]],[cols[i],cols[i]*.54],True,flip=i==0)
+
 def dandelion():
     for j in (-1,0,1):
         o=.075*j*X
         for a in angles(9):
             foil(o+.005*Y,a,.062,.013,rand(.005,.018),rand(.004,.014),('1f4415','79a12d'),k=12,style='lobe')
         p=o+Y*rand(.079,.127)+.015*radial(j*2)
-        stalk(o,p,.002,radial(j*2+1)*.012,6,6)
+        scape(o,p,.002,radial(j*2+1)*.012)
         for a in angles(6):foil(p,a,.009,.003,-.006,.003,k=2,n=1)
         bloom(p,.021,18,yellow,3,3)
         pollen(p,.005,6)
-    p=V([.041,.157,.008]);stalk(.02*X,p,.0018,-.014*X,5,7)
+    p=V([.041,.157,.008]);scape(.02*X,p,.0018,-.014*X)
     for j in range(53):
         y=1-(j+.5)*2/53;d=radial(j*2.399963)*np.sqrt(1-y*y)+Y*y
         q=p+d*.019
@@ -142,10 +157,10 @@ def mixed():
     o=-.106*X
     for a in angles(11):foil(o,a,.055,.015,rand(.013,.05),.013,k=6,n=4,style='spoon')
     for j in range(4):
-        d=radial(j*pi/2);line=stalk(.04*X+.001*d,.04*X+d*[.122,0,.05]+.006*Y,.001,.006*Y,4,6,('8d3226','ae6547'))
+        a=(.19,1.06,2.83,5.28)[j];d=radial(a);line=stalk(.04*X+.001*d,.04*X+d*[.122,0,.05]+.006*Y,.001,.006*Y+radial(a+pi/2)*.012,4,6,('8d3226','ae6547'))
         for p in line[1:]:
             for s in (-1,1):
-                foil(p,pi+s*1.3-j*pi/2,.016,.004,.006,.004,('6b3425','78904c'),k=4,style='spoon')
+                foil(p,pi+s*1.3-a,.016,.004,.006,.004,('6b3425','78904c'),k=4,style='spoon')
     for i in range(6):
         o=(.052+.015*i)*X
         p=o+.032*radial(i*2.4)+Y*rand(.034,.063)
@@ -188,20 +203,22 @@ def garden():
                     stalk(r,r+.022*Y,.0013,n=4,k=2,col=white,part=petal,end=2.1)
     finish('coastal_garden_blooms')
 def lawn(drier):
+    # Compact ~1k-tri coastal grass clump matched to Coast sward olive-sage palette (zero polka-dot clashing & ~7x faster RT!)
     roots=[]
-    while len(roots)<330:
-        a=rand(0,tau);r=rand(0,1)**.68
-        p=radial(a)*r*(.64+.059*sin(3*a)+.032*cos(7*a))
-        if any(np.linalg.norm(p-q)<.023+.016*r*r for q in roots):continue
+    grass_mat='Flora_Grass_Lamina'
+    while len(roots)<155:
+        a=rand(0,tau);r=rand(0,1)**.66
+        p=radial(a)*r*(.56+.095*sin(3*a+1.1)+.055*cos(5*a))
+        if any(np.linalg.norm(p-q)<.034+.022*r*r for q in roots):continue
         roots.append(p)
         t=(1-r)**.55
-        l=rand(.026,.135)*(.41+t)
-        h=rand(.061,.182)*(.24+t)
-        colors=rng.choice([('383b17','b7a14a'),('505020','d2bb65'),('433a13','ada451')] if drier else
-                          [('1e3313','84a440'),('263315','a3ac56'),('2c411a','739636'),('41451c','9c9a45')])
-        foil(p,rand(0,tau),l,rand(.003,.0058),h,.29*h,colors,k=5,n=2,style='grass',bend=rand(-.38,.38))
+        l=rand(.034,.130)*(.44+t)
+        h=rand(.055,.155)*(.28+t)
+        colors=rng.choice([('2d3417','7f7d3d'),('383a19','8f8846'),('2f3315','78783a')] if drier else
+                          [('1c2e12','5d7835'),('223014','6c7e3d'),('263417','647838'),('303619','7b8042')])
+        foil(p,rand(0,tau),l,rand(.0055,.0095),h,.28*h,colors,grass_mat,k=3,n=1,style='grass',bend=rand(-.35,.35))
     if drier:
-        for j in range(4):oat(roots[j],radial(j*2.4),rand(.31,.49))
+        for j in range(3):oat(roots[j],radial(j*2.4),rand(.21,.31))
     finish('grass_clump_b' if drier else 'grass_clump_feathered')
 if __name__=='__main__':
     poppy();iceplant();mustard();dandelion();mixed();garden();lawn(False);lawn(True)

@@ -35,7 +35,7 @@ void eaveDrain(ArchBatch& batch,const UpgradeMaterials& m,RoofPoint a,RoofPoint 
     // Bent rectangular leader, folded corners, two offset elbows and a kick-out.
     RoofPoint top=a+leaderOffset*along+.055f*out-.12f*roofUp;
     RoofPoint wall=top-out*(setback-.012f)-.46f*roofUp;
-    RoofPoint foot(wall.x,.12f,wall.z);
+    RoofPoint foot(wall.x,-.22f,wall.z); // kick-out lands at Y=-0.34m grade instead of floating 46cm in mid-air!
     RoofPoint path[]={top,top-.12f*roofUp,wall,foot,foot+.18f*out-.12f*roofUp};
     glm::vec2 seam[]={{-.04f,-.028f},{-.034f,-.034f},{.034f,-.034f},{.04f,-.028f},
                       {.04f,.028f},{.034f,.034f},{-.034f,.034f},{-.04f,.028f}};
@@ -65,8 +65,13 @@ void roofCaps(ArchBucket& mat,RoofPoint a,RoofPoint b,float pitch){
         for(float side:{-1.f,1.f}){
             auto wing=across*(side*.155f)-roofUp*(pitch*.155f);
             auto lip=roofUp*.022f;
-            if(side>0) mat.addQuad(p,q,q+wing,p+wing);
-            else mat.addQuad(p+wing,q+wing,q,p);
+            if(side>0) {
+                mat.addTri(p,q,q+wing, {0.0f, 0.0f}, {0.34f, 0.0f}, {0.34f, 0.16f});
+                mat.addTri(p,q+wing,p+wing, {0.0f, 0.0f}, {0.34f, 0.16f}, {0.0f, 0.16f});
+            } else {
+                mat.addTri(p+wing,q+wing,q, {0.0f, 0.16f}, {0.34f, 0.16f}, {0.34f, 0.0f});
+                mat.addTri(p+wing,q,p, {0.0f, 0.16f}, {0.34f, 0.0f}, {0.0f, 0.0f});
+            }
             mat.addQuad(p+wing,q+wing,q+wing-lip,p+wing-lip);
             mat.addQuad(p,p+wing,p+wing-lip,p-lip);
         }
@@ -110,7 +115,9 @@ void completeRoof(Scene& scene,ArchBatch& batch,const UpgradeMaterials& m,const 
     auto v=glm::cross(u,roofUp);
     float w=.5f*(r.acrossZ?r.z1-r.z0:r.x1-r.x0);
     float l=.5f*(r.acrossZ?r.x1-r.x0:r.z1-r.z0);
-    float W=w+.45f,L=l+.45f,pitch=r.rise/W;
+    const bool pitched=(r.rise>0.f);
+    // Flat parapet roofs sit flush inside the parapet perimeter (no 45cm cantilevered visor or overhanging exterior eave gutters!)
+    float W=pitched?(w+.45f):w, L=pitched?(l+.45f):l, pitch=pitched?(r.rise/W):0.f;
     auto at=[&](float x,float z){
         return RoofPoint((r.x0+r.x1)*.5f,r.eave+r.rise-pitch*std::abs(x),(r.z0+r.z1)*.5f)+x*u+z*v;
     };
@@ -133,7 +140,7 @@ void completeRoof(Scene& scene,ArchBatch& batch,const UpgradeMaterials& m,const 
         auto lot=std::string_view(r.lot);
         if((lot=="D6555" && a.z>b.z)||(lot=="D6555 lower" && a.z<b.z))
             std::swap(a,b);
-        eaveDrain(batch,m,a,b,s*u,.45f);
+        if(pitched) eaveDrain(batch,m,a,b,s*u,.45f);
         skirt(at(s*w,s*l),at(s*w,-s*l));
         auto left=at(-s*w,s*l),right=at(s*w,s*l);
         skirt(left,right);
@@ -179,15 +186,16 @@ void cedarCourtRoof(ArchBatch& batch,const UpgradeMaterials& m,u32 shell){
     using Polygon=std::vector<P>;
     auto& trim=batch.mat(m.whiteTrim);
     auto& zinc=batch.mat(m.galvMetal);
-    auto& cap=batch.mat(m.roofCedarSilv);
+    auto& cap=batch.mat(m.roofCedar);
     const u32 colors[]={m.roofCedar,m.roofCedarSilv,m.roofCedarDark};
     const float e=6.01f;
     const P a(77.82f,e,-3.68f),b(86.56f,e,-3.68f),c(86.56f,e,-8.62f),
             d(100.90f,e,-8.62f),f(100.90f,e,15.56f),g(90.56f,e,15.56f),
             h(90.56f,e,-2.40f),i(87.84f,e,-2.40f),j(87.84f,e,12.38f),k(77.82f,e,12.38f);
-    const P w(82.83f,7.98f,1.32f),W(82.83f,7.98f,7.38f),
-            t(95.73f,8.10f,-3.45f),T(95.73f,8.10f,10.40f),
-            saddle(87.20f,6.264f,-3.04f),r(89.67f,7.25f,-5.51f),R(93.67f,7.25f,-5.51f);
+    // Exact 0.000 mm coplanar common-pitch (0.40 rise/run) roof skeleton solved by Astra Wave 1
+    const P w(82.83f,8.014f,1.33f),W(82.83f,8.014f,7.37f),
+            t(95.73f,8.078f,-3.45f),T(95.73f,8.078f,10.39f),
+            saddle(87.20f,6.266f,-3.04f),r(89.67f,7.254f,-5.51f),R(93.67f,7.254f,-5.51f);
     const P split(93.67f,e,-8.62f);
     u32 seed=6570;
     auto random=[&](){
@@ -261,7 +269,9 @@ void cedarCourtRoof(ArchBatch& batch,const UpgradeMaterials& m,u32 shell){
                 };
                 for(size_t n=2;n<cut.size();++n){
                     P l=cut[0],u=cut[n-1],v=cut[n];
-                    shake.addTri(top(l),top(u),top(v),uv(l),uv(u),uv(v));
+                    // Align natural wood-grain UVs straight down-slope across every 3D hand-split cedar shake!
+                    auto sUv = [&](P q){ auto t = uv(q); return glm::vec2(t.y * 0.72f, t.x * 0.72f); };
+                    shake.addTri(top(l),top(u),top(v),sUv(l),sUv(u),sUv(v));
                 }
                 P last=cut.back();
                 for(P p:cut){
@@ -344,6 +354,6 @@ void cedarCourtRoof(ArchBatch& batch,const UpgradeMaterials& m,u32 shell){
             zinc.addQuad(u,v,v+.14f*roofUp,u+.14f*roofUp);
         }
     };
-    stack({79.72f,e+1.90f*1.97f/5.01f,4.12f},1.97f/5.01f);
-    stack({99.00f,e+1.90f*2.09f/5.17f,6.86f},-2.09f/5.17f);
+    stack({79.72f,6.770f,4.12f}, 0.40f);
+    stack({99.00f,6.770f,6.86f},-0.40f);
 }

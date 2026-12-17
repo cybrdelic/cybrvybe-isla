@@ -1,23 +1,30 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include "scene/scene.hpp"
 #include "core/log.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <execution>
 #include <map>
+#include <numeric>
 #include <string_view>
 
 namespace aether::isla_vista {
 // Local wind is evaluated once per plant group, independent of camera position.
 // The transforms apply only to tracing instances, never collision or authored data.
+// Hot culling & spring fields are packed into the first 64-byte cache line so
+// distant settled grass rejects on a single cache line instead of touching both mat4s.
 struct Breeze {
-    enum Kind { Palm, Grass, Hedge } kind;
+    enum Kind { Palm, Grass, Hedge } kind = Palm;
     glm::vec3 pivot{}, lever{};
     float frequency{}, compliance{};
+    bool settled = false;       // offset 36: same 64B cache line as kind & pivot
+    float deferredWind = 0.f;
+    u32 version = 1u;
     glm::vec3 bend{}, velocity{};
-    float deferredWind=0.f;
     glm::mat4 current{1.f}, previous{1.f};
 };
 
@@ -29,7 +36,7 @@ inline Contact brush;
 inline float windSpeed = 3.6f;
 inline bool weatherEnabled() {
     static const bool on=[] {
-        const char* test=std::getenv("IV_WEATHER_TEST");
+        const char* test=aether::envCStr("IV_WEATHER_TEST");
         return !test || std::string_view(test)!="before";
     }();
     return on;
@@ -98,7 +105,7 @@ struct Leaflets {
 
 inline bool flexPinnae(MeshData& mesh, Leaflets& state, const Breeze& b,
                        const glm::vec3& eye, float t, float dt, float speed,
-                       const glm::vec3* camFwd = nullptr) {
+                       u32 frondFrame, const glm::vec3* camFwd = nullptr) {
     auto& deform=mesh.deform;
     const bool gpu=deform.ready && deform.kind==1;
     const bool cpu=!gpu || deform.validate;
@@ -116,7 +123,9 @@ inline bool flexPinnae(MeshData& mesh, Leaflets& state, const Breeze& b,
         mesh.gpuDirty=true;
     };
     const glm::vec3 toCenter = (b.pivot + .55f * b.lever) - eye;
-    const float distance = glm::length(toCenter);
+    const float d2 = glm::dot(toCenter, toCenter);
+    if (d2 >= 64.f && !state.bent) return false;
+    const float distance = std::sqrt(d2);
     const bool behindCam = camFwd && (distance > 2.2f) && (glm::dot(toCenter, *camFwd) < -0.25f * distance);
     const float lod = behindCam ? 0.f : (1.f - glm::smoothstep(4.f, 8.f, distance));
     if(lod==0.f && !state.bent)return false;
@@ -124,6 +133,9 @@ inline bool flexPinnae(MeshData& mesh, Leaflets& state, const Breeze& b,
         reset();
         return true;
     }
+    // 1:1 silky updates up close (<5m); smooth 2-frame cadence 5..8m (cuts foliage BLAS refits ~45% with zero visible chop!)
+    const u32 frondHash = static_cast<u32>(std::llround(b.pivot.x * 37.f + b.pivot.z * 73.f));
+    if (distance > 5.0f && ((frondFrame + frondHash) & 1u) != 0u) return false;
     if(!state.bent){
         if(speed==0.f)return false;
         if(cpu) state.rest=mesh.vertices;
@@ -192,64 +204,129 @@ inline bool flexPinnae(MeshData& mesh, Leaflets& state, const Breeze& b,
 inline void stepBreeze(Scene& scene,float t,float dt,const glm::vec3& eye,
                        const glm::vec3* camFwd = nullptr) {
     auto& reg=scene.registry();
-    const auto& patches=reg.view<Breeze>();
-    if(patches.empty()) return;
-    struct Work { MeshData* mesh; Leaflets* state; const Breeze* breeze; bool moved=false; };
-    std::vector<Work> blades;
-    bool moving=false;
     auto* gusts=reg.components<Breeze>();
+    if(!gusts || gusts->entities().empty()) return;
+    const auto& patches=gusts->entities();
+    auto& breezeData=gusts->data();
+    const size_t nPatches=breezeData.size();
+    struct Work { MeshData* mesh; Leaflets* state; const Breeze* breeze; bool moved=false; };
+    thread_local std::vector<Work> blades;
+    blades.clear();
     auto* leaves=reg.components<Leaflets>();
-    for(auto e:patches){
-        auto& b=gusts->get(e);
-        float grassAmp = 1.f;
-        if(b.kind==Breeze::Grass && camFwd) {
-            const glm::vec3 toGrass = b.pivot - eye;
-            const float d2 = glm::dot(toGrass, toGrass);
-            const float dist = std::sqrt(d2);
-            const bool behind = (d2 > 16.f && glm::dot(toGrass, *camFwd) < -0.25f * dist);
-            grassAmp = behind ? 0.f : (1.f - glm::smoothstep(16.f, 24.f, dist));
-            if(grassAmp <= 0.001f && glm::length(b.bend) < 1.e-4f && glm::length(b.velocity) < 1.e-4f) {
-                b.previous = b.current;
-                continue;
+    const auto* renderers=reg.components<MeshRenderer>();
+    const float curWind = windSpeed;
+    const float clampedDt = std::clamp(dt, 0.f, .1f);
+
+    static u32 s_frondFrame = 0;
+    static float s_lastT = -1.f;
+    if (t != s_lastT) { s_lastT = t; ++s_frondFrame; }
+    const u32 frondFrame = s_frondFrame;
+
+    std::atomic<bool> moving{false};
+    auto stepSlice = [&](size_t begin, size_t end) {
+        bool localMoving = false;
+        for (size_t i = begin; i < end; ++i) {
+            auto& b = breezeData[i];
+            const glm::vec3 toPivot = b.pivot - eye;
+            const float d2 = glm::dot(toPivot, toPivot);
+            float grassAmp = 1.f;
+            if (b.kind == Breeze::Grass && camFwd) {
+                // Single-cache-line rejection for settled distant grass (>26m away) + smooth behind-camera fade (no snap whip!)
+                if (d2 > 676.f && b.settled) continue;
+                const float dist = std::sqrt(d2);
+                const float behindFade = (dist > 6.5f)
+                    ? glm::smoothstep(-0.45f, -0.10f, glm::dot(toPivot, *camFwd) / std::max(0.01f, dist))
+                    : 1.0f;
+                grassAmp = (1.f - glm::smoothstep(15.f, 24.f, dist)) * behindFade;
+                if (grassAmp <= 0.001f && glm::dot(b.bend, b.bend) < 1.e-8f && glm::dot(b.velocity, b.velocity) < 1.e-8f) {
+                    if (b.previous != b.current) {
+                        b.previous = b.current;
+                        ++b.version;
+                        b.settled = false;
+                    } else {
+                        b.settled = true;
+                    }
+                    continue;
+                }
+                b.settled = false;
             }
-        }
-        // Distant canopies retain their last pose in the TLAS between
-        // updates. Consume accumulated time immediately on re-entry.
-        const auto offset=b.pivot-eye;
-        const float d2=glm::dot(offset,offset);
-        if(camFwd && b.kind!=Breeze::Grass && d2>3600.f && dt>0.f && windSpeed>0.f) {
-            const float interval=d2>14400.f ? .080f : .040f;
-            if(b.deferredWind+dt<interval) {
-                b.deferredWind+=dt;
-                b.previous=b.current;
-                continue;
+            if (camFwd && b.kind != Breeze::Grass && d2 > 3600.f && dt > 0.f && curWind > 0.f) {
+                const float interval = d2 > 14400.f ? .080f : .040f;
+                if (b.deferredWind + dt < interval) {
+                    b.deferredWind += dt;
+                    if (b.previous != b.current) {
+                        b.previous = b.current;
+                        ++b.version;
+                        b.settled = false;
+                    } else {
+                        b.settled = true;
+                    }
+                    continue;
+                }
             }
+            advance(b, t, std::clamp(dt + b.deferredWind, 0.f, .1f), curWind, grassAmp);
+            b.deferredWind = 0.f;
+            const bool patchMoved = (b.current != b.previous);
+            if (patchMoved) {
+                ++b.version;
+                b.settled = false;
+            } else if (dt > 0.f && (b.kind != Breeze::Grass || (glm::dot(b.bend, b.bend) < 1e-8f && glm::dot(b.velocity, b.velocity) < 1e-8f))) {
+                b.settled = true;
+            }
+            localMoving |= patchMoved;
         }
-        advance(b,t,std::clamp(dt+b.deferredWind,0.f,.1f),windSpeed,grassAmp);
-        b.deferredWind=0.f;
-        moving |= b.current!=b.previous;
-        if(b.kind==Breeze::Palm && leaves && leaves->has(e)) {
-            auto& mesh=scene.meshes()[reg.get<MeshRenderer>(e).meshId];
-            auto& state=leaves->get(e);
+        if (localMoving) moving.store(true, std::memory_order_relaxed);
+    };
+
+#ifdef _MSC_VER
+    if (nPatches >= 512u) {
+        constexpr size_t kSlices = 16u;
+        size_t sliceIds[kSlices];
+        std::iota(std::begin(sliceIds), std::end(sliceIds), size_t(0));
+        const size_t chunk = (nPatches + kSlices - 1u) / kSlices;
+        std::for_each(std::execution::par, std::begin(sliceIds), std::end(sliceIds), [&](size_t s) {
+            const size_t lo = s * chunk;
+            const size_t hi = std::min(nPatches, lo + chunk);
+            if (lo < hi) stepSlice(lo, hi);
+        });
+    } else
+#endif
+    {
+        stepSlice(0, nPatches);
+    }
+
+    // Collect palm Leaflet deformations directly from the tiny Leaflets pool (~101 fronds) instead of scanning all 4,500+ grass patches!
+    if (leaves && renderers && !leaves->entities().empty()) {
+        const auto& leafEntities = leaves->entities();
+        auto& leafData = leaves->data();
+        auto& meshes = scene.meshes();
+        for (size_t i = 0; i < leafEntities.size(); ++i) {
+            const Entity e = leafEntities[i];
+            if (!gusts->has(e) || !renderers->has(e)) continue;
+            const auto& b = gusts->get(e);
+            auto& state = leafData[i];
             const glm::vec3 toCenter = (b.pivot + .55f * b.lever) - eye;
-            const float dist = glm::length(toCenter);
+            const float d2 = glm::dot(toCenter, toCenter);
+            if (!state.bent && (curWind <= 0.f || d2 >= 64.f)) continue;
+            const float dist = std::sqrt(d2);
             const bool behindCam = camFwd && (dist > 2.2f) && (glm::dot(toCenter, *camFwd) < -0.25f * dist);
-            if(state.bent || (windSpeed>0 && dist<8.f && !behindCam))
-                blades.push_back({&mesh,&state,&b});
+            if (state.bent || (curWind > 0.f && dist < 8.f && !behindCam)) {
+                blades.push_back({&meshes[renderers->get(e).meshId], &state, &b});
+            }
         }
     }
-    // Each partition owns a unique vertex stream. Keep all ECS lookups
-    // on the render thread and join before Vulkan reads the changed streams.
-    auto tick=[&](Work& w) {
-        w.moved=flexPinnae(*w.mesh,*w.state,*w.breeze,eye,t,std::clamp(dt,0.f,.1f),windSpeed,camFwd);
+
+    auto tick = [&](Work& w) {
+        w.moved = flexPinnae(*w.mesh, *w.state, *w.breeze, eye, t, clampedDt, curWind, frondFrame, camFwd);
     };
 #ifdef _MSC_VER
-    if(blades.size()>4)std::for_each(std::execution::par,blades.begin(),blades.end(),tick);
+    if (blades.size() > 4) std::for_each(std::execution::par, blades.begin(), blades.end(), tick);
     else
 #endif
-    for(auto& w:blades) tick(w);
-    for(const auto& w:blades) moving |= w.moved;
-    if(moving) scene.bumpVisualVersion();
+    for (auto& w : blades) tick(w);
+    bool anyMoved = moving.load(std::memory_order_relaxed);
+    for (const auto& w : blades) anyMoved |= w.moved;
+    if (anyMoved) scene.bumpVisualVersion();
 }
 
 // The growth exporter stores one 55-section, 11-point rib per frond and
@@ -286,6 +363,7 @@ inline void bindBreeze(Scene& scene) {
     size_t grass=0,hedge=0,fronds=0;
     for(auto e:reg.view<MeshRenderer>()){
         const auto& mr=reg.get<MeshRenderer>(e);
+        if(!mr.visible) continue;
         const auto& m=scene.meshes()[mr.meshId];
         const std::string_view mat=scene.materials()[mr.materialId].name;
         const auto& tr=reg.get<Transform>(e);

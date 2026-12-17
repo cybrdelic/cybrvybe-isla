@@ -6,11 +6,13 @@
 
 namespace aether {
 
-void RenderGraph::beginFrame(const VkContext& ctx, VkCommandBuffer cmd, u32 queryBase) {
+void RenderGraph::beginFrame(const VkContext& ctx, VkCommandBuffer cmd, u32 queryBase, bool perPassTimestamps) {
     m_passes.clear();
     m_queryBase = queryBase;
     m_queryCursor = 0;
-    vkCmdResetQueryPool(cmd, ctx.timestampPool(), m_queryBase, kQueriesPerSlot);
+    m_perPassTimestamps = perPassTimestamps;
+    const u32 resetCount = perPassTimestamps ? kQueriesPerSlot : 2u;
+    vkCmdResetQueryPool(cmd, ctx.timestampPool(), m_queryBase, resetCount);
 }
 
 void RenderGraph::addPass(const std::string& name,
@@ -20,16 +22,22 @@ void RenderGraph::addPass(const std::string& name,
     pass.name = name;
     pass.accesses = accesses;
     pass.fn = std::move(recordFn);
-    pass.startQuery = m_queryCursor++;
-    pass.endQuery = m_queryCursor++;
+    if (m_perPassTimestamps) {
+        pass.startQuery = m_queryCursor++;
+        pass.endQuery = m_queryCursor++;
+    } else {
+        pass.startQuery = 0u;
+        pass.endQuery = 1u;
+        m_queryCursor = 2u;
+    }
     m_passes.push_back(std::move(pass));
 }
 
 void RenderGraph::execute(const VkContext& ctx, VkCommandBuffer cmd) {
-    executeRange(ctx, cmd, 0u, m_passes.size());
+    executeRange(ctx, cmd, 0u, m_passes.size(), true);
 }
 
-void RenderGraph::executeRange(const VkContext& ctx, VkCommandBuffer cmd, std::size_t firstPass, std::size_t endPass) {
+void RenderGraph::executeRange(const VkContext& ctx, VkCommandBuffer cmd, std::size_t firstPass, std::size_t endPass, bool isFinalRange) {
     if (firstPass >= endPass || firstPass >= m_passes.size()) return;
     endPass = std::min(endPass, m_passes.size());
     struct ImageSyncState {
@@ -129,9 +137,10 @@ void RenderGraph::executeRange(const VkContext& ctx, VkCommandBuffer cmd, std::s
                     st.visibleReadStages = VK_PIPELINE_STAGE_2_NONE;
                     st.visibleReadAccess = VK_ACCESS_2_NONE;
                 } else {
-                    st.writeStages = VK_PIPELINE_STAGE_2_NONE;
+                    // Preserve cross-stage visibility after a first-use layout transition (e.g. COMPUTE -> RAY_TRACING).
+                    st.writeStages = layoutChange ? acc.stage : VK_PIPELINE_STAGE_2_NONE;
                     st.writeAccess = VK_ACCESS_2_NONE;
-                    st.dirtyWrite = false;
+                    st.dirtyWrite = layoutChange;
                     st.readStages = acc.stage;
                     st.visibleReadStages = acc.stage;
                     st.visibleReadAccess = acc.access;
@@ -176,6 +185,9 @@ void RenderGraph::executeRange(const VkContext& ctx, VkCommandBuffer cmd, std::s
                     st.visibleReadStages = VK_PIPELINE_STAGE_2_NONE;
                     st.visibleReadAccess = VK_ACCESS_2_NONE;
                 } else {
+                    // A layout-transition barrier makes prior writes visible only to acc.stage; keep dirtyWrite=true
+                    // so subsequent readers in a DIFFERENT stage (RAY_TRACING / ALL_COMMANDS) emit a visibility barrier,
+                    // while same-stage readers still skip via (acc.stage & ~st.visibleReadStages) == 0.
                     st.writeStages = acc.stage;
                     st.writeAccess = VK_ACCESS_2_NONE;
                     st.dirtyWrite = true;
@@ -193,14 +205,22 @@ void RenderGraph::executeRange(const VkContext& ctx, VkCommandBuffer cmd, std::s
             vkCmdPipelineBarrier2(cmd, &dep);
         }
 
-        if (pass.endQuery < kQueriesPerSlot) {
-            vkCmdWriteTimestamp2(cmd, street_perf::enabled ? VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, ctx.timestampPool(), m_queryBase + pass.startQuery);
+        if (m_perPassTimestamps) {
+            if (pass.endQuery < kQueriesPerSlot) {
+                vkCmdWriteTimestamp2(cmd, street_perf::enabled ? VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, ctx.timestampPool(), m_queryBase + pass.startQuery);
+            }
+        } else if (pi == 0u) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, ctx.timestampPool(), m_queryBase + 0u);
         }
 
         pass.fn(cmd);
 
-        if (pass.endQuery < kQueriesPerSlot) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, ctx.timestampPool(), m_queryBase + pass.endQuery);
+        if (m_perPassTimestamps) {
+            if (pass.endQuery < kQueriesPerSlot) {
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, ctx.timestampPool(), m_queryBase + pass.endQuery);
+            }
+        } else if (isFinalRange && pi + 1u == endPass) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, ctx.timestampPool(), m_queryBase + 1u);
         }
     }
 }
@@ -209,15 +229,22 @@ void RenderGraph::resolveTimings(const VkContext& ctx) {
     m_lastTimings.clear();
     if (m_queryCursor == 0 || m_queryCursor > kQueriesPerSlot) return;
 
-    std::vector<u64> timestamps(m_queryCursor, 0);
+    std::array<u64, kQueriesPerSlot> timestamps{};
     VkResult res = vkGetQueryPoolResults(
         ctx.device(), ctx.timestampPool(), m_queryBase, m_queryCursor,
-        timestamps.size() * sizeof(u64), timestamps.data(), sizeof(u64),
+        static_cast<std::size_t>(m_queryCursor) * sizeof(u64), timestamps.data(), sizeof(u64),
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
     );
     if (res != VK_SUCCESS) return;
 
     const f64 nsToMs = 1e-6 * static_cast<f64>(ctx.timestampPeriodNs());
+    if (!m_perPassTimestamps) {
+        if (m_queryCursor >= 2u && !m_passes.empty()) {
+            const u64 delta = timestamps[1] >= timestamps[0] ? (timestamps[1] - timestamps[0]) : 0u;
+            m_lastTimings.push_back({"GPU Frame", static_cast<f32>(static_cast<f64>(delta) * nsToMs)});
+        }
+        return;
+    }
     for (const auto& pass : m_passes) {
         if (pass.endQuery < m_queryCursor) {
             u64 delta = timestamps[pass.endQuery] >= timestamps[pass.startQuery]

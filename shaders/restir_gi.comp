@@ -114,12 +114,12 @@ GIReservoirGPU runSpatialGIReuse(
     int maxTries = isDlssRR ? (isDynPix ? 5 : 4) : 3;
     int targetQ  = isDlssRR ? (isDynPix ? 3 : 2) : 3;
 
-    vec3 qPosArr[8];
-    vec3 qSurfNArr[8];
-    vec3 qGeomNArr[8];
-    float qFlagsArr[8];
-    vec4 qSpecArr[8];
-    GIReservoirGPU qResArr[8];
+    vec3 qPosArr[3];
+    vec3 qSurfNArr[3];
+    vec3 qGeomNArr[3];
+    float qFlagsArr[3];
+    vec4 qSpecArr[3];
+    GIReservoirGPU qResArr[3];
     int qCount = 0;
     float M_sum_n = 0.0;
 

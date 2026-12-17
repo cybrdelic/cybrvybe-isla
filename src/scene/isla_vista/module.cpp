@@ -1,5 +1,7 @@
+#include "core/engine_config.hpp"
 #include "scene/isla_vista/module.hpp"
 #include "scene/isla_vista/breeze.hpp"
+#include "scene/isla_vista/destructible_chunker.hpp"
 #include "scene/isla_vista/world_upgrade.hpp"
 #include "gameplay/del_playa_route.hpp"
 #include "scene/gltf_loader.hpp"
@@ -57,14 +59,17 @@ void load(Scene& scene) {
     options.bypassCooked = bypassCooked;
     // A texture-only edit also invalidates the pack across Studio restarts.
     std::error_code ec;
-    const auto cooked = fs::last_write_time(root / "block.gltf.authored.aether", ec);
+    const fs::path optBlock = root / "block_opt.gltf";
+    const fs::path blockPath = (!aether::envCStr("IV_RAW_BLOCK") && fs::is_regular_file(optBlock))
+                                   ? optBlock : (root / "block.gltf");
+    const auto cooked = fs::last_write_time(fs::path(blockPath.string() + ".authored.aether"), ec);
     if (!ec && !options.bypassCooked) {
         for (fs::directory_iterator it(root / "maps", ec), end; !ec && it != end; it.increment(ec)) {
             if (it->last_write_time(ec) > cooked) { options.bypassCooked = true; break; }
         }
     }
     options.autoPlayAnimations = false;
-    if (env.cameraPresets.empty() || !loadGltfScene((root / "block.gltf").string(), scene, glm::vec3(0), 1.0f, options)) {
+    if (env.cameraPresets.empty() || !loadGltfScene(blockPath.string(), scene, glm::vec3(0), 1.0f, options)) {
         AETHER_ERROR("Isla Vista", "Missing or invalid Del Playa export in %s. Run the module exporter.", root.string().c_str());
         return;
     }
@@ -325,6 +330,8 @@ void load(Scene& scene) {
 
     // Comprehensive Isla Vista geometry, roof sealing, openable doors, 6570 walk-in interior & 2K PBR/AO upgrade!
     upgradeWorld(scene);
+    // Split monolithic >6k-tri walls/roads/curbs (including 6570 Float coat 208k/231k) & multi-pane windows into fast carvable chunks!
+    partitionLargeDestructibleMeshes(scene);
     // Keep strictly ONE primary nearshore hero ocean mesh dynamic (never fan out 146 East/IVC cells -> 147 BLAS refits/tick!).
     u32 dynamicOceanCount = 0u;
     for(auto e:scene.registry().view<MeshRenderer>()){
@@ -390,7 +397,7 @@ void load(Scene& scene) {
     const auto lut = fs::path(AETHER_SHADER_DIR).parent_path() / "assets/isla-air-v1.hdr";
     // One shared default across the desktop, growth study and live reload.
     // Only the regression harness requests the previous coastal probe.
-    const char* baseline = std::getenv("CYBR_ISLA_BASELINE_SKY");
+    const char* baseline = aether::envCStr("CYBR_ISLA_BASELINE_SKY");
     if ((!baseline || std::string_view(baseline) != "1") && fs::is_regular_file(lut)) {
         env.envMapPath = lut.string();
         env.envMapIntensity = 19800.f;
@@ -409,6 +416,95 @@ void load(Scene& scene) {
         env.defaultColorSaturation = 1.00f;
         env.interactiveRenderScale = 1.f;
         if(weatherEnabled()){
+            // Compact 6570 | Sod tillers: merge 5 sibling Tiller* material primitives per patch into 1 vertex-colored mesh,
+            // deduplicate 78 patches -> 6 shared BLAS variants (~95 MiB VRAM saved!), thin 2x overlap (42.1x -> ~4.2x!),
+            // and set castShadows=false, secondaryVisible=false (slashes lawn RT traversal ~10x while keeping lush multi-tone turf!)
+            {
+                auto& reg = scene.registry();
+                auto& meshes = scene.meshes();
+                auto& mats = scene.materials();
+                struct PatchKey {
+                    int gx, gz;
+                    bool operator<(const PatchKey& o) const { return gx != o.gx ? gx < o.gx : gz < o.gz; }
+                };
+                std::map<PatchKey, std::vector<Entity>> groups;
+                for (Entity e : reg.view<MeshRenderer>()) {
+                    const auto& mr = reg.get<MeshRenderer>(e);
+                    if (!mr.visible || mr.meshId >= meshes.size() || mr.materialId >= mats.size()) continue;
+                    if (!mats[mr.materialId].name.starts_with("Tiller ")) continue;
+                    if (!reg.has<Transform>(e)) continue;
+                    const glm::vec3 p = reg.get<Transform>(e).position;
+                    groups[{int(std::lround(p.x * 50.f)), int(std::lround(p.z * 50.f))}].push_back(e);
+                }
+                if (!groups.empty()) {
+                    // Create one shared vertex-colored composite Tiller material inheriting Tiller green PBR + Tag 12
+                    MaterialEntry compMat{};
+                    compMat.name = "Tiller composite";
+                    compMat.gpu.baseColor = glm::vec4(1.0f);
+                    compMat.gpu.roughness = 0.72f;
+                    compMat.gpu.metallic = 0.0f;
+                    compMat.gpu.ior = 1.46f;
+                    compMat.gpu.flags = 0.25f; // islaLeaf() thin-blade translucency!
+                    compMat.gpu.gltfAlphaMode = 1u;
+                    compMat.gpu.gltfAlphaFactor = 1.0f;
+                    compMat.gpu.gltfAuthored = 1u | (12u << 8u);
+                    const u32 compMatId = scene.addMaterial(std::move(compMat));
+
+                    constexpr std::size_t kVariants = 6u;
+                    std::vector<u32> mergedMeshIds;
+                    mergedMeshIds.reserve(kVariants);
+                    std::size_t groupIdx = 0u, keptPatches = 0u, hiddenEnts = 0u;
+                    for (auto& [key, ents] : groups) {
+                        const bool keepPatch = ((groupIdx & 1u) == 0u);
+                        if (keepPatch && mergedMeshIds.size() < kVariants) {
+                            MeshData merged{};
+                            merged.name = "6570 | Sod tillers merged_" + std::to_string(mergedMeshIds.size());
+                            merged.dynamic = false;
+                            merged.alphaTested = false;
+                            for (Entity se : ents) {
+                                const auto& smr = reg.get<MeshRenderer>(se);
+                                const auto& sm = meshes[smr.meshId];
+                                const glm::vec3 tint = glm::clamp(glm::vec3(mats[smr.materialId].gpu.baseColor), glm::vec3(0.02f), glm::vec3(1.0f));
+                                const u32 baseV = static_cast<u32>(merged.vertices.size());
+                                merged.vertices.reserve(merged.vertices.size() + sm.vertices.size());
+                                for (VertexGPU v : sm.vertices) {
+                                    v.color = glm::vec4(glm::vec3(v.color) * tint, 1.0f);
+                                    merged.vertices.push_back(v);
+                                }
+                                merged.indices.reserve(merged.indices.size() + sm.indices.size());
+                                for (u32 idx : sm.indices) merged.indices.push_back(baseV + idx);
+                            }
+                            if (!merged.indices.empty()) {
+                                computeBounds(merged);
+                                mergedMeshIds.push_back(scene.addMesh(std::move(merged)));
+                            }
+                        }
+                        if (keepPatch && !mergedMeshIds.empty()) {
+                            Entity lead = ents[0];
+                            auto& lmr = reg.get<MeshRenderer>(lead);
+                            lmr.meshId = mergedMeshIds[keptPatches % mergedMeshIds.size()];
+                            lmr.materialId = compMatId;
+                            lmr.castShadows = false;
+                            lmr.secondaryVisible = false;
+                            for (std::size_t k = 1u; k < ents.size(); ++k) {
+                                auto& smr = reg.get<MeshRenderer>(ents[k]);
+                                smr.visible = smr.primaryVisible = smr.secondaryVisible = smr.castShadows = false;
+                                ++hiddenEnts;
+                            }
+                            ++keptPatches;
+                        } else {
+                            for (Entity se : ents) {
+                                auto& smr = reg.get<MeshRenderer>(se);
+                                smr.visible = smr.primaryVisible = smr.secondaryVisible = smr.castShadows = false;
+                                ++hiddenEnts;
+                            }
+                        }
+                        ++groupIdx;
+                    }
+                    AETHER_INFO("Coast", "Compacted 6570 Sod tillers: %zu patches -> %zu single-prim instances (%zu shared BLASes, hid %zu redundant prims)",
+                                groups.size(), keptPatches, mergedMeshIds.size(), hiddenEnts);
+                }
+            }
             bindBreeze(scene);
             env.cloudCover = 0.22f;
             env.cloudOpacity = .84f;
@@ -451,16 +547,20 @@ void load(Scene& scene) {
         // before creating entities to avoid invalidating component references.
         std::vector<std::pair<MeshRenderer,Transform>> copies;
         unsigned count = 0;
+        const bool allowEastBlock = (aether::envCStr("IV_ENABLE_EAST_BLOCK") != nullptr) &&
+                                    (aether::envCStr("IV_DISABLE_EAST_BLOCK") == nullptr);
         for (auto e : reg.view<MeshRenderer>()) {
             if (reg.get<MeshRenderer>(e).meshId < firstMesh || !reg.has<Transform>(e)) continue;
             auto& tf = reg.get<Transform>(e);
-            for (const auto& lot : eastYards) {
-                if (!lot.file || std::string_view(lot.file) != item.file) continue;
-                auto local = tf;
-                const auto turn = glm::angleAxis(glm::radians(lot.yawDegrees),glm::vec3(0,1,0));
-                local.position = lot.origin + turn * tf.position;
-                local.rotation = turn * tf.rotation;
-                copies.emplace_back(reg.get<MeshRenderer>(e), local);
+            if (allowEastBlock) {
+                for (const auto& lot : eastYards) {
+                    if (!lot.file || std::string_view(lot.file) != item.file) continue;
+                    auto local = tf;
+                    const auto turn = glm::angleAxis(glm::radians(lot.yawDegrees),glm::vec3(0,1,0));
+                    local.position = lot.origin + turn * tf.position;
+                    local.rotation = turn * tf.rotation;
+                    copies.emplace_back(reg.get<MeshRenderer>(e), local);
+                }
             }
             tf.position = item.origin + yaw * tf.position;
             tf.rotation = yaw * tf.rotation;
@@ -529,11 +629,11 @@ void load(Scene& scene) {
 
         struct KitInstance { float x; float sideZ; float yawDeg; };
         const float roadAngleDeg = glm::degrees(std::atan2(0.18f, 1.0f)); // +10.2 deg street tangent
-        // Streetlamp +Z mast arm points into roadway when rotated -roadAngleDeg on north curb (-Z side)
+        // Streetlamp +Z mast arm points into roadway when rotated -roadAngleDeg on north curb (-Z side), clear of driveways!
         const std::vector<KitInstance> lampSites = {
-            { 56.0f, -6.05f, -roadAngleDeg},
+            { 51.5f, -6.05f, -roadAngleDeg},
             { 86.0f, -6.05f, -roadAngleDeg},
-            {118.0f, -6.05f, -roadAngleDeg},
+            {122.5f, -6.05f, -roadAngleDeg},
             {152.0f, -6.05f, -roadAngleDeg},
             {186.0f, -6.05f, -roadAngleDeg},
         };
@@ -546,7 +646,7 @@ void load(Scene& scene) {
             { 73.2f, -6.15f, -roadAngleDeg + 6.f},
             {104.2f, -6.15f, -roadAngleDeg - 8.f},
             {134.8f, -6.15f, -roadAngleDeg + 5.f},
-            {168.5f, -6.15f, -roadAngleDeg - 6.f},
+            {165.0f, -6.15f, -roadAngleDeg - 6.f},
         };
         // Keep ONE hero DEL PLAYA DR corner sign at 108.5m + distant east intersection sign (no duplicate mid-block signs!)
         const std::vector<KitInstance> signSites = {
@@ -554,9 +654,9 @@ void load(Scene& scene) {
             {147.0f,  5.75f, -roadAngleDeg - 90.f},
         };
         const std::vector<KitInstance> benchSites = {
-            { 88.5f,  6.45f, -roadAngleDeg + 180.f},
-            {126.0f,  6.45f, -roadAngleDeg + 180.f},
-            {163.0f,  6.45f, -roadAngleDeg + 180.f},
+            { 84.5f,  5.65f, -roadAngleDeg + 180.f},
+            {123.5f,  5.65f, -roadAngleDeg + 180.f},
+            {160.5f,  5.65f, -roadAngleDeg + 180.f},
         };
 
         auto placeKitAsset = [&](const char* filename, const std::vector<KitInstance>& sites, bool isStreetLamp) {

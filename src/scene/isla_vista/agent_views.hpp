@@ -1,4 +1,5 @@
 #pragma once
+#include "core/engine_config.hpp"
 #include "scene/isla_vista/agent_control.hpp"
 #include "scene/isla_vista/live.hpp"
 #include "renderer/renderer.hpp"
@@ -125,7 +126,7 @@ public:
         poll = now + std::chrono::milliseconds(120);
         try {
             if (!registered) {
-                const char* id = std::getenv("CYBRVYBE_AGENT_SESSION");
+                const char* id = aether::envCStr("CYBRVYBE_AGENT_SESSION");
                 if (check && (!id || !token(id))) return;
                 root = project()/"out"/"agents"/".shared"/(check ? id : "desktop");
                 epoch = std::to_string(GetCurrentProcessId()) + "-" + std::to_string(now.time_since_epoch().count());

@@ -81,6 +81,35 @@ vec3 valueNoise2DGrad(vec2 p) {
     );
 }
 
+// Analytical value + gradient (vec4(val, dv/dx, dv/dy, dv/dz)) from the exact same 8 lattice hashes as valueNoise3D.
+vec4 valueNoise3DGrad(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    vec3 du = 6.0 * f * (1.0 - f);
+    float a = hash31(i + vec3(0,0,0));
+    float b = hash31(i + vec3(1,0,0));
+    float c = hash31(i + vec3(0,1,0));
+    float d = hash31(i + vec3(1,1,0));
+    float e = hash31(i + vec3(0,0,1));
+    float g = hash31(i + vec3(1,0,1));
+    float h = hash31(i + vec3(0,1,1));
+    float k = hash31(i + vec3(1,1,1));
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = e - a;
+    float k4 = a - b - c + d;
+    float k5 = a - c - e + h;
+    float k6 = a - b - e + g;
+    float k7 = -a + b + c - d + e - g - h + k;
+    return vec4(
+        a + k1*u.x + k2*u.y + k3*u.z + k4*u.x*u.y + k5*u.y*u.z + k6*u.z*u.x + k7*u.x*u.y*u.z,
+        du.x * (k1 + k4*u.y + k6*u.z + k7*u.y*u.z),
+        du.y * (k2 + k5*u.z + k4*u.x + k7*u.z*u.x),
+        du.z * (k3 + k6*u.x + k5*u.y + k7*u.x*u.y)
+    );
+}
+
 float fbm3D(vec3 p) {
     float v = 0.0;
     float amp = 0.5;
@@ -248,12 +277,12 @@ bool sampleLayer2WaterState(vec3 worldPos, out float outHmm, out float outUnderS
     return true;
 }
 
-// True 3D Steepest-Descent Gravity-Tangent Rivulet Field + Finite-Difference Convex Meniscus Normal Gradient (R-W4)!
-void evalGravityTangentRivulets3D(vec3 worldPos, vec3 geomN, float rainEff, float wetness,
+// True 3D Steepest-Descent Gravity-Tangent Rivulet Field + Convex Meniscus Normal Gradient (R-W4)!
+void evalGravityTangentRivulets3D(vec3 worldPos, vec3 geomN, float rainEff, float wetness, float camDist,
                                   out float outRivuletMask, out vec3 outMeniscusGrad3D) {
     outRivuletMask = 0.0;
     outMeniscusGrad3D = vec3(0.0);
-    if (rainEff <= 0.015 || wetness <= 1e-3) return;
+    if (rainEff <= 0.015 || wetness <= 1e-3 || camDist > 26.0) return;
 
     // Active on vertical walls/columns AND sloped car windshields, hoods & fenders (-0.12 < Ny < 0.965)!
     float slopeActive = smoothstep(-0.14, 0.12, geomN.y) * (1.0 - smoothstep(0.86, 0.975, geomN.y));
@@ -271,33 +300,25 @@ void evalGravityTangentRivulets3D(vec3 worldPos, vec3 geomN, float rainEff, floa
     // Flow speed scales physically with tangential gravity component sin(theta) = gLen!
     float flowSpeed = (0.85 + 1.05 * gLen) * uSettings.time;
 
-    // Sample rivulet channel profile + lateral finite difference du for genuine 3D convex water-bead meniscus curvature!
-    const float du = 0.0035; // 3.5 mm lateral meniscus gradient step
-    const float dv = 0.0080;
-
     float meander0 = (valueNoise2D(vec2(uAcross * 5.2, vDown * 1.4 - flowSpeed * 0.25)) - 0.5) * 0.032;
     float u0 = uAcross + meander0;
-    float sA0 = valueNoise2D(vec2(u0 * 16.5, vDown * 1.30 - flowSpeed));
-    float sB0 = valueNoise2D(vec2(u0 * 34.0 + 11.3, vDown * 2.35 - flowSpeed * 1.32));
-    float bead0 = smoothstep(0.58, 0.86, sA0 * 0.62 + sB0 * 0.38);
+    // Single analytical gradient pass replaces 6 valueNoise2D calls (3x fewer hashes + exact meniscus derivative)!
+    vec3 sA = valueNoise2DGrad(vec2(u0 * 16.5, vDown * 1.30 - flowSpeed));
+    vec3 sB = valueNoise2DGrad(vec2(u0 * 34.0 + 11.3, vDown * 2.35 - flowSpeed * 1.32));
+    float sMix = sA.x * 0.62 + sB.x * 0.38;
+    float bead0 = smoothstep(0.58, 0.86, sMix);
+    if (bead0 <= 1e-4) return;
 
-    float uPlus = (uAcross + du) + meander0;
-    float sAp = valueNoise2D(vec2(uPlus * 16.5, vDown * 1.30 - flowSpeed));
-    float sBp = valueNoise2D(vec2(uPlus * 34.0 + 11.3, vDown * 2.35 - flowSpeed * 1.32));
-    float beadU = smoothstep(0.58, 0.86, sAp * 0.62 + sBp * 0.38);
-
-    float sAv = valueNoise2D(vec2(u0 * 16.5, (vDown + dv) * 1.30 - flowSpeed));
-    float sBv = valueNoise2D(vec2(u0 * 34.0 + 11.3, (vDown + dv) * 2.35 - flowSpeed * 1.32));
-    float beadV = smoothstep(0.58, 0.86, sAv * 0.62 + sBv * 0.38);
-
-    float amp = slopeActive * rainEff * wetness;
+    float amp = slopeActive * rainEff * wetness * (1.0 - smoothstep(18.0, 26.0, camDist));
     outRivuletMask = clamp(bead0 * amp, 0.0, 1.0);
 
-    // Physical convex meniscus height ~ 0.45 mm -> finite-difference 3D surface gradient
-    float hScale = 0.00048 * amp;
-    float dHdu = ((beadU - bead0) / du) * hScale;
-    float dHdv = ((beadV - bead0) / dv) * hScale * 0.45;
-    outMeniscusGrad3D = clamp(bAcross * dHdu + tDown * dHdv, vec3(-0.32), vec3(0.32));
+    // Chain-rule derivative of smoothstep(0.58, 0.86, sMix)
+    float tS = clamp((sMix - 0.58) * (1.0 / 0.28), 0.0, 1.0);
+    float dSmooth = (6.0 * tS * (1.0 - tS)) * (1.0 / 0.28);
+    float dMixDu = sA.y * (16.5 * 0.62) + sB.y * (34.0 * 0.38);
+    float dMixDv = sA.z * (1.30 * 0.62) + sB.z * (2.35 * 0.38);
+    float hScale = 0.00048 * amp * dSmooth;
+    outMeniscusGrad3D = clamp(bAcross * (dMixDu * hScale) + tDown * (dMixDv * hScale * 0.45), vec3(-0.32), vec3(0.32));
 }
 
 // Live GPU Layer-2 Shallow-Water Runoff + 2D Wave PDE Heightfield (ZERO albedo heightProxy puddles, ZERO puddles on tilted car hoods!)
@@ -318,17 +339,18 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
     float puddleCov = clamp(uSettings.weatherFx.y, 0.0, 1.0);
     float rainAmt   = clamp(uSettings.weatherFx.z, 0.0, 1.0);
     vec2  pXZ       = worldPos.xz;
-
-    float b1 = valueNoise2D(pXZ * 0.075 + vec2(0.23, 0.47));
-    float b2 = valueNoise2D(pXZ * 0.21  + vec2(3.7, -2.1));
-    float b3 = valueNoise2D(pXZ * 0.58  + vec2(-1.4, 4.3));
-    float microReliefM = (1.0 - (b1 * 0.62 + b2 * 0.26 + b3 * 0.12)) * 0.0044;
+    float flatPoolMask = smoothstep(0.88, 0.965, geomN.y);
+    float upWetMask    = smoothstep(0.65, 0.94, geomN.y);
 
     float hMm2, underSlabFrac, obsFrac, roofExp2, win2;
     bool hasL2 = sampleLayer2WaterState(worldPos, hMm2, underSlabFrac, obsFrac, roofExp2, win2);
-    // Organic drip-line transition at car chassis / balcony eave boundaries (eliminates hard geometric polygon step!)
-    float dripNoise = (valueNoise2D(pXZ * 5.8 + vec2(1.7, -3.1)) - 0.5) * 0.28;
-    float openSlabMask = hasL2 ? (1.0 - smoothstep(0.22, 0.78, underSlabFrac + dripNoise * underSlabFrac * (1.0 - underSlabFrac) * 4.0)) : 1.0;
+    float openSlabMask = 1.0;
+    if (hasL2 && underSlabFrac > 0.001 && underSlabFrac < 0.999) {
+        float dripNoise = (valueNoise2D(pXZ * 5.8 + vec2(1.7, -3.1)) - 0.5) * 0.28;
+        openSlabMask = 1.0 - smoothstep(0.22, 0.78, underSlabFrac + dripNoise * underSlabFrac * (1.0 - underSlabFrac) * 4.0);
+    } else if (hasL2 && underSlabFrac >= 0.999) {
+        openSlabMask = 0.0;
+    }
 
     // Combine local uTLAS skyExposed with Layer 2 storm-cone roofExposure (strictly 0 standing water under balconies/roofs/cars!)
     float effSkyExp = skyExposed;
@@ -337,34 +359,39 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
         effSkyExp = mix(skyExposed, min(skyExposed, max(l2Exp, skyExposed * mix(0.20, 1.0, openSlabMask))), win2);
     }
 
-    float edgeBand   = effSkyExp * (1.0 - effSkyExp) * 4.0;
+    float edgeBand = effSkyExp * (1.0 - effSkyExp) * 4.0;
+    // Skip 3-octave horizontal basin relief noise on vertical walls / steep surfaces unless inside eave transition band
+    float b1 = 0.5, b2 = 0.5, microReliefM = 0.0022;
+    if (flatPoolMask > 0.005 || edgeBand > 0.01) {
+        b1 = valueNoise2D(pXZ * 0.075 + vec2(0.23, 0.47));
+        b2 = valueNoise2D(pXZ * 0.21  + vec2(3.7, -2.1));
+        float b3 = (flatPoolMask > 0.005) ? valueNoise2D(pXZ * 0.58 + vec2(-1.4, 4.3)) : 0.5;
+        microReliefM = (1.0 - (b1 * 0.62 + b2 * 0.26 + b3 * 0.12)) * 0.0044;
+    }
+
     float organicExp = clamp(effSkyExp + ((b1 - 0.5) * 0.18 + (b2 - 0.5) * 0.12) * edgeBand, 0.0, 1.0);
     float dampGrad   = smoothstep(0.02, 0.72, organicExp);
     float rainEff    = rainAmt * dampGrad;
 
-    // Standing pools require horizontal road/slab surfaces (Ny > 0.92 -> tilted car hoods/windshields hold ZERO pools,
-    // while real crowned Del Playa asphalt forms coherent mirror sheets instead of polka-dot spots!)
-    float flatPoolMask = smoothstep(0.88, 0.965, geomN.y);
-    float upWetMask    = smoothstep(0.65, 0.94, geomN.y);
-
     // Elevated concrete sidewalks drain cleanly (-3.0mm optical depth),
     // while road asphalt retains natural basin puddles + continuous curb-gutter reflection streams!
-    bool isSidewalkSlab = (uSettings.envMapParams.z < -1.5) && (worldPos.y > -0.435) && (worldPos.y < -0.16) && (geomN.y > 0.90);
-    float shelterOpen = smoothstep(0.36, 0.80, organicExp);
-    float roadAcross  = abs(pXZ.y - (0.18 * pXZ.x + 13.34));
-    // Match fallback equilibrium depth to Layer-2 evalDrainedEquilibriumMm so the 25.6m simulation window blends 100% seamlessly!
-    float gutterSheet = (!isSidewalkSlab && worldPos.y < -0.435)
-        ? (smoothstep(2.6, 3.6, roadAcross) * (1.0 - smoothstep(4.5, 5.2, roadAcross)) * 0.0028 * wetness * shelterOpen)
-        : 0.0;
-    float fallbackDepthM = max(0.0, (mix(-0.0004, 0.0114, puddleCov) * wetness * shelterOpen + gutterSheet) * flatPoolMask - microReliefM);
-
-    float baseDepthM = fallbackDepthM;
-    if (hasL2) {
-        float l2DepthM = hMm2 * 0.001 * openSlabMask * (1.0 - smoothstep(0.45, 0.95, obsFrac)) * flatPoolMask;
-        baseDepthM = mix(fallbackDepthM, l2DepthM, win2);
-    }
-    if (isSidewalkSlab) {
-        baseDepthM = max(0.0, baseDepthM - 0.0030);
+    float baseDepthM = 0.0;
+    if (flatPoolMask > 0.005) {
+        bool isSidewalkSlab = (uSettings.envMapParams.z < -1.5) && (worldPos.y > -0.435) && (worldPos.y < -0.16) && (geomN.y > 0.90);
+        float shelterOpen = smoothstep(0.36, 0.80, organicExp);
+        float roadAcross  = abs(pXZ.y - (0.18 * pXZ.x + 13.34));
+        float gutterSheet = (!isSidewalkSlab && worldPos.y < -0.435)
+            ? (smoothstep(2.6, 3.6, roadAcross) * (1.0 - smoothstep(4.5, 5.2, roadAcross)) * 0.0028 * wetness * shelterOpen)
+            : 0.0;
+        float fallbackDepthM = max(0.0, (mix(-0.0004, 0.0114, puddleCov) * wetness * shelterOpen + gutterSheet) * flatPoolMask - microReliefM);
+        baseDepthM = fallbackDepthM;
+        if (hasL2) {
+            float l2DepthM = hMm2 * 0.001 * openSlabMask * (1.0 - smoothstep(0.45, 0.95, obsFrac)) * flatPoolMask;
+            baseDepthM = mix(fallbackDepthM, l2DepthM, win2);
+        }
+        if (isSidewalkSlab) {
+            baseDepthM = max(0.0, baseDepthM - 0.0030);
+        }
     }
 
     float camDist = length(worldPos - uCam.position.xyz);
@@ -388,9 +415,10 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
     }
 
     // True 3D steepest-descent gravity-tangent rivulets + 3D convex meniscus gradient on vertical & sloped surfaces!
-    evalGravityTangentRivulets3D(worldPos, geomN, rainEff, wetness, outRivulets, outMeniscusGrad3D);
+    evalGravityTangentRivulets3D(worldPos, geomN, rainEff, wetness, camDist, outRivulets, outMeniscusGrad3D);
 
     // Astra LOOKDEV_SPEC Directive #3: Physically scaled 65 mm raindrop rings, 0.38s life, 0.028 slope cap!
+    // Exact bounding-annulus d2 reject skips sqrt/exp/cos on ~90% of cells with bit-identical output (exp(-(0.013/0.005)^2) < 0.002).
     vec2 rainRippleSlope = vec2(0.0);
     if (outStandingFilm > 0.005 && rainEff > 0.02 && camDist < 22.0) {
         float distAtt = (1.0 - smoothstep(5.0, 22.0, camDist)) * rainEff * smoothstep(0.0004, 0.0025, outWaterDepthM) * smoothstep(0.08, 0.45, organicExp);
@@ -398,6 +426,8 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
             float rt = uSettings.time;
             for (int rl = 0; rl < 2; ++rl) {
                 float cellScale = (rl == 0) ? 3.2 : 5.1;
+                float invCellScale = (rl == 0) ? (1.0 / 3.2) : (1.0 / 5.1);
+                float bandHalfCell = 0.013 * cellScale;
                 vec2 g = pXZ * cellScale + vec2(float(rl) * 13.7, float(rl) * 29.3);
                 vec2 cid = floor(g);
                 vec2 f = fract(g);
@@ -408,11 +438,15 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
                         float age = fract(rt * (2.35 + 0.55 * h) + h * 11.7);
                         vec2 ctr = vec2(ox, oy) + vec2(0.22 + 0.56 * fract(h * 17.3), 0.22 + 0.56 * fract(h * 31.1));
                         vec2 d = f - ctr;
-                        float r = length(d);
+                        float d2 = dot(d, d);
                         float waveR = age * 0.065 * cellScale;
-                        float band = (r - waveR) / max(cellScale, 1.0); // meters
-                        float env = exp(-(band * band) / (0.005 * 0.005)) * (1.0 - age) * (1.0 - age) * smoothstep(0.0, 0.08, age);
-                        if (env > 0.002 && r > 1e-4) {
+                        float rMax = waveR + bandHalfCell;
+                        float rMin = max(0.0, waveR - bandHalfCell);
+                        if (d2 >= rMax * rMax || d2 <= rMin * rMin || d2 < 1e-8) continue;
+                        float r = sqrt(d2);
+                        float band = (r - waveR) * invCellScale; // meters
+                        float env = exp(-(band * band) * (1.0 / (0.005 * 0.005))) * (1.0 - age) * (1.0 - age) * smoothstep(0.0, 0.08, age);
+                        if (env > 0.002) {
                             float slopeMag = cos(band * (6.283185 / 0.012)) * env * 0.028 * distAtt;
                             rainRippleSlope += (d / r) * slopeMag;
                         }
@@ -431,16 +465,10 @@ void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
         float shoreBand = outStandingFilm * (1.0 - outStandingFilm) * 4.0;
         vec2 menGrad = vec2(0.0);
         if (shoreBand > 0.04) {
-            float epsM = 0.045;
-            vec2 px1 = pXZ + vec2(epsM, 0.0);
-            vec2 pz1 = pXZ + vec2(0.0, epsM);
-            float bx = (1.0 - (valueNoise2D(px1 * 0.075 + vec2(0.23, 0.47)) * 0.62
-                             + valueNoise2D(px1 * 0.21  + vec2(3.7, -2.1)) * 0.26
-                             + valueNoise2D(px1 * 0.58  + vec2(-1.4, 4.3)) * 0.12)) * 0.0044;
-            float bz = (1.0 - (valueNoise2D(pz1 * 0.075 + vec2(0.23, 0.47)) * 0.62
-                             + valueNoise2D(pz1 * 0.21  + vec2(3.7, -2.1)) * 0.26
-                             + valueNoise2D(pz1 * 0.58  + vec2(-1.4, 4.3)) * 0.12)) * 0.0044;
-            menGrad = clamp(vec2(bx - microReliefM, bz - microReliefM) / epsM, vec2(-0.10), vec2(0.10)) * (0.22 * shoreBand);
+            vec2 g1 = valueNoise2DGrad(pXZ * 0.075 + vec2(0.23, 0.47)).yz * (0.075 * 0.62);
+            vec2 g2 = valueNoise2DGrad(pXZ * 0.21  + vec2(3.7, -2.1)).yz * (0.21  * 0.26);
+            vec2 g3 = valueNoise2DGrad(pXZ * 0.58  + vec2(-1.4, 4.3)).yz * (0.58  * 0.12);
+            menGrad = clamp(-(g1 + g2 + g3) * 0.0044, vec2(-0.10), vec2(0.10)) * (0.22 * shoreBand);
             outMeniscusGrad3D = vec3(menGrad.x, 0.0, menGrad.y);
         }
         float depthCalm = smoothstep(0.00020, 0.0024, outWaterDepthM);

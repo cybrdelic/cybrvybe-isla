@@ -1,3 +1,4 @@
+#include "core/engine_config.hpp"
 #include "core/street_perf.hpp"
 #include "renderer/renderer.hpp"
 #include "scene/isla_vista/breeze.hpp"
@@ -24,6 +25,9 @@ namespace aether {
 // concentrated near sea level to resolve boundary-layer aerosol at low sun.
 static glm::vec3 coastalTransmission(double mu) {
     if (mu < 0.) return glm::vec3(0.f);
+    static double s_lastMu = -2.0;
+    static glm::vec3 s_lastVal(0.f);
+    if (std::abs(mu - s_lastMu) < 1e-7) return s_lastVal;
     constexpr double r = 6360., top = 60.;
     const double d = std::sqrt(r*r*mu*mu+top*(2*r+top))-r*mu;
     glm::dvec3 tau(0.);
@@ -36,11 +40,13 @@ static glm::vec3 coastalTransmission(double mu) {
               + glm::dvec3(.00065,.001881,.000085)*std::max(0.,1.-std::abs(h-25.)/15.))
               * (d*(2*i+1)/(n*n));
     }
-    return glm::vec3(glm::exp(-tau));
+    s_lastMu = mu;
+    s_lastVal = glm::vec3(glm::exp(-tau));
+    return s_lastVal;
 }
 
 static bool deviceRain(const Scene& scene, const RendererSettings& settings) {
-    static const bool cpuRain=std::getenv("IV_CPU_RAIN")!=nullptr;
+    static const bool cpuRain=aether::envCStr("IV_CPU_RAIN")!=nullptr;
     return !cpuRain && !street_perf::baseline && !settings.offlineReference &&
         settings.rainIntensity>.01f && isla_vista::coastalStudy(scene);
 }
@@ -158,6 +164,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
         dynLights.push_back(fl);
     }
     for (const auto& dl : scene.dynamicLights()) {
+        if (dl.colorIntensity.w <= 1e-4f) continue;
         if (dynLights.size() < MAX_DYNAMIC_LIGHTS) dynLights.push_back(dl);
     }
     auto& viewLights=m_viewLights[slot];
@@ -212,10 +219,11 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
         } else {
             const bool sunMoving = (maxSun > 1000.0f) && (sunDot < 0.9996f || std::abs(env.sunIntensity - m_lastSunIntensity) > 0.025f * maxSun);
             const bool skyMoving = (maxSky > 0.03f) && (std::abs(env.skyExposure - m_lastSkyExposure) > 0.03f * maxSky);
-            const bool dynSignificant = (maxSun < 5000.0f) || (maxDyn > 0.25f * maxSun);
-            const bool dynMoving = dynSignificant && (maxDyn > 250.0f) && (
-                std::abs(currDynPower - m_lastDynLightPower) > 0.025f * maxDyn ||
-                (currDynPower > 250.0f && m_lastDynLightPower > 250.0f && glm::distance(currDynMoment, m_lastDynLightMoment) > 0.015f));
+            // In bright daylight (maxSun > 12k), moving AI traffic headlights (28-52k lm) must NOT invalidate fastDryRR / wetSky every frame!
+            const bool dynSignificant = (maxSun < 5000.0f) || ((maxSun < 12000.0f) ? (maxDyn > 0.55f * maxSun) : (maxDyn > 1.35f * maxSun));
+            const bool dynMoving = dynSignificant && (maxDyn > 1500.0f) && (
+                std::abs(currDynPower - m_lastDynLightPower) > 0.08f * maxDyn ||
+                (currDynPower > 1500.0f && m_lastDynLightPower > 1500.0f && glm::distance(currDynMoment, m_lastDynLightMoment) > 0.12f));
             if (sunMoving || skyMoving || dynMoving) {
                 m_dynamicLightingHoldFrames = 6u;
             } else if (m_dynamicLightingHoldFrames > 0u) {
@@ -469,7 +477,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
                                      && (wetSkyReady || (!m_hasWaterWaveThisFrame && settings.rainWetness <= 1e-4f))
                                      && !m_sceneHasProcedural
                                      && !m_sceneHasSubsurface
-                                     && (!m_sceneHasStaticAlphaTest || (wetSkyReady && (m_hasWaterWaveThisFrame || settings.rainWetness > 1e-4f)))
+                                     && !m_sceneHasStaticAlphaTest
                                      && !envDomeRisActive
                                      && (m_lastSunIntensity > 0.01f)
                                      && !lightingCut
@@ -645,17 +653,16 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
 
     u32 matCount = static_cast<u32>(scene.materials().size());
     const auto texCount = static_cast<i32>(std::min<std::size_t>(m_sceneTextures.size(), m_maxBindlessTextures));
-    if (matCount > m_materialCap || m_materialUpload.hasChanges(scene.materials(), texCount, referenceFrameWork)) {
-        waitAllInFlight();
-        if (matCount > m_materialCap) {
-            m_materialUpload.source.clear();
-            m_materialCap = matCount * 2;
-            destroyBuffer(m_ctx, m_materialSSBO);
-            m_materialSSBO = createBuffer(m_ctx, m_materialCap * sizeof(MaterialGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+    if (matCount > m_materialCap[slot] || m_materialUpload[slot].hasChanges(scene.materials(), texCount, referenceFrameWork)) {
+        if (matCount > m_materialCap[slot]) {
+            m_materialUpload[slot].source.clear();
+            m_materialCap[slot] = matCount * 2;
+            destroyBuffer(m_ctx, m_materialSSBO[slot]);
+            m_materialSSBO[slot] = createBuffer(m_ctx, m_materialCap[slot] * sizeof(MaterialGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
         }
-        const auto dirty = m_materialUpload.write(scene.materials(), texCount, m_materialSSBO.mapped, referenceFrameWork);
+        const auto dirty = m_materialUpload[slot].write(scene.materials(), texCount, m_materialSSBO[slot].mapped, referenceFrameWork);
         if (dirty.first < dirty.end) {
-            vmaFlushAllocation(m_ctx.allocator(), m_materialSSBO.allocation,
+            vmaFlushAllocation(m_ctx.allocator(), m_materialSSBO[slot].allocation,
                                dirty.first * sizeof(MaterialGPU), (dirty.end - dirty.first) * sizeof(MaterialGPU));
         }
     }
@@ -664,7 +671,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     if (emCount > m_emissiveCap[slot]) {
         m_emissiveCap[slot] = emCount * 2;
         destroyBuffer(m_ctx, m_emissiveSSBO[slot]);
-        m_emissiveSSBO[slot] = createBuffer(m_ctx, m_emissiveCap[slot] * sizeof(EmissiveTriGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+        m_emissiveSSBO[slot] = createBuffer(m_ctx, m_emissiveCap[slot] * sizeof(EmissiveTriGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
     }
     if (emCount > 0) {
         std::memcpy(m_emissiveSSBO[slot].mapped, scene.emissiveTris().data(), emCount * sizeof(EmissiveTriGPU));
@@ -774,7 +781,8 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     const f32 simTimeBase = m_lastSimTime;
     const f32 frameDt = std::clamp(m_lastFrameDtMs * 0.001f, 0.003f, 0.036f);
 
-    rg.beginFrame(m_ctx, cmd, rgSlot * RenderGraph::kQueriesPerSlot);
+    const bool perPassTimestamps = m_headless || street_perf::enabled;
+    rg.beginFrame(m_ctx, cmd, rgSlot * RenderGraph::kQueriesPerSlot, perPassTimestamps);
 
     // 1. Dual-Domain 3D GPU Navier-Stokes Pyro & Combustion Solver + 3D Solid Voxelizer + Coarse Emissive Pyro CDF
     if (pyroVolActive) {
@@ -826,8 +834,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                 };
 
                 if (runBrazier) {
-                    const int substeps = doBrazierWarmup ? 24 : ((!runArena && frameDt > 0.019f) ? 2 : 1);
-                    const f32 subDt = doBrazierWarmup ? 0.018f : (frameDt / static_cast<f32>(substeps));
+                    // Cap interactive FireFluidSim to 1 substep (eliminates the >19ms 2-substep feedback spiral into 6.5 FPS!).
+                    const int substeps = doBrazierWarmup ? 16 : 1;
+                    const f32 subDt = doBrazierWarmup ? 0.018f : std::min(frameDt, 0.033f);
                     const u32 gxF = (m_activeBrazierCount <= 1u) ? (FLUID_W / 16u) : (FLUID_W / 8u);
                     const u32 gyF = FLUID_H / 8u;
                     const u32 gzF = (m_activeBrazierCount <= 2u) ? (FLUID_D / 16u) : (FLUID_D / 8u);
@@ -995,7 +1004,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                        && m_lastSunDir.y > -.02f && !m_sceneHasBlendMats && m_restirDIWetCoastalPipe && m_pathtraceSpecWetCoastalRt.pipe && m_pathtraceGiWetCoastalRt.pipe
                        && m_useRtSpec && m_useRtGi && m_pathtraceSpecRt.pipe && m_pathtraceGiRt.pipe && m_ctx.supportsRayTracingPipeline()
                        && m_accumFrameCount <= 1u && m_emissiveCount == 0u && !pyroVolActive && !m_hasActiveParticleSources
-                       && !m_sceneHasProcedural && !m_sceneHasSubsurface && !envDomeRisActive
+                       && !m_sceneHasProcedural && !m_sceneHasSubsurface && !m_sceneHasStaticAlphaTest && !envDomeRisActive
                        && m_lastSunIntensity > .01f && !m_lightingCutThisFrame && m_radCacheAge > 14u && m_dynamicLightingHoldFrames == 0u;
     const bool useMarineLuts = wetSky || (coastalMarineSky && fastDryRR && settings.restirDIEnabled);
     GpuImage* skyVisWrite = &m_marineSkyVis[p];
@@ -1037,33 +1046,32 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
 
         if (useMarineLuts) {
             const glm::ivec2 beamAnchor(
-                static_cast<i32>(std::floor(camera.position.x)),
-                static_cast<i32>(std::floor(camera.position.z)));
-            const bool needFullPrep = !m_marinePrepValid || m_lightingCutThisFrame || (beamAnchor != m_lastBeamAnchor);
-            const bool runStage0 = needFullPrep || ((m_frameIndex & 3u) == 0u);
-            const bool runStage1 = needFullPrep || ((m_frameIndex & 3u) == 2u);
+                static_cast<i32>(std::floor(camera.position.x * 0.125f)),
+                static_cast<i32>(std::floor(camera.position.z * 0.125f)));
+            const bool needBasePrep = !m_marinePrepValid || m_lightingCutThisFrame;
+            const bool anchorMoved = (beamAnchor != m_lastBeamAnchor);
+            const bool fullStage0 = needBasePrep || anchorMoved;
+            const bool runStage1 = needBasePrep || ((m_frameIndex & 15u) == 4u);
+            const i32 stage0Code = fullStage0 ? 0 : (4 + static_cast<i32>(m_frameIndex & 7u));
             m_marinePrepValid = true;
             m_lastBeamAnchor = beamAnchor;
-            if (runStage0 || runStage1) {
-                std::vector<PassResourceAccess> prepAccess;
-                if (runStage0) prepAccess.push_back({&m_cloudBeamMap, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
-                if (runStage1) prepAccess.push_back({&m_marineSkyInd, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
-                rg.addPass("MarineSkyPrep", prepAccess, [&, s0, s1, runStage0, runStage1](VkCommandBuffer c) {
-                    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_marineSkyPipe);
-                    VkDescriptorSet sets[2] = {s0, s1};
-                    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
-                    if (runStage0) {
-                        i32 stage0 = 0;
-                        vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &stage0);
-                        vkCmdDispatch(c, (CLOUD_BEAM_RES + 7u) / 8u, (CLOUD_BEAM_RES + 7u) / 8u, 1u);
-                    }
-                    if (runStage1) {
-                        i32 stage1 = 1;
-                        vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &stage1);
-                        vkCmdDispatch(c, (MARINE_IND_W + 7u) / 8u, (MARINE_IND_H + 7u) / 8u, 1u);
-                    }
-                });
-            }
+            std::vector<PassResourceAccess> prepAccess;
+            prepAccess.push_back({&m_cloudBeamMap, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+            if (runStage1) prepAccess.push_back({&m_marineSkyInd, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+            rg.addPass("MarineSkyPrep", prepAccess, [&, s0, s1, fullStage0, stage0Code, runStage1](VkCommandBuffer c) {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_marineSkyPipe);
+                VkDescriptorSet sets[2] = {s0, s1};
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
+                i32 st0 = stage0Code;
+                vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &st0);
+                const u32 beamGy = fullStage0 ? ((CLOUD_BEAM_RES + 7u) / 8u) : ((CLOUD_BEAM_RES / 8u + 7u) / 8u);
+                vkCmdDispatch(c, (CLOUD_BEAM_RES + 7u) / 8u, beamGy, 1u);
+                if (runStage1) {
+                    i32 stage1 = 1;
+                    vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &stage1);
+                    vkCmdDispatch(c, (MARINE_IND_W + 7u) / 8u, (MARINE_IND_H + 7u) / 8u, 1u);
+                }
+            });
         }
 
         if (m_emissiveCount > 0u || pyroVolActive || envDomeRisActive) {
@@ -1264,7 +1272,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         if (wetSky && useRtGI) {
             giAccess.push_back({&m_directSpec,VK_IMAGE_LAYOUT_GENERAL,giStage,VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
             giQueryRt = &m_pathtraceGiWetCoastalRt;
-            static const bool combined=std::getenv("IV_COMBINED_WET_GI")!=nullptr;
+            static const bool combined=aether::envCStr("IV_COMBINED_WET_GI")!=nullptr;
             if(!combined && settings.radianceCacheEnabled && !clearRadCacheNow && !prewarmRadCacheOnCut &&
                m_wetQuery.pipe && m_wetUpdate.pipe){
                 giQueryRt=&m_wetQuery;
@@ -1318,7 +1326,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                 vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
                 VkStridedDeviceAddressRegionKHR empty{};
                 vkCmdTraceRaysKHR(c, &giUpdateRt->rgen, &empty, &empty, &empty,
-                                  (m_renderWidth + 5u) / 6u, (m_renderHeight + 5u) / 6u, 1u);
+                                  (m_renderWidth + 7u) / 8u, (m_renderHeight + 7u) / 8u, 1u);
             });
         }
 
@@ -1565,7 +1573,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     std::size_t splitPassIdx = 0;
     if (midFrameSplit && dlssActive && m_dlssFGActiveThisFrame) {
         splitPassIdx = rg.passCount();
-        rg.executeRange(m_ctx, cmd, 0u, splitPassIdx);
+        rg.executeRange(m_ctx, cmd, 0u, splitPassIdx, false);
         VkCommandBuffer backCmd = midFrameSplit();
         if (backCmd == VK_NULL_HANDLE) {
             return;
@@ -1642,18 +1650,25 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         f32 jitterX = 0.5f - jit.x;
         f32 jitterY = 0.5f - jit.y;
 
+        constexpr VkPipelineStageFlags2 kDlssStages =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        constexpr VkAccessFlags2 kDlssReadAccess =
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+        constexpr VkAccessFlags2 kDlssWriteAccess =
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
         std::vector<PassResourceAccess> dlssAccess = {
-            {&m_dlssColor,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
-            {&m_dlssMotion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
-            {&m_dlssDepth,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
-            {&m_dlssOutput, VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT}
+            {&m_dlssColor,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDlssStages, kDlssReadAccess},
+            {&m_dlssMotion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDlssStages, kDlssReadAccess},
+            {&m_dlssDepth,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDlssStages, kDlssReadAccess},
+            {&m_dlssOutput, VK_IMAGE_LAYOUT_GENERAL,                  kDlssStages, kDlssWriteAccess}
         };
         if (dlssRR) {
-            dlssAccess.push_back({&m_dlssDiffAlbedo,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
-            dlssAccess.push_back({&m_dlssSpecAlbedo,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
-            dlssAccess.push_back({&m_dlssNormalsRough, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
-            dlssAccess.push_back({&m_dlssSpecHitDist,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
-            dlssAccess.push_back({&m_dlssSpecMotion,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
+            dlssAccess.push_back({&m_dlssDiffAlbedo,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDlssStages, kDlssReadAccess});
+            dlssAccess.push_back({&m_dlssSpecAlbedo,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDlssStages, kDlssReadAccess});
+            dlssAccess.push_back({&m_dlssNormalsRough, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDlssStages, kDlssReadAccess});
+            dlssAccess.push_back({&m_dlssSpecHitDist,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDlssStages, kDlssReadAccess});
+            dlssAccess.push_back({&m_dlssSpecMotion,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDlssStages, kDlssReadAccess});
         }
         rg.addPass(dlssRR ? "NVIDIA_DLSS_RR" : "NVIDIA_DLSS_SR", dlssAccess,
             [&, dlssRR, jitterX, jitterY, doReset](VkCommandBuffer c) {
@@ -1711,22 +1726,25 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                 aeAccess.push_back({&m_pyroVolRadTrans, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
             }
         }
-        rg.addPass("AutoExposure", aeAccess, [&, s0, s1](VkCommandBuffer c) {
+        rg.addPass("AutoExposure", aeAccess, [&, s0, s1, deferExposureBarrier = (!particlesActive && !fxPrepActive && settings.bloomEnabled)](VkCommandBuffer c) {
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_autoExposurePipe);
             VkDescriptorSet sets[2] = {s0, s1};
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
             vkCmdDispatch(c, 1, 1, 1);
 
-            // Make m_exposureSSBO write visible to ParticlesSim / ToneMap compute pass (RenderGraph only emits image barriers)
-            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            dep.memoryBarrierCount = 1;
-            dep.pMemoryBarriers = &mb;
-            vkCmdPipelineBarrier2(c, &dep);
+            // When Bloom runs immediately after AutoExposure (and Bloom does not read uExposure),
+            // defer the m_exposureSSBO barrier until ToneMap so AutoExposure overlaps with BloomDown!
+            if (!deferExposureBarrier) {
+                VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &mb;
+                vkCmdPipelineBarrier2(c, &dep);
+            }
         });
     }
 
@@ -1854,22 +1872,26 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         }
     }
 
-    std::vector<PassResourceAccess> tmAccess = {
-        {&m_albedo,       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        {&m_denoisePong,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        {&m_specPong,     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        {&m_normalDepth,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_motionId,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_currMoments,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_gPosDepth,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_rawRadiance,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_specRaw,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_bloomMips[0],     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        {&m_volFroxelAccum,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        {&m_taaHistory,       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        {&m_taaCurr,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_outputLDR,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
-    };
+    const bool fastDlssTonemap = !referenceFrameWork && dlssActive && !fxPrepActive
+        && settings.debugView == DebugViewMode::Beauty && m_accumFrameCount <= 1u;
+    std::vector<PassResourceAccess> tmAccess;
+    tmAccess.reserve(17);
+    if (!fastDlssTonemap) {
+        tmAccess.push_back({&m_albedo,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        tmAccess.push_back({&m_denoisePong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        tmAccess.push_back({&m_specPong,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        tmAccess.push_back({&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+        tmAccess.push_back({&m_currMoments, VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+        tmAccess.push_back({&m_rawRadiance, VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+        tmAccess.push_back({&m_specRaw,     VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+        tmAccess.push_back({&m_taaHistory,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        tmAccess.push_back({&m_taaCurr,     VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+    }
+    tmAccess.push_back({&m_motionId,        VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+    tmAccess.push_back({&m_gPosDepth,       VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+    tmAccess.push_back({&m_bloomMips[0],    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+    tmAccess.push_back({&m_volFroxelAccum,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+    tmAccess.push_back({&m_outputLDR,       VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
     if (dlssActive) {
         tmAccess.push_back({&m_dlssOutput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
     }
@@ -1879,7 +1901,19 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     if (useMarineLuts) {
         tmAccess.push_back({&m_cloudBeamMap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
     }
-    rg.addPass("ToneMap", tmAccess, [&](VkCommandBuffer c) {
+    const bool needDeferredExposureBarrier = !particlesActive && !fxPrepActive && settings.bloomEnabled;
+    rg.addPass("ToneMap", tmAccess, [&, needDeferredExposureBarrier](VkCommandBuffer c) {
+        if (needDeferredExposureBarrier) {
+            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(c, &dep);
+        }
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_tonemapPipe);
         VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
@@ -2246,7 +2280,7 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     const u32 prevSlot = 1u - slot;
     const bool wantPipeline = overlap && !pairedOutput && !captureHud && !m_headless
                            && (m_swapchain.imageCount() >= 3u)
-                           && !std::getenv("CYBRVYBE_DISABLE_PIPELINING");
+                           && !aether::envCStr("CYBRVYBE_DISABLE_PIPELINING");
 
     bool genPresentedThisFrame = false;
     street_perf::Clock::time_point genReturn{};
@@ -2355,11 +2389,16 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     AETHER_CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
 
     if (m_pipelinedActive) {
-        // Order GPU execution of frame N strictly after frame N-1 on the shared graphics queue with 0 ms CPU bubble.
+        // Order compute/RT/AS/transfer resources of frame N after frame N-1 without stalling behind swapchain ImGui COLOR_ATTACHMENT_OUTPUT.
+        const VkPipelineStageFlags2 gpuWorkStages =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+            (m_ctx.supportsRayTracingPipeline() ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0ull);
         VkMemoryBarrier2 frameDep{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        frameDep.srcStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        frameDep.srcStageMask  = gpuWorkStages;
         frameDep.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
-        frameDep.dstStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        frameDep.dstStageMask  = gpuWorkStages;
         frameDep.dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.memoryBarrierCount = 1;
@@ -2389,14 +2428,17 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     if (growMetadata) {
         m_instanceCap[slot] = static_cast<u32>(instances.size() * 2);
         destroyBuffer(m_ctx, m_instanceSSBO[slot]);
-        m_instanceSSBO[slot] = createBuffer(m_ctx, m_instanceCap[slot] * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+        m_instanceSSBO[slot] = createBuffer(m_ctx, m_instanceCap[slot] * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
     }
     const bool forceFullMeta = growMetadata || !useStaged || !m_instanceSlotSynced[slot];
     const bool alreadyUploaded = !forceFullMeta && staged.valid && staged.allStaticUnchanged && (!dualStaged || !staged.prevAnyChanged);
     if (!alreadyUploaded && !instances.empty()) {
-        const auto written = staged.upload(m_instanceSSBO[slot].mapped, instances, forceFullMeta, dualStaged);
+        VkDeviceSize metaMinOff = 0, metaMaxEnd = 0;
+        const auto written = staged.upload(m_instanceSSBO[slot].mapped, instances, forceFullMeta, dualStaged, 0x02u, &metaMinOff, &metaMaxEnd);
         if(street_perf::enabled) street_perf::append("metadataBytes", double(written));
-        vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO[slot].allocation, 0, instances.size() * sizeof(InstanceGPU));
+        if (metaMaxEnd > metaMinOff) {
+            vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO[slot].allocation, metaMinOff, metaMaxEnd - metaMinOff);
+        }
     }
     m_instanceSlotSynced[slot] = (useStaged && staged.valid);
     if (useStaged && staged.valid) {
@@ -2409,7 +2451,8 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     auto recordBlitAndUi = [&](VkCommandBuffer c, GpuImage& srcImg, uint32_t scIdx) {
         VkImage swapImg = m_swapchain.image(scIdx);
         transitionImageLayout(c, srcImg.image, srcImg.currentLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         srcImg.currentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
@@ -2480,7 +2523,7 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     const bool wantCopyPrevReal = pairedOutput && m_dlssFGActiveThisFrame && !captureHud
                                && m_outputLDRPrev.width == m_width && m_outputLDRPrev.height == m_height
                                && m_halfCmd != VK_NULL_HANDLE && m_fgHalfFence != VK_NULL_HANDLE
-                               && !std::getenv("CYBRVYBE_DISABLE_PACED_FG");
+                               && !aether::envCStr("CYBRVYBE_DISABLE_PACED_FG");
     const bool doPacedFg = wantCopyPrevReal && m_fgHasPrevReal && !m_dlssNeedsReset
                         && (m_frameIndex > 0u) && (m_dlssFGFrameId > 0u);
 
@@ -2707,7 +2750,7 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
         if (presentDualFG ? realPresented : framePresentedOk) ++completedFrames;
     }
 
-    if (reflexActive && vkGetLatencyTimingsNV) {
+    if (reflexActive && vkGetLatencyTimingsNV && ((m_frameIndex & 15u) == 0u || m_reflexPcLatencyMs <= 0.05f)) {
         VkLatencyTimingsFrameReportNV reports[64]{};
         for (auto& r : reports) r.sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
         VkGetLatencyMarkerInfoNV getInfo{VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};

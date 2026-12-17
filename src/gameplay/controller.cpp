@@ -1,3 +1,4 @@
+#include "core/engine_config.hpp"
 #include "gameplay/controller.hpp"
 #include "gameplay/street_save.hpp"
 #include "gameplay/trial_store.hpp"
@@ -44,7 +45,7 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
             }
             spawnPos = street.spawn;
             spawnYaw = street.yaw;
-            if(isIsla && street_perf::enabled && std::getenv("IV_WEST_INTERIOR")){
+            if(isIsla && street_perf::enabled && aether::envCStr("IV_WEST_INTERIOR")){
                 spawnPos={85.95f,-.245f,9.07f};
                 spawnYaw=-glm::half_pi<f32>();
             }
@@ -189,8 +190,8 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
     auto pad = gamepad.poll(focused && !io.WantTextInput, dt);
     if (street.active()) pad = streetBindings(pad, vehicles.isInVehicle(), game.slot != 0);
     // Isolated offscreen verification exercises the real movement and collision path.
-    const bool testWalk = !focused && street.active() && std::getenv("CYBRVYBE_LIVE_CHECK") &&
-                          std::getenv("CYBRVYBE_CHECK_WALK");
+    const bool testWalk = !focused && street.active() && aether::envCStr("CYBRVYBE_LIVE_CHECK") &&
+                          aether::envCStr("CYBRVYBE_CHECK_WALK");
     if (street.active() && ((!focused && !testWalk) || io.WantTextInput)) {
         m_gait = {};
         m_firstMouse = true;
@@ -199,44 +200,44 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
 
     // Scripted pad edges are confined to a hidden, uniquely named private walk.
     static int probeFrame=0;
-    const bool probe=testWalk && std::getenv("CYBRVYBE_AGENT_SESSION") && std::getenv("CYBRVYBE_CHECK_ACTIONS");
+    const bool probe=testWalk && aether::envCStr("CYBRVYBE_AGENT_SESSION") && aether::envCStr("CYBRVYBE_CHECK_ACTIONS");
     static int cameraFrame=0;
-    const bool cameraProbe=testWalk && std::getenv("CYBRVYBE_AGENT_SESSION") &&
-        std::getenv("CYBRVYBE_CHECK_CAMERA");
-    const bool momentumProbe=testWalk && std::getenv("CYBRVYBE_AGENT_SESSION") &&
-        std::getenv("CYBRVYBE_CHECK_MOMENTUM");
+    const bool cameraProbe=testWalk && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+        aether::envCStr("CYBRVYBE_CHECK_CAMERA");
+    const bool momentumProbe=testWalk && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+        aether::envCStr("CYBRVYBE_CHECK_MOMENTUM");
     // Optional isolated private showcase/test probe for optics, pistol recoil, destruction & vehicles!
-    const bool featureProbe = testWalk && std::getenv("CYBRVYBE_AGENT_SESSION") &&
-        (std::getenv("CYBR_TEST_WEAPON") || std::getenv("CYBR_TEST_DRIVE"));
+    const bool featureProbe = testWalk && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+        (aether::envCStr("CYBR_TEST_WEAPON") || aether::envCStr("CYBR_TEST_DRIVE"));
     static int featureFrame = 0;
     bool featureDrive = false;
     bool featureDriveGas = false;
     if (featureProbe) {
         ++featureFrame;
-        if (const char* wEnv = std::getenv("CYBR_TEST_WEAPON")) {
+        if (const char* wEnv = aether::envCStr("CYBR_TEST_WEAPON")) {
             const int wSlot = std::clamp(std::atoi(wEnv), 0, 3);
             if (featureFrame == 2) {
                 game.equip(wSlot);
-                if (std::getenv("CYBR_TEST_ADS_FP")) {
+                if (aether::envCStr("CYBR_TEST_ADS_FP")) {
                     character.firstPerson = true;
                     if (character.skeletonId < scene.skeletons().size()) scene.setCharacterVisible(character.skeletonId, false);
                 }
-                if (std::getenv("CYBR_TEST_G33")) character.setOpticMagnified(true);
+                if (aether::envCStr("CYBR_TEST_G33")) character.setOpticMagnified(true);
             }
-            if (std::getenv("CYBR_TEST_ADS_FP") && featureFrame >= 4) pad.aim = true;
-            if (const char* fEnv = std::getenv("CYBR_TEST_FIRE_FRAME")) {
+            if (aether::envCStr("CYBR_TEST_ADS_FP") && featureFrame >= 4) pad.aim = true;
+            if (const char* fEnv = aether::envCStr("CYBR_TEST_FIRE_FRAME")) {
                 const int fAt = std::atoi(fEnv);
                 if (featureFrame >= fAt && featureFrame < fAt + 3) pad.fire = true;
             }
         }
-        if (const char* dEnv = std::getenv("CYBR_TEST_DRIVE")) {
+        if (const char* dEnv = aether::envCStr("CYBR_TEST_DRIVE")) {
             featureDrive = true;
             const int dIdx = std::clamp(std::atoi(dEnv), 0, 3);
             if (featureFrame == 2 && vehicles.hasVehicles()) {
                 vehicles.enterVehicleByIndex(dIdx, character.position, character.charYawRad, character.weaponAudio(), true);
                 character.hideWeaponsAndOpticForVehicle(scene);
                 m_wasInVehicle = true;
-                vehicleCockpitView = (std::getenv("CYBR_TEST_COCKPIT") != nullptr);
+                vehicleCockpitView = (aether::envCStr("CYBR_TEST_COCKPIT") != nullptr);
             }
             if (featureFrame >= 10 && featureFrame <= 45) featureDriveGas = true;
         }
@@ -688,7 +689,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             if(street.active() && isla) props.simulate(scene,physics,std::clamp(dt,0.f,.08f));
             character.setWeaponAmmoEmpty(game.slot == 3 && game.ammo[3] == 0);
 
-            static const bool workerEnabled=!std::getenv("IV_SERIAL_TRAFFIC") && !street_perf::baseline;
+            static const bool workerEnabled=!aether::envCStr("IV_SERIAL_TRAFFIC") && !street_perf::baseline;
             const bool wasSeated = vehicles.isInVehicle();
             const auto* tripCar=wasSeated?vehicles.activeVehicle():nullptr;
             const glm::vec3 tripPos=tripCar?glm::vec3(tripCar->x,tripCar->baseY+tripCar->h,tripCar->z):character.position;
@@ -760,15 +761,15 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                 if (pad.stickSprint) vin.horn = true;
                 if (featureDriveGas) { vin.throttle = 0.82f; vin.steer = 0.14f; }
 
-                if (featureDrive && std::getenv("IV_LAMP_VIEW")) {
+                if (featureDrive && aether::envCStr("IV_LAMP_VIEW")) {
                     vin={};
                     if(featureFrame==14) {
                         vin.toggleLights=true;
-                        vin.indicator=std::atoi(std::getenv("IV_LAMP_VIEW"));
+                        vin.indicator=std::atoi(aether::envCStr("IV_LAMP_VIEW"));
                     }
-                    if(std::getenv("IV_LAMP_STOP")) { vin.brake=1.f; vin.handbrake=true; }
+                    if(aether::envCStr("IV_LAMP_STOP")) { vin.brake=1.f; vin.handbrake=true; }
                 }
-                if (featureDrive && std::getenv("CYBR_TEST_DRIFT")) {
+                if (featureDrive && aether::envCStr("CYBR_TEST_DRIFT")) {
                     static float sinceTurn = -1.f;
                     if (featureFrame == 2) sinceTurn = -1.f;
                     if (const auto* car = vehicles.activeVehicle()) {
@@ -797,7 +798,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                         av->steerPivotLocal, av->profile.steeringTiltRad, av->steerWheelAngle,
                         vehicles.isDriverHidden(vehicleCockpitView),vehicles.seatedWeight(),av->profile.kind==4);
                 }
-                destruction.step(scene, physics, dt); timed("damageAndPose");
+                destruction.step(scene, physics, dt, &character.weaponAudio()); timed("damageAndPose");
                 doorPromptText = vehicles.buildPrompt(character.position);
 
                 if (!vehicles.isInVehicle()) {
@@ -1129,7 +1130,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                 }
                 if (!vehicles.isInVehicle()) {
                     if(street.active() && isla) props.pose(scene,physics,character.position,cam.forward(),ci,std::clamp(dt,0.f,.08f));
-                    const bool westTest=testWalk && street_perf::enabled && std::getenv("IV_WEST_INTERIOR");
+                    const bool westTest=testWalk && street_perf::enabled && aether::envCStr("IV_WEST_INTERIOR");
                     if(westTest){
                         ci.moveForward=character.position.x>84.1f?.55f:0.f;
                         ci.sprint=ci.cruiseRun=false;
@@ -1163,11 +1164,11 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                         }
                         },workerEnabled && !vehicles.vehicles().empty());
                         timed("vehicle");
-                        destruction.step(scene, physics, dt); timed("damageAndPose");
+                        destruction.step(scene, physics, dt, &character.weaponAudio()); timed("damageAndPose");
                     } else if (vehicles.hasVehicles()) {
                         vehicles.update(scene, physics, character.weaponAudio(), &destruction, VehicleInput{}, cam,
                                         character.position, character.charYawRad, false, 0.0f, 0.0f, dt);
-                        destruction.step(scene, physics, dt);
+                        destruction.step(scene, physics, dt, &character.weaponAudio());
                     }
                 }
             } else {

@@ -67,6 +67,7 @@ public:
               const std::filesystem::path& assetsDir, std::string& errOut);
     void shutdown();
     bool isReady() const { return m_ready; }
+    bool isRagdoll() const { return m_state == State::Ragdoll; }
 
     void reset(const glm::vec3& spawnPosYUp, float spawnYawRad, double initSpeed = 0.0);
     void syncFromExternalState(const mjtNum* extQpos46, const mjtNum* extQvel45, double floorZ);
