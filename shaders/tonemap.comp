@@ -180,10 +180,15 @@ vec3 applyFroxelVolumetrics(vec3 cPre, vec2 sampleUv, bool doDither) {
     vec3 inscatter = isFiniteVec3(vol.rgb) ? max(vec3(0.0), vol.rgb) : vec3(0.0);
     float trans = (!isnan(vol.a) && !isinf(vol.a)) ? clamp(vol.a, 0.0, 1.0) : 1.0;
 
-    if (sceneDepth > VOL_FAR_DIST && sceneDepth < 400.0 && uSettings.skyExposure > 0.05) {
-        float farD = clamp(sceneDepth - VOL_FAR_DIST, 0.0, 120.0);
-        float farT = exp(-farD * uSettings.fogParams.x * 0.35);
-        inscatter += vec3(0.06, 0.085, 0.115) * ((1.0 - farT) * uSettings.fogParams.z * trans);
+    if (sceneDepth > VOL_FAR_DIST && sceneDepth < 495.0 && uSettings.skyExposure > 0.05) {
+        float farD = clamp(sceneDepth - VOL_FAR_DIST, 0.0, 180.0);
+        float farT = exp(-farD * uSettings.fogParams.x * 0.26);
+        // Scale far aerial haze by physical solar elevation & sky brightness (prevents glowing white mountains at twilight/night!)
+        float dayHaze = smoothstep(0.02, 0.24, uSettings.sunDirIntensity.y)
+                      * clamp(uSettings.sunDirIntensity.w * 0.000008, 0.0, 1.0)
+                      * clamp(uSettings.skyExposure, 0.0, 1.0);
+        vec3 farTint = mix(vec3(0.0014, 0.0022, 0.0044), vec3(0.030, 0.040, 0.056), dayHaze);
+        inscatter += farTint * ((1.0 - farT) * min(uSettings.fogParams.z, 1.0) * trans);
         trans *= farT;
     }
     return cPre * trans + inscatter;

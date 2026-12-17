@@ -170,8 +170,10 @@ vec3 evalSkyFrom(vec3 origin,vec3 rd, bool includeSunDisk) {
     // Explicit zero disables the procedural atmosphere. HDRI remains independently controlled.
     if (uSettings.skyExposure <= 0.0 && sunLux <= 0.0) return vec3(0.0);
     float turbidity = clamp(uSettings.sunColorTurbidity.w, 1.0, 8.0);
-    // Scale to true physical sky cd/m^2 (~3,500-8,000 nits zenith on a 95k lux clear day)
-    float skyScale = max(0.0, uSettings.skyExposure) * (max(15000.0, sunLux) * 0.19);
+    float warmHaze = clamp((turbidity - 2.0) * 0.55, 0.0, 1.0);
+    // Physical sky luminance calibrated to direct sun (0.45*sunLux): crisp ~2,200-4,000 nits clear alpine sky -> 4-6:1 sun/shadow contrast!
+    float clearSkyBalance = mix(0.42, 0.92, warmHaze);
+    float skyScale = max(0.0, uSettings.skyExposure) * (max(15000.0, sunLux) * 0.19 * clearSkyBalance);
 
     // Planetary spherical-shell constants (meters)
     const float R_EARTH = 6360000.0;
@@ -229,24 +231,23 @@ vec3 evalSkyFrom(vec3 origin,vec3 rd, bool includeSunDisk) {
         sumM += atten * dM;
     }
 
-    float warmHaze = clamp((turbidity - 2.0) * 0.55, 0.0, 1.0);
     vec3 rayCol = sumR * betaR * pr;
     // Neutralize excessive deep-blue skylight saturation in hazy daylight atmospheres
     rayCol = mix(rayCol, vec3(luminance(rayCol)) * vec3(1.02, 0.99, 0.94), warmHaze * 0.82);
-    // Keep clear-sky Rayleigh scatter genuinely cyan-blue even when direct sunlight is warm golden
-    vec3 sunTint = mix(vec3(1.0), uSettings.sunColorTurbidity.rgb, mix(0.12, 0.65, warmHaze));
+    // Keep clear-sky Rayleigh scatter true azure-blue even when direct sunlight is warm golden
+    vec3 sunTint = mix(vec3(1.0), uSettings.sunColorTurbidity.rgb, mix(0.16, 0.65, warmHaze));
     vec3 sky = sunTint * (rayCol + sumM * betaM * pm) * 20.0 * skyScale;
 
-    // Physically-based atmospheric multiple scattering (cyan-blue on clear days, neutral daylight on hazy limestone)
-    float sunElevFactor = clamp(sunDir.y * 1.8 + 0.15, 0.05, 1.0);
+    // Physically-based atmospheric multiple scattering (true Rayleigh azure on clear alpine days, neutral daylight on hazy limestone)
+    float sunElevFactor = clamp(sunDir.y * 1.8 + 0.14, 0.06, 1.0);
     float zenithLift = 1.0 + warmHaze * 0.42 * smoothstep(0.18, 0.92, viewDir.y);
-    vec3 msSky = mix(vec3(0.20, 0.68, 1.18), vec3(1.01, 0.98, 0.92), warmHaze)
-               * sunElevFactor * skyScale * mix(0.24, 0.29, warmHaze) * zenithLift;
+    vec3 msSky = mix(vec3(0.34, 0.54, 1.00), vec3(1.01, 0.98, 0.92), warmHaze)
+               * sunElevFactor * skyScale * mix(0.22, 0.29, warmHaze) * zenithLift;
     sky += msSky;
 
-    // Subtle aerial ground bounce near & below horizon
-    vec3 horizonHaze = mix(vec3(0.36, 0.78, 1.12), vec3(0.94, 0.90, 0.84), warmHaze) * sunElevFactor * skyScale * 0.34;
-    vec3 earthBounce = vec3(0.18, 0.16, 0.14) * sunElevFactor * skyScale * 0.75;
+    // Subtle aerial ground bounce near & below horizon (natural atmospheric blue-white horizon, zero neon cyan!)
+    vec3 horizonHaze = mix(vec3(0.60, 0.74, 0.96), vec3(0.94, 0.90, 0.84), warmHaze) * sunElevFactor * skyScale * 0.30;
+    vec3 earthBounce = vec3(0.18, 0.16, 0.14) * sunElevFactor * skyScale * 0.65;
     sky = mix(earthBounce, sky, horizonFade);
     sky = mix(sky, horizonHaze * 0.8 + sky * 0.35, exp(-max(0.0, viewDir.y) * 14.0) * 0.35);
 

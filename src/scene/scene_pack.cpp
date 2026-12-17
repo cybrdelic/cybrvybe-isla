@@ -51,69 +51,69 @@ const std::string* SceneRegistry::findDisplayName(const std::string& slug) const
 const char* applyOutdoorTimeOfDayPreset(SceneEnvironment& env, int presetIdx) {
     const int idx = ((presetIdx % 4) + 4) % 4;
     switch (idx) {
-    case 0: // Golden Morning God Rays (crisp high-Sierra cobalt sky + warm amber crepuscular shafts!)
-        env.sunDir = glm::normalize(glm::vec3(0.42f, 0.23f, -0.88f));
-        env.sunIntensity = 158000.0f;
-        env.sunColor = glm::vec3(1.00f, 0.85f, 0.62f);
-        env.skyTurbidity = 1.55f;
-        env.skyExposure = 0.94f;
-        env.cloudCover = 0.28f;
+    case 0: // Golden Morning (sculptural 3/4 raking golden sun matching Cycles Nishita + silky diagonal forest mist!)
+        env.sunDir = glm::normalize(glm::vec3(0.76f, 0.34f, 0.55f));
+        env.sunIntensity = 210000.0f;
+        env.sunColor = glm::vec3(1.00f, 0.87f, 0.66f);
+        env.skyTurbidity = 1.45f;
+        env.skyExposure = 0.86f;
+        env.cloudCover = 0.24f;
         env.cloudScale = 1.35f;
-        env.cloudOpacity = 0.72f;
-        env.fogDensity = 0.0059f;
-        env.fogHeightFalloff = 0.072f;
-        env.godRayStrength = 1.95f;
-        env.hgG = 0.86f;
-        env.exposureEV100 = 14.05f;
-        env.defaultExpComp = 1.35f;
-        return "01 Golden Morning (God Rays)";
+        env.cloudOpacity = 0.68f;
+        env.fogDensity = 0.0052f;
+        env.fogHeightFalloff = 0.080f;
+        env.godRayStrength = 1.10f;
+        env.hgG = 0.74f;
+        env.exposureEV100 = 14.15f;
+        env.defaultExpComp = 1.15f;
+        return "01 Golden Morning (Raking Sun)";
     case 1: // High Sierra Alpine Noon (crystal-clear blue alpine sky + shimmering creek reflections!)
-        env.sunDir = glm::normalize(glm::vec3(0.28f, 0.74f, -0.61f));
-        env.sunIntensity = 185000.0f;
+        env.sunDir = glm::normalize(glm::vec3(0.45f, 0.76f, 0.46f));
+        env.sunIntensity = 225000.0f;
         env.sunColor = glm::vec3(1.00f, 0.96f, 0.90f);
-        env.skyTurbidity = 1.38f;
-        env.skyExposure = 1.05f;
-        env.cloudCover = 0.22f;
+        env.skyTurbidity = 1.32f;
+        env.skyExposure = 0.95f;
+        env.cloudCover = 0.20f;
         env.cloudScale = 1.40f;
-        env.cloudOpacity = 0.66f;
-        env.fogDensity = 0.0028f;
-        env.fogHeightFalloff = 0.085f;
-        env.godRayStrength = 0.85f;
-        env.hgG = 0.76f;
-        env.exposureEV100 = 14.45f;
-        env.defaultExpComp = 1.45f;
-        return "02 High Sierra Alpine Noon";
-    case 2: // Yosemite Alpenglow Sunset (low blazing rose-amber sun + long dramatic pine shadows!)
-        env.sunDir = glm::normalize(glm::vec3(-0.58f, 0.125f, -0.80f));
-        env.sunIntensity = 135000.0f;
-        env.sunColor = glm::vec3(1.00f, 0.56f, 0.28f);
-        env.skyTurbidity = 2.15f;
-        env.skyExposure = 0.76f;
-        env.cloudCover = 0.38f;
-        env.cloudScale = 1.20f;
-        env.cloudOpacity = 0.78f;
-        env.fogDensity = 0.0061f;
-        env.fogHeightFalloff = 0.068f;
-        env.godRayStrength = 2.15f;
-        env.hgG = 0.87f;
-        env.exposureEV100 = 13.15f;
-        env.defaultExpComp = 1.65f;
-        return "03 Yosemite Alpenglow Sunset";
-    default: // Starry Blue-Hour Twilight (auto-activates vehicle headlights + blazing stone campfire!)
-        env.sunDir = glm::normalize(glm::vec3(-0.52f, 0.032f, -0.85f));
-        env.sunIntensity = 5200.0f;
-        env.sunColor = glm::vec3(0.42f, 0.58f, 1.00f);
-        env.skyTurbidity = 1.50f;
-        env.skyExposure = 0.16f;
-        env.cloudCover = 0.28f;
-        env.cloudScale = 1.25f;
         env.cloudOpacity = 0.64f;
-        env.fogDensity = 0.0085f;
-        env.fogHeightFalloff = 0.075f;
-        env.godRayStrength = 1.60f;
-        env.hgG = 0.84f;
+        env.fogDensity = 0.0022f;
+        env.fogHeightFalloff = 0.085f;
+        env.godRayStrength = 0.55f;
+        env.hgG = 0.70f;
+        env.exposureEV100 = 14.55f;
+        env.defaultExpComp = 1.25f;
+        return "02 High Sierra Alpine Noon";
+    case 2: // Yosemite Alpenglow Sunset (low west-southwest blazing amber sun lighting Half Dome cliffs + slicing across cathedral trunks!)
+        env.sunDir = glm::normalize(glm::vec3(-0.88f, 0.22f, 0.42f));
+        env.sunIntensity = 225000.0f;
+        env.sunColor = glm::vec3(1.00f, 0.56f, 0.24f);
+        env.skyTurbidity = 2.15f;
+        env.skyExposure = 0.82f;
+        env.cloudCover = 0.36f;
+        env.cloudScale = 1.20f;
+        env.cloudOpacity = 0.74f;
+        env.fogDensity = 0.0052f;
+        env.fogHeightFalloff = 0.072f;
+        env.godRayStrength = 1.25f;
+        env.hgG = 0.76f;
+        env.exposureEV100 = 13.40f;
+        env.defaultExpComp = 1.75f;
+        return "03 Yosemite Alpenglow Sunset";
+    default: // Starry Blue-Hour Twilight (sun genuinely below horizon -> ZERO sun flare, rich blue-hour + headlights + campfire!)
+        env.sunDir = glm::normalize(glm::vec3(-0.62f, -0.05f, -0.78f));
+        env.sunIntensity = 0.0f;
+        env.sunColor = glm::vec3(0.35f, 0.48f, 1.00f);
+        env.skyTurbidity = 1.38f;
+        env.skyExposure = 0.78f;
+        env.cloudCover = 0.24f;
+        env.cloudScale = 1.25f;
+        env.cloudOpacity = 0.55f;
+        env.fogDensity = 0.0058f;
+        env.fogHeightFalloff = 0.085f;
+        env.godRayStrength = 1.25f;
+        env.hgG = 0.72f;
         env.exposureEV100 = 11.20f;
-        env.defaultExpComp = 3.25f;
+        env.defaultExpComp = 3.60f;
         return "04 Blue-Hour Twilight (Headlights + Campfire)";
     }
 }

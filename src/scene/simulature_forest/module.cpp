@@ -103,14 +103,21 @@ void load(Scene& scene) {
             water.gpu.normalStrength = 0.16f;
             entry.gpu = water.gpu;
         } else if (name == "PonderosaNeedles") {
-            entry.gpu.flags = 0.25f; // Physical backlit pine-needle scattering in bsdf.glsl
+            entry.gpu.flags = 0.25f; // Physical backlit pine-needle chlorophyll scattering in bsdf.glsl
             entry.gpu.transmission = 0.0f;
             entry.gpu.metallic = 0.0f;
-            entry.gpu.roughness = 0.54f;
+            entry.gpu.roughness = 0.50f;
             setDetailTag(entry.gpu, 7u);
             ++backlitCount;
-        } else if (name == "SierraMeadowGrass" || name == "YosemiteBrackenFern") {
-            entry.gpu.flags = 0.30f; // Translucent backlit meadow grass & feathered bracken fronds
+        } else if (name == "SierraMeadowGrass") {
+            entry.gpu.flags = 0.28f; // Warm golden-wheat / dry Sierra meadow grass translucency (preserves yellow grass patches!)
+            entry.gpu.transmission = 0.0f;
+            entry.gpu.metallic = 0.0f;
+            entry.gpu.roughness = 0.62f;
+            setDetailTag(entry.gpu, 7u);
+            ++backlitCount;
+        } else if (name == "YosemiteBrackenFern") {
+            entry.gpu.flags = 0.30f; // Translucent backlit green bracken fern fronds
             entry.gpu.transmission = 0.0f;
             entry.gpu.metallic = 0.0f;
             entry.gpu.roughness = 0.54f;
@@ -125,17 +132,21 @@ void load(Scene& scene) {
             ++backlitCount;
         } else if (name == "PonderosaJigsawBark") {
             entry.gpu.metallic = 0.0f;
-            entry.gpu.roughness = 0.88f;
+            entry.gpu.roughness = 0.90f;
             entry.gpu.normalStrength = 1.48f;
             setDetailTag(entry.gpu, 0u);
         } else if (name == "YosemiteForestFloor") {
             entry.gpu.metallic = 0.0f;
+            entry.gpu.roughness = 0.92f;
+            entry.gpu.normalStrength = 1.15f;
+            setDetailTag(entry.gpu, 0u);
+        } else if (name == "FallenPineDuff") {
+            entry.gpu.metallic = 0.0f;
             entry.gpu.roughness = 0.88f;
-            entry.gpu.normalStrength = 2.05f;
             setDetailTag(entry.gpu, 0u);
         } else if (name == "SierraGranite") {
             entry.gpu.metallic = 0.0f;
-            entry.gpu.roughness = 0.80f;
+            entry.gpu.roughness = 0.86f;
             entry.gpu.normalStrength = 1.35f;
             setDetailTag(entry.gpu, 0u);
         } else if (name == "PonderosaLimbBark" || name == "SierraDeadwood" || name == "PonderosaPineCones") {
@@ -155,9 +166,9 @@ void load(Scene& scene) {
     env.defaultShutterInv = 250.0f;
     env.defaultISO = 100.0f;
     env.defaultColorGrading = true;
-    env.defaultColorContrast = 1.05f;
-    env.defaultColorSaturation = 1.08f;
-    env.defaultBloomStrength = 0.014f;
+    env.defaultColorContrast = 1.12f;
+    env.defaultColorSaturation = 1.06f;
+    env.defaultBloomStrength = 0.012f;
     env.interactiveRenderScale = 0.67f;
 
     auto atGround = [](f32 x, f32 z, f32 eyeH) -> glm::vec3 {
