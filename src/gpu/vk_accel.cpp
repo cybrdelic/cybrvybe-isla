@@ -1480,7 +1480,7 @@ void VkAccelManager::collectInstances(const Scene& scene, InstanceBatch& batch) 
             }
         }
     };
-    if (street_perf::baseline || mrView.size()<4096 || !isla_vista::coastalStudy(scene)) {
+    if (street_perf::baseline || mrView.size()<4096) {
         vkInstances.clear();
         outInstances.clear();
         batch.staticInputs.clear();
