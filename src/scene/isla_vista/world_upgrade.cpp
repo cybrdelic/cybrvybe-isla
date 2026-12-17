@@ -235,6 +235,7 @@ struct PbrLibrary {
     PbrTexTriplet concrete;
     PbrTexTriplet woodFence;
     PbrTexTriplet coastalBark;
+    PbrTexTriplet palmBark;
     PbrTexTriplet castIron;
     PbrTexTriplet coastalSand;
 };
@@ -277,6 +278,7 @@ PbrLibrary loadPbrLibrary(Scene& scene) {
     queueTriplet("concrete_broom_2k",       lib.concrete);
     queueTriplet("wood_fence_weathered_2k", lib.woodFence);
     queueTriplet("coastal_bark_2k",         lib.coastalBark);
+    queueTriplet("palm_bark_2k",            lib.palmBark);
     queueTriplet("cast_iron_2k",            lib.castIron);
     queueTriplet("coastal_sand_2k",         lib.coastalSand);
 
@@ -2477,9 +2479,9 @@ void build6570WalkInInteriors(Scene& scene, const UpgradeMaterials& M) {
 //     + Bake Fast Geometric Contact & Crevice AO into VertexGPU::color (0.00 ms GPU cost!)
 // =============================================================================
 
-void upgradeAllPalmTrees(Scene& scene) {
-    // Give EVERY palm tree on the entire Del Playa block the exact high-res hero Palm 70 Cortex / Sheath / Filament / Leaf materials
-    // (fixes the 45+ street/yard palms that previously fell back to generic eucalyptus bark & cuticle leaf materials!)
+void upgradeAllPalmTrees(Scene& scene, const PbrLibrary& lib) {
+    // Give EVERY palm tree on the entire Del Playa block the native 2K Simulature v0.3.0 California Fan Palm
+    // cortex PBR maps + hero Palm 70 Sheath / Filament / Leaf materials (fixes all 45+ street & yard palms!).
     const u32 invalidMat = UINT32_MAX;
     const u32 cortexMat  = findSceneMat(scene, "Palm 70 Cortex",   invalidMat);
     const u32 sheathMat  = findSceneMat(scene, "Palm 70 Sheath",   invalidMat);
@@ -2488,6 +2490,18 @@ void upgradeAllPalmTrees(Scene& scene) {
     const u32 springSrc  = findSceneMat(scene, "6570 spring",      invalidMat);
     const u32 backlitSrc = findSceneMat(scene, "6570 backlit",     invalidMat);
     if (cortexMat == invalidMat || canopySrc == invalidMat) return;
+
+    if (lib.palmBark.albedo >= 0 && lib.palmBark.normal >= 0 && lib.palmBark.mr >= 0) {
+        auto& cortex = scene.materials()[cortexMat];
+        cortex.gpu.albedoTex      = lib.palmBark.albedo;
+        cortex.gpu.normalTex      = lib.palmBark.normal;
+        cortex.gpu.mrTex          = lib.palmBark.mr;
+        cortex.gpu.baseColor      = glm::vec4(0.95f, 0.93f, 0.90f, 1.0f);
+        cortex.gpu.metallic       = 0.0f;
+        cortex.gpu.roughness      = 0.88f;
+        cortex.gpu.normalStrength = 1.45f;
+        AETHER_INFO("IslaVistaUpgrade", "Pass E0: Bound native 2K Simulature v0.3.0 california_fan_palm bark onto Palm 70 Cortex");
+    }
 
     // Clone frond materials under distinct names so bindBreeze (which matches "6570 canopy" on "... crown") stays strictly unaffected!
     auto clonePalmLeaf = [&](u32 srcIdx, const char* newName, glm::vec3 tintScale) -> u32 {
@@ -2548,7 +2562,7 @@ void upgradeAllPalmTrees(Scene& scene) {
 }
 
 void upgradeExistingMaterialsAndBakeAO(Scene& scene, const PbrLibrary& lib) {
-    upgradeAllPalmTrees(scene);
+    upgradeAllPalmTrees(scene, lib);
 
     // 1. Bind crisp 2K normal & roughness micro-detail onto low-res 512x512 recycled exterior material families
     //    (Dedicated membrane decks use IV2_RoofGravel.)
