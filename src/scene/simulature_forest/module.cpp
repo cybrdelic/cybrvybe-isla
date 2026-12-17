@@ -139,8 +139,13 @@ void load(Scene& scene) {
             ++backlitCount;
         } else if (name == "PonderosaJigsawBark") {
             entry.gpu.metallic = 0.0f;
-            entry.gpu.roughness = 0.93f;
-            entry.gpu.normalStrength = 1.45f;
+            entry.gpu.roughness = 0.92f;
+            entry.gpu.normalStrength = 1.35f;
+            setDetailTag(entry.gpu, 0u);
+        } else if (name == "YosemiteCedarTimber") {
+            entry.gpu.metallic = 0.0f;
+            entry.gpu.roughness = 0.88f;
+            entry.gpu.normalStrength = 1.15f;
             setDetailTag(entry.gpu, 0u);
         } else if (name == "YosemiteForestFloor") {
             entry.gpu.metallic = 0.0f;
