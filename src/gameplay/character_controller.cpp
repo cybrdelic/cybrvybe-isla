@@ -719,12 +719,13 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
 
         const bool useStrafe = strafeLock || input.strafeLock || firstPerson;
         const bool street = scene.activeShowcase()==ShowcaseSceneId::IslaVista;
-        const f32 walkSpd    = useZeroRootPolicy ? 1.55f : walkSpeed;
-        const f32 jogSpd     = street ? 3.75f : 2.65f;
-        const f32 sprintSpd  = useZeroRootPolicy ? 4.05f : std::min(sprintSpeed, street ? 6.35f : 4.05f);
-        const f32 backSpd    = street && !useZeroRootPolicy ? (input.weaponAds ? 1.25f : 1.65f) : 0.95f;
-        const f32 strafeSpd  = useZeroRootPolicy ? 1.10f : (street ? (input.weaponAds ? 1.45f : 1.95f) : 0.90f);
-        const f32 maxWz      = useZeroRootPolicy ? 2.20f : (street ? 7.20f : 2.60f);
+        const bool openWorld = street || (scene.activeShowcase()==ShowcaseSceneId::SimulatureForest);
+        const f32 walkSpd    = useZeroRootPolicy ? 1.55f : (openWorld && !street ? 2.10f : walkSpeed);
+        const f32 jogSpd     = openWorld ? 3.85f : 2.65f;
+        const f32 sprintSpd  = useZeroRootPolicy ? 4.05f : (street ? std::min(sprintSpeed, 6.35f) : (openWorld ? 6.25f : std::min(sprintSpeed, 4.05f)));
+        const f32 backSpd    = openWorld && !useZeroRootPolicy ? (input.weaponAds ? 1.25f : 1.75f) : 0.95f;
+        const f32 strafeSpd  = useZeroRootPolicy ? 1.10f : (openWorld ? (input.weaponAds ? 1.45f : 2.05f) : 0.90f);
+        const f32 maxWz      = useZeroRootPolicy ? 2.20f : (openWorld ? 7.20f : 2.60f);
 
         f32 vTgt  = 0.0f;
         f32 vyTgt = 0.0f;
@@ -734,10 +735,10 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
             // Combat / First-Person Strafe-Lock: character tracks aim heading (or camera heading), W/S = fwd/backpedal, A/D = true lateral strafe!
             const f32 targetFaceYaw = input.hasAimYawOverride ? input.aimYawOverrideRad : camYawRad;
             f32 yawErr = wrapAnglePi(targetFaceYaw - charYawRad);
-            wzTgt = std::clamp(yawErr * (street ? 10.5f : 3.4f), -maxWz, maxWz);
+            wzTgt = std::clamp(yawErr * (openWorld ? 10.5f : 3.4f), -maxWz, maxWz);
             f32 fwdIn = std::clamp(input.moveForward, -1.0f, 1.0f);
             f32 rgtIn = std::clamp(input.moveRight,   -1.0f, 1.0f);
-            const f32 fwdCap = input.weaponAds ? 1.80f : (input.sprint ? sprintSpd : (input.cruiseRun ? 3.05f : (street ? 2.35f : walkSpd)));
+            const f32 fwdCap = input.weaponAds ? 1.80f : (input.sprint ? sprintSpd : (input.cruiseRun ? 3.20f : (openWorld ? 2.45f : walkSpd)));
             if (fwdIn >= 0.0f) {
                 vTgt = fwdIn * fwdCap;
             } else {
@@ -757,9 +758,9 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
                 wzTgt = std::clamp(yawErr * 2.6f, -pivotWzLim, pivotWzLim);
                 f32 align = (absYaw > 1.65f) ? 0.0f : std::max(0.32f, std::pow(std::max(0.0f, std::cos(absYaw)), 0.85f));
                 vTgt = maxSpd * moveMag * align;
-            } else if (street) {
-                // Smooth athletic plant-and-cut steering (eliminates 773 deg/s snap-spins & backward ice-skating on sharp reversals!)
-                const f32 cutAlign = glm::mix(0.42f, 1.0f, std::clamp(0.5f + 0.5f * std::cos(absYaw), 0.0f, 1.0f));
+            } else if (openWorld) {
+                // Smooth athletic plant-and-cut steering (eliminates sluggish sticky turning & backward ice-skating on sharp reversals!)
+                const f32 cutAlign = glm::mix(0.45f, 1.0f, std::clamp(0.5f + 0.5f * std::cos(absYaw), 0.0f, 1.0f));
                 const glm::vec3 desiredVel = moveDir * (maxSpd * moveMag * cutAlign);
                 const glm::vec3 charFwd(std::sin(charYawRad), 0.0f, std::cos(charYawRad));
                 const glm::vec3 charLeft(std::cos(charYawRad), 0.0f, -std::sin(charYawRad));

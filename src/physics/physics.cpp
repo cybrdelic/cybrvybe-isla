@@ -297,7 +297,9 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
             "leaf", "leaves", "foliage", "bush", "shrub", "fern", "plant", "grass",
             "ivy", "vine", "palm", "frond", "branch", "twig", "canopy", "weed", "flower",
             "seedling", "twosided", "translucent", "mosscluster", "mi_moss", "berries",
-            "curtain", "drape", "fabric", "cloth", "eyelash"
+            "curtain", "drape", "fabric", "cloth", "eyelash",
+            "duff", "needle", "litter", "pinecone", "mushroom", "conk", "sedge", "rush",
+            "lichen", "mycel", "sapling", "wildflower", "creekfoam", "undergroundroot", "forestmoss"
         };
         // Keep chair, deck chair and armchair solid even in multiword material
         // names. Imported hair cards can carry a prefix (for example VitHair).

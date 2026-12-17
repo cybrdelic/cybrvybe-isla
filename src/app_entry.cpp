@@ -17,6 +17,7 @@
 #include "gameplay/coastal_cycle.hpp"
 #include "scene/isla_vista/navigation.hpp"
 #include "scene/isla_vista/agent_views.hpp"
+#include "scene/simulature_forest/module.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -1566,6 +1567,18 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                     } else {
                         std::printf("ERR usage_tod_<0..3>\n");
                     }
+                } else if (cmd == "xray") {
+                    int xon = 0;
+                    if (iss >> xon) {
+                        bool ok = simulature_forest::setMyceliumXRay(scene, xon != 0);
+                        if (ok) {
+                            renderer.syncSceneResources(scene);
+                            renderer.resetCacheAndExposure(camera.computeManualEV100());
+                        }
+                        std::printf("%s xray %d\n", ok ? "OK" : "ERR", xon != 0 ? 1 : 0);
+                    } else {
+                        std::printf("ERR usage_xray_<0|1>\n");
+                    }
                 } else if (cmd == "reload") {
                     bool ok = renderer.reloadShaders();
                     f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
@@ -2347,6 +2360,19 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         street_perf::split("input");
         const bool menuPaused = controller.street.active() && controller.game.paused();
         const bool winFocused = (glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0);
+        // Live Subsurface Mycelium & Root X-Ray toggle (`M` key) in Simulature Yosemite Forest!
+        {
+            static bool s_mycelKeyPrev = false;
+            const bool mDown = winFocused && !ImGui::GetIO().WantTextInput
+                && scene.activeShowcase() == ShowcaseSceneId::SimulatureForest
+                && (glfwGetKey(window, GLFW_KEY_M) == GLFW_PRESS);
+            if (mDown && !s_mycelKeyPrev) {
+                simulature_forest::setMyceliumXRay(scene, !simulature_forest::isMyceliumXRayEnabled());
+                renderer.syncSceneResources(scene);
+                renderer.requestDlssReset();
+            }
+            s_mycelKeyPrev = mDown;
+        }
         controller.character.weaponAudio().setMuted(menuPaused || !controller.playMode || !winFocused);
         if (!menuPaused) totalTime += dt;
         bool modifiersActive = !menuPaused && modifiers.update(scene, camera, physics, settings, dt, actions);
