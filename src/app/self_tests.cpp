@@ -1154,10 +1154,9 @@ bool runEngineSelfTests() {
         rScene.registry().emplace<PrevTransform>(glassEnt, PrevTransform{glm::mat4(1.0f)});
         rScene.registry().emplace<MeshRenderer>(glassEnt, MeshRenderer{twinGlassId, glassMatId, true, true, true, true});
 
+        u32 stuccoChunkCount = 0u, glassPaneCount = 0u;
 #ifdef AETHER_WITH_ISLA_VISTA
         isla_vista::partitionLargeDestructibleMeshes(rScene);
-
-        u32 stuccoChunkCount = 0u, glassPaneCount = 0u;
         for (Entity e : rScene.registry().view<MeshRenderer>()) {
             const auto& mr = rScene.registry().get<MeshRenderer>(e);
             const auto& m = rScene.meshes()[mr.meshId];
