@@ -80,12 +80,16 @@ def locate_studio_exe() -> Path:
 
 
 def run_shot(exe: Path, slug: str, n_frames: int, env_extra: dict, kino_spec: str | None,
-             preset: int, preview: bool) -> list[Path]:
+             preset: int, preview: bool, resume: bool = False) -> list[Path]:
     warmup = 28
     shot_dir = (PREVIEW_DIR if preview else (SEQ_DIR / slug))
     shot_dir.mkdir(parents=True, exist_ok=True)
     if not preview:
-        for old in shot_dir.glob("f_*.png"):
+        existing = sorted(shot_dir.glob("f_*.png"))
+        if resume and len(existing) >= n_frames:
+            print(f"=== [{slug}] RESUMED ({len(existing)}/{n_frames}f cached) ===", flush=True)
+            return existing[:n_frames]
+        for old in existing:
             old.unlink()
 
     env = os.environ.copy()
@@ -317,6 +321,7 @@ def encode_trailer(all_frames: list[Path], shot_bounds: list[tuple[str, float, f
 
 def main() -> None:
     preview = "--preview-stills" in sys.argv
+    resume = "--resume" in sys.argv
     only_set: set[str] | None = None
     if "--only" in sys.argv:
         idx = sys.argv.index("--only")
@@ -329,7 +334,7 @@ def main() -> None:
     for slug, n_frames, env_extra, kino_spec, preset in SHOTS:
         if only_set is not None and slug not in only_set:
             continue
-        frames = run_shot(exe, slug, n_frames, env_extra, kino_spec, preset, preview)
+        frames = run_shot(exe, slug, n_frames, env_extra, kino_spec, preset, preview, resume=resume)
         all_frames.extend(frames)
         shot_bounds.append((slug, cursor_f / FPS, (cursor_f + len(frames)) / FPS))
         cursor_f += len(frames)
