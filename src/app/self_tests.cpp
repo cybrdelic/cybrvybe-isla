@@ -2,7 +2,10 @@
 #include "core/job_system.hpp"
 #include "core/log.hpp"
 #include "core/surface_types.hpp"
+#include "scene/world_module.hpp"
+#ifdef AETHER_WITH_ISLA_VISTA
 #include "scene/isla_vista/destructible_chunker.hpp"
+#endif
 #include "gameplay/camera.hpp"
 #include "gameplay/controller.hpp"
 #include "gameplay/destruction.hpp"
@@ -458,19 +461,31 @@ bool runEngineSelfTests() {
 
     // 4d. Pure-CPU Real Physics-Based Structural Internals, Portal Carving & Zero-Full-Rebuild Destruction Test
     {
-        // (a) Verify Isla Vista pure-CPU architectural blueprints (6570 East/West + 52 Del Playa houses)
+        ensureBuiltInWorldsRegistered();
         BlueprintRegistry bpReg;
-        bpReg.buildForIslaVista();
-        if (bpReg.buildings().size() < 54u || bpReg.totalBayCount() < 400u) {
-            AETHER_ERROR("SelfTest", "BlueprintRegistry::buildForIslaVista insufficient coverage (%zu blds, %zu bays)",
-                bpReg.buildings().size(), bpReg.totalBayCount());
-            return false;
+        if (const IWorldModule* ivMod = WorldRegistry::instance().find(ShowcaseSceneId::IslaVista)) {
+            ivMod->buildStructuralBlueprints(bpReg);
+            if (bpReg.buildings().size() < 54u || bpReg.totalBayCount() < 400u) {
+                AETHER_ERROR("SelfTest", "World structural blueprints insufficient coverage (%zu blds, %zu bays)",
+                    bpReg.buildings().size(), bpReg.totalBayCount());
+                return false;
+            }
+        } else {
+            // World-free standalone engine blueprint coverage test (synthetic 2-story timber/stucco + slab structure)
+            const u32 bi = bpReg.addBuilding("EngineTest_Building");
+            auto& b = bpReg.buildings()[bi];
+            bpReg.addWallBays(b, bi, {91.22f, -0.20f, 14.32f}, {100.24f, -0.20f, 14.32f}, 3.04f, {0, 0, 1},
+                              WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f,
+                              {{2.08f, 3.76f, 1.08f, 2.40f, false}}, false);
+            bpReg.addWallBays(b, bi, {78.52f, -0.25f, 1.64f}, {78.52f, -0.25f, 11.18f}, 3.05f, {-1, 0, 0},
+                              WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, true);
+            bpReg.addSlabBay(b, bi, {91.28f, -0.82f, 1.10f}, {100.18f, -0.36f, 14.26f}, WallArchetype::ConcreteFootingSlab);
         }
         StructuralBay* eastFront = bpReg.findBay({94.0f, 1.4f, 14.32f}, {0.0f, 0.0f, 1.0f});
         StructuralBay* westWet   = bpReg.findBay({78.52f, 1.4f, 6.50f}, {-1.0f, 0.0f, 0.0f});
         StructuralBay* eastSlab  = bpReg.findBay({95.0f, -0.34f, 6.0f}, {0.0f, 1.0f, 0.0f});
         if (!eastFront || !westWet || !eastSlab) {
-            AETHER_ERROR("SelfTest", "BlueprintRegistry::findBay missed hero 6570 bays (east=%d west=%d slab=%d)",
+            AETHER_ERROR("SelfTest", "BlueprintRegistry::findBay missed test bays (east=%d west=%d slab=%d)",
                 eastFront ? 1 : 0, westWet ? 1 : 0, eastSlab ? 1 : 0);
             return false;
         }
@@ -907,11 +922,31 @@ bool runEngineSelfTests() {
             return false;
         }
 
-        // (2) Verify Intact 6570 Del Playa East Wing CSR Sparse 3D Timoshenko DSM Stability
+        // (2) Verify Intact 2-Story CSR Sparse 3D Timoshenko DSM Stability
+        auto populatePhase4Blueprints = [](BlueprintRegistry& reg) {
+            if (const IWorldModule* ivMod = WorldRegistry::instance().find(ShowcaseSceneId::IslaVista)) {
+                ivMod->buildStructuralBlueprints(reg);
+                return;
+            }
+            reg.clear();
+            const u32 bi = reg.addBuilding("EngineTest_2Story");
+            auto& b = reg.buildings()[bi];
+            const f32 x0 = 91.22f, x1 = 100.24f, z0 = 1.04f, z1 = 14.32f;
+            reg.addWallBays(b, bi, {x0, -0.20f, z1}, {x1, -0.20f, z1}, 3.04f, {0, 0, 1}, WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
+            reg.addWallBays(b, bi, {x1, -0.20f, z0}, {x0, -0.20f, z0}, 3.04f, {0, 0, -1}, WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
+            reg.addWallBays(b, bi, {x1, -0.20f, z1}, {x1, -0.20f, z0}, 3.04f, {1, 0, 0}, WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
+            reg.addWallBays(b, bi, {x0, -0.20f, z0}, {x0, -0.20f, z1}, 3.04f, {-1, 0, 0}, WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
+            reg.addWallBays(b, bi, {x0, 2.95f, z1}, {x1, 2.95f, z1}, 2.69f, {0, 0, 1}, WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
+            reg.addWallBays(b, bi, {x1, 2.95f, z0}, {x0, 2.95f, z0}, 2.69f, {0, 0, -1}, WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
+            reg.addWallBays(b, bi, {x1, 2.95f, z1}, {x1, 2.95f, z0}, 2.69f, {1, 0, 0}, WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
+            reg.addWallBays(b, bi, {x0, 2.95f, z0}, {x0, 2.95f, z1}, 2.69f, {-1, 0, 0}, WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
+            reg.addSlabBay(b, bi, {93.25f, 2.84f, 1.20f}, {99.98f, 2.95f, 14.16f}, WallArchetype::FloorJoistDeck);
+            reg.addSlabBay(b, bi, {91.28f, -0.82f, 1.10f}, {100.18f, -0.36f, 14.26f}, WallArchetype::ConcreteFootingSlab);
+        };
         BlueprintRegistry ivReg;
-        ivReg.buildForIslaVista();
-        if (ivReg.buildings().empty() || ivReg.buildings()[0].name != "6570_East") {
-            AETHER_ERROR("SelfTest", "Phase 4 failed to locate 6570_East blueprint");
+        populatePhase4Blueprints(ivReg);
+        if (ivReg.buildings().empty()) {
+            AETHER_ERROR("SelfTest", "Phase 4 failed to locate primary test building blueprint");
             return false;
         }
         BuildingStructuralSolver dsm6570;
@@ -919,12 +954,12 @@ bool runEngineSelfTests() {
         const StructuralSolveResult intactRes = dsm6570.solve();
         if (!intactRes.converged || intactRes.dofCount < 120u || intactRes.maxUtilization >= 0.58f ||
             !intactRes.detachedBayIndices.empty()) {
-            AETHER_ERROR("SelfTest", "Phase 4 intact 6570_East DSM invalid (conv=%d dof=%u maxU=%.3f detached=%zu)",
+            AETHER_ERROR("SelfTest", "Phase 4 intact DSM invalid (conv=%d dof=%u maxU=%.3f detached=%zu)",
                 intactRes.converged ? 1 : 0, intactRes.dofCount, intactRes.maxUtilization, intactRes.detachedBayIndices.size());
             return false;
         }
 
-        // (3) End-to-End Cascading Collapse: 1,850 kg Vehicle Rams 6570_East SW 1F Corner Bearing Walls!
+        // (3) End-to-End Cascading Collapse: 1,850 kg Vehicle Rams SW 1F Corner Bearing Walls!
         auto p4ScenePtr = std::make_unique<Scene>();
         auto& p4Scene = *p4ScenePtr;
         MaterialEntry flMat{}; flMat.name = "P4_GroundConcrete"; flMat.gpu.baseColor = {0.5f,0.5f,0.5f,1.0f};
@@ -936,9 +971,9 @@ bool runEngineSelfTests() {
         p4Scene.registry().emplace<Transform>(groundEnt, Transform{{96.0f, -0.58f, 8.0f}, glm::quat(1,0,0,0), {1,1,1}});
         p4Scene.registry().emplace<MeshRenderer>(groundEnt, MeshRenderer{groundId, flMatId, true, true, true, true});
 
-        // Place a discrete 2F exterior wall panel inside 6570_East's SW corner bay to verify zero floating severed walls!
+        // Place a discrete 2F exterior wall panel inside SW corner bay to verify zero floating severed walls!
         MeshData upperWall = procedural::createBox({2.4f, 2.4f, 0.20f});
-        upperWall.name = "6570_SW_2F_WallPanel";
+        upperWall.name = "Test_SW_2F_WallPanel";
         const u32 upperWallId = p4Scene.addMesh(std::move(upperWall));
         Entity upperWallEnt = p4Scene.registry().create();
         p4Scene.registry().emplace<Transform>(upperWallEnt, Transform{{92.4f, 4.25f, 14.24f}, glm::quat(1,0,0,0), {1,1,1}});
@@ -947,7 +982,7 @@ bool runEngineSelfTests() {
         auto p4DestrPtr = std::make_unique<DestructionSystem>();
         auto& p4Destr = *p4DestrPtr;
         p4Destr.ensurePools(p4Scene);
-        p4Destr.blueprints().buildForIslaVista();
+        populatePhase4Blueprints(p4Destr.blueprints());
         p4Destr.focus({92.5f, 1.5f, 13.5f});
 
         auto p4PhysPtr = std::make_unique<PhysicsWorld>();
@@ -1119,6 +1154,7 @@ bool runEngineSelfTests() {
         rScene.registry().emplace<PrevTransform>(glassEnt, PrevTransform{glm::mat4(1.0f)});
         rScene.registry().emplace<MeshRenderer>(glassEnt, MeshRenderer{twinGlassId, glassMatId, true, true, true, true});
 
+#ifdef AETHER_WITH_ISLA_VISTA
         isla_vista::partitionLargeDestructibleMeshes(rScene);
 
         u32 stuccoChunkCount = 0u, glassPaneCount = 0u;
@@ -1139,6 +1175,7 @@ bool runEngineSelfTests() {
             AETHER_ERROR("SelfTest", "Spatial chunker/glass splitter failed (stuccoChunks=%u glassPanes=%u)", stuccoChunkCount, glassPaneCount);
             return false;
         }
+#endif
 
         // (3) Palm trunk MUST be solid to raycasts; palm frond MUST be pass-through!
         MeshData trunkM = procedural::createBox({0.35f, 4.0f, 0.35f});

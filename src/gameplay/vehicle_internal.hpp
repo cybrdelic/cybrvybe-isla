@@ -4,7 +4,6 @@
 #include "core/street_perf.hpp"
 #include "core/log.hpp"
 #include "core/job_system.hpp"
-#include "gameplay/del_playa_route.hpp"
 #include "gameplay/vehicle_sim.hpp"
 #include "gameplay/trial_store.hpp"
 #include "gameplay/vehicle_dynamics.hpp"
@@ -50,7 +49,7 @@ void damageCorner(DrivableVehicle& v, glm::vec2 localHit, float sev);
 void resolvePairs(std::vector<DrivableVehicle>& cars, WeaponAudioEngine& audio,
                   void (*onDamage)(DrivableVehicle&, glm::vec2, glm::vec2, float, float, void*) = nullptr,
                   void* context = nullptr);
-VehicleInput driveRoute(DrivableVehicle& v, const VehicleManager& cars, glm::vec3 player, float dt);
+VehicleInput driveRoute(DrivableVehicle& v, const VehicleManager& cars, const RoadCorridor* road, glm::vec3 player, float dt);
 
 } // namespace veh_detail
 } // namespace aether

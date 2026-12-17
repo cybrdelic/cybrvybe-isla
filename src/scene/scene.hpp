@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "ecs/ecs.hpp"
 #include "scene/material.hpp"
+#include "scene/world_module.hpp"
 #include "scene/mesh.hpp"
 #include "scene/tire_traces.hpp"
 #include "scene/skeleton.hpp"
@@ -554,6 +555,11 @@ public:
     const SceneEnvironment& environment() const { return m_env; }
 
     ShowcaseSceneId activeShowcase() const { return m_activeShowcase; }
+    const WorldProfile& worldProfile() const { return m_worldProfile; }
+    IWorldModule* activeWorldModule() const { return m_activeWorldModule; }
+    const RoadCorridor* activeRoadCorridor() const { return m_activeWorldModule ? m_activeWorldModule->roadCorridor() : nullptr; }
+    bool isCoastalStudy() const { return m_activeWorldModule && m_activeWorldModule->isCoastalStudy(*this); }
+    bool isWorldWeatherEnabled() const { return m_activeWorldModule && m_activeWorldModule->isWeatherEnabled(); }
     u32 clearVersion() const { return m_clearVersion; }
     u32 topologyVersion() const { return m_topologyVersion; }
     u32 transformVersion() const { return m_transformVersion + m_visualVersion; }
@@ -879,6 +885,8 @@ private:
     f32 m_occupantRadius = 0;
     std::vector<InteractiveDoor> m_interactiveDoors;
     std::vector<Entity> m_interactiveDoorEntities;
+    WorldProfile m_worldProfile;
+    IWorldModule* m_activeWorldModule = nullptr;
 };
 
 } // namespace aether

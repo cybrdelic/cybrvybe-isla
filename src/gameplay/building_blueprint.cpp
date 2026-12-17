@@ -130,158 +130,20 @@ void BlueprintRegistry::addSlabBay(BuildingStructuralBlueprint& bld, u32 bldIdx,
     }
 }
 
-void BlueprintRegistry::buildForIslaVista() {
-    m_buildings.clear();
-    m_nextBayId = 1u;
-
-    auto newBuilding = [&](const std::string& name) -> u32 {
-        BuildingStructuralBlueprint b{};
-        b.name = name;
-        b.boundsMin = glm::vec3(1e9f);
-        b.boundsMax = glm::vec3(-1e9f);
-        const u32 idx = static_cast<u32>(m_buildings.size());
-        m_buildings.push_back(std::move(b));
-        return idx;
-    };
-
-    // =========================================================================
-    // 1. HERO BUILDING: 6570 DEL PLAYA EAST WING (exact Pass D world_upgrade.cpp coordinates!)
-    //    Exterior stucco: X[91.22..100.24], Z[1.04..14.32]; Interior drywall: X[91.44..99.98], Z[1.20..14.16]
-    //    1F Y[-0.20..2.84], Floor joist plenum Y[2.84..2.95], 2F Y[2.95..5.64], Concrete slab Y[-0.82..-0.335]
-    // =========================================================================
-    {
-        const u32 bi = newBuilding("6570_East");
-        auto& b = m_buildings[bi];
-        const f32 x0 = 91.22f, x1 = 100.24f, z0 = 1.04f, z1 = 14.32f;
-
-        // 1F Exterior Walls (2x6 California Type V-B framing, 16" OC studs, authentic openings!)
-        // Front South-facing wall (Z=z1, outNormal=+Z): Window SJ4 X[93.30..94.98] Y[0.90..2.19], Slider SJ5 X[96.40..98.43] Y[0..2.24]
-        addWallBays(b, bi, {x0, -0.20f, z1}, {x1, -0.20f, z1}, 3.04f, {0, 0, 1},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f,
-                    {{93.30f - x0, 94.98f - x0, 1.08f, 2.40f, false},
-                     {96.40f - x0, 98.43f - x0, 0.00f, 2.44f, true}}, false);
-        // Back North wall (Z=z0, outNormal=-Z)
-        addWallBays(b, bi, {x1, -0.20f, z0}, {x0, -0.20f, z0}, 3.04f, {0, 0, -1},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
-        // East wall (X=x1, outNormal=+X)
-        addWallBays(b, bi, {x1, -0.20f, z1}, {x1, -0.20f, z0}, 3.04f, {1, 0, 0},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
-        // West breezeway wall (X=x0, outNormal=-X): Side entry door Z[8.60..9.56] Y[0..1.98]
-        addWallBays(b, bi, {x0, -0.20f, z0}, {x0, -0.20f, z1}, 3.04f, {-1, 0, 0},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f,
-                    {{8.60f - z0, 9.56f - z0, 0.00f, 2.18f, true}}, false);
-
-        // 2F Exterior Walls (Y[2.95..5.64])
-        // Front 2F wall (Window SJ6 X[93.30..94.98], Balcony Slider SJ7 X[96.40..98.43])
-        addWallBays(b, bi, {x0, 2.95f, z1}, {x1, 2.95f, z1}, 2.69f, {0, 0, 1},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f,
-                    {{93.30f - x0, 94.98f - x0, 1.07f, 2.39f, false},
-                     {96.40f - x0, 98.43f - x0, 0.00f, 2.43f, true}}, false);
-        addWallBays(b, bi, {x1, 2.95f, z0}, {x0, 2.95f, z0}, 2.69f, {0, 0, -1},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
-        addWallBays(b, bi, {x1, 2.95f, z1}, {x1, 2.95f, z0}, 2.69f, {1, 0, 0},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
-        addWallBays(b, bi, {x0, 2.95f, z0}, {x0, 2.95f, z1}, 2.69f, {-1, 0, 0},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
-
-        // 1F-to-2F 2x10 Floor Joist Plenum (Y[2.84..2.95]) & tight building-footprint RC Foundation Slab (never protruding under yards/grass!)
-        addSlabBay(b, bi, {93.25f, 2.84f, 1.20f}, {99.98f, 2.95f, 14.16f}, WallArchetype::FloorJoistDeck);
-        addSlabBay(b, bi, {91.28f, -0.82f, 1.10f}, {100.18f, -0.36f, 14.26f}, WallArchetype::ConcreteFootingSlab);
-    }
-
-    // =========================================================================
-    // 2. HERO BUILDING: 6570 DEL PLAYA WEST WING (Kitchen/Dining 1F + Studio Loft 2F)
-    //    Exterior: X[78.52..87.14], Z[1.64..11.18]; Interior: X[78.68..86.98], Z[1.80..11.02]
-    //    West wall X=78.52 is a WET WALL (galley kitchen plumbing copper/PVC risers!)
-    // =========================================================================
-    {
-        const u32 bi = newBuilding("6570_West");
-        auto& b = m_buildings[bi];
-        const f32 x0 = 78.52f, x1 = 87.14f, z0 = 1.64f, z1 = 11.18f;
-
-        // 1F Front wall (Slider SJ0 X[79.58..81.52], Window SJ1 X[83.34..85.18])
-        addWallBays(b, bi, {x0, -0.25f, z1}, {x1, -0.25f, z1}, 3.05f, {0, 0, 1},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f,
-                    {{79.58f - x0, 81.52f - x0, 0.00f, 2.43f, true},
-                     {83.34f - x0, 85.18f - x0, 1.07f, 2.39f, false}}, false);
-        addWallBays(b, bi, {x1, -0.25f, z0}, {x0, -0.25f, z0}, 3.05f, {0, 0, -1},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
-        // West kitchen wet wall (X=x0, outNormal=-X): Kitchen sink window Z[5.70..8.35] + PRESSURIZED WATER PIPES!
-        addWallBays(b, bi, {x0, -0.25f, z0}, {x0, -0.25f, z1}, 3.05f, {-1, 0, 0},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f,
-                    {{5.70f - z0, 8.35f - z0, 1.10f, 2.33f, false}}, true);
-        // East breezeway wall (X=x1, outNormal=+X): Side entry door Z[8.60..9.56]
-        addWallBays(b, bi, {x1, -0.25f, z1}, {x1, -0.25f, z0}, 3.05f, {1, 0, 0},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f,
-                    {{z1 - 9.56f, z1 - 8.60f, 0.00f, 2.21f, true}}, false);
-
-        // 2F Exterior Walls (Y[2.88..5.56])
-        addWallBays(b, bi, {x0, 2.88f, z1}, {x1, 2.88f, z1}, 2.68f, {0, 0, 1},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f,
-                    {{79.58f - x0, 81.52f - x0, 0.00f, 2.44f, true},
-                     {83.34f - x0, 85.18f - x0, 1.08f, 2.40f, false}}, false);
-        addWallBays(b, bi, {x1, 2.88f, z0}, {x0, 2.88f, z0}, 2.68f, {0, 0, -1},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
-        addWallBays(b, bi, {x0, 2.88f, z0}, {x0, 2.88f, z1}, 2.68f, {-1, 0, 0},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, true);
-        addWallBays(b, bi, {x1, 2.88f, z1}, {x1, 2.88f, z0}, 2.68f, {1, 0, 0},
-                    WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, {}, false);
-
-        addSlabBay(b, bi, {78.68f, 2.80f, 1.80f}, {85.25f, 2.88f, 11.02f}, WallArchetype::FloorJoistDeck);
-        addSlabBay(b, bi, {78.58f, -0.82f, 1.70f}, {87.08f, -0.36f, 11.12f}, WallArchetype::ConcreteFootingSlab);
-    }
-
-    // =========================================================================
-    // 3. ALL 52 SURVEYED DEL PLAYA COASTAL HOUSES (from roof_envelopes.inc)
-    //    Procedural CPU-only structural blueprints -> 0 B VRAM until damaged!
-    // =========================================================================
-    struct EnvelopeRow {
-        const char* id;
-        const char* roofMat;
-        const char* renderMat;
-        f32 x0, x1, z0, z1, base, eave, rise;
-        bool acrossZ;
-    };
-    static constexpr EnvelopeRow kEnvelopes[] = {
-#include "scene/isla_vista/roof_envelopes.inc"
-    };
-
-    for (const auto& env : kEnvelopes) {
-        const u32 bi = newBuilding(std::string("DP_") + env.id);
-        auto& b = m_buildings[bi];
-        const f32 yBase = -0.34f;
-        const f32 totalH = std::max(2.6f, env.base - yBase);
-        const int stories = (totalH > 4.6f) ? 2 : 1;
-        const f32 storyH = totalH / static_cast<f32>(stories);
-        // roof_envelopes.inc stores exact exterior stucco wall planes (completeRoof adds +0.45m eaves outside them)!
-        const f32 wx0 = env.x0, wx1 = env.x1;
-        const f32 wz0 = env.z0, wz1 = env.z1;
-
-        // Reinforced concrete foundation slab strictly beneath actual house footprint
-        addSlabBay(b, bi, {wx0 + 0.08f, -0.82f, wz0 + 0.08f},
-                          {wx1 - 0.08f, yBase - 0.04f, wz1 - 0.08f}, WallArchetype::ConcreteFootingSlab);
-
-        for (int st = 0; st < stories; ++st) {
-            const f32 y0 = yBase + static_cast<f32>(st) * storyH;
-            const std::vector<WallOpening> noFakeOps;
-            addWallBays(b, bi, {wx0, y0, wz1}, {wx1, y0, wz1}, storyH, {0, 0, 1},
-                        WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, noFakeOps, false);
-            addWallBays(b, bi, {wx1, y0, wz0}, {wx0, y0, wz0}, storyH, {0, 0, -1},
-                        WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, noFakeOps, false);
-            addWallBays(b, bi, {wx1, y0, wz1}, {wx1, y0, wz0}, storyH, {1, 0, 0},
-                        WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, noFakeOps, true);
-            addWallBays(b, bi, {wx0, y0, wz0}, {wx0, y0, wz1}, storyH, {-1, 0, 0},
-                        WallArchetype::WoodFrameExterior2x6, 0.022f, 0.140f, 0.013f, noFakeOps, false);
-        }
-    }
+u32 BlueprintRegistry::addBuilding(const std::string& name) {
+    BuildingStructuralBlueprint b{};
+    b.name = name;
+    b.boundsMin = glm::vec3(1e9f);
+    b.boundsMax = glm::vec3(-1e9f);
+    const u32 idx = static_cast<u32>(m_buildings.size());
+    m_buildings.push_back(std::move(b));
+    return idx;
 }
 
 void BlueprintRegistry::buildForScene(const Scene& scene) {
-    if (scene.activeShowcase() == ShowcaseSceneId::IslaVista) {
-        buildForIslaVista();
-    } else {
-        m_buildings.clear();
-        m_nextBayId = 1u;
+    clear();
+    if (auto* world = scene.activeWorldModule()) {
+        world->buildStructuralBlueprints(*this);
     }
 }
 

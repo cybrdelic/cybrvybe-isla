@@ -44,7 +44,7 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
     const bool isClimbCam   = (tel.parkourMode == "ladder" || tel.parkourMode == "mantle");
 
     // Dynamic AAA pitch control: eye-level horizon keeping head + feet comfortably inside vertical frustum!
-    const bool street = (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
+    const bool street = scene.worldProfile().isOpenWorld;
     const f32 targetPitchRad = (firstPerson || street)
         ? camPitchRad
         : (isVehicleCam

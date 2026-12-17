@@ -432,7 +432,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
         };
 
         // Compute live camera basis matching PhysicalCamera::updateBasis() bit-for-bit for 0.000 mm 1st-person optic ADS & 3rd-person reticle convergence!
-        const bool street = (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
+        const bool street = scene.worldProfile().isOpenWorld;
         glm::vec3 camFwdW(std::sin(camYawRad), 0.0f, std::cos(camYawRad));
         glm::vec3 camRgtW(-camFwdW.z, 0.0f, camFwdW.x);
         glm::vec3 camUpW(0.0f, 1.0f, 0.0f);
@@ -1856,7 +1856,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
         if (mlIdx >= 0 && static_cast<std::size_t>(mlIdx) < scene.dynamicLights().size()) {
             auto& dl = scene.dynamicLights()[static_cast<std::size_t>(mlIdx)];
             const bool emitLight = flashVisibleNow && activeMuzzleValid;
-            // On IslaVista daylight, keep intensity <= 23000 cd (< 0.25 * sunIntensity) so SPEC_FAST_PATH stays ON (0 ReSTIR_DI_Init cost!)
+            // In bright open-world daylight, keep intensity <= 23000 cd (< 0.25 * sunIntensity) so SPEC_FAST_PATH stays ON (0 ReSTIR_DI_Init cost!)
             const f32 peakCd = street ? 22500.0f : 96000.0f;
             dl.posRadius      = glm::vec4(emitLight ? (activeMuzzleTipW + activeMuzzleDirW * 0.14f) : glm::vec3(0.0f, -10.0f, 0.0f), 0.09f);
             dl.colorIntensity = glm::vec4(1.00f, 0.64f, 0.18f, emitLight ? (peakCd * std::clamp(m_muzzleFlashTimer / 0.060f, 0.0f, 1.0f)) : 0.0f);
@@ -2032,29 +2032,30 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
             const bool landing=m_wasAirborneAnim && !isSeatedOrAir && m_prevAirVelY<-.8f;
             const int foot=m_footContact.tick(tel.leftFootGrfN,tel.rightFootGrfN,safeDt,
                                                !isSeatedOrAir,spdXZ,landing);
-            if(foot>=0 && (scene.activeShowcase()==ShowcaseSceneId::IslaVista || scene.activeShowcase()==ShowcaseSceneId::SimulatureForest)){
-                const int joint=foot==0?m_lFootJoint:m_rFootJoint;
-                const auto at=joint>=0 ? jointWorldPos(joint) : position;
-                const auto hit=physics.raycast(scene,at+glm::vec3(0,.15f,0),glm::vec3(0,-1,0),.54f,true);
-                if(hit.hit && hit.normal.y>.55f) {
-                    unsigned material=0;
-                    if(scene.activeShowcase()==ShowcaseSceneId::SimulatureForest){
-                        f32 creekDist = 999.0f;
-                        const f32 waterY = simulature_forest::creekWaterHeightWorld(hit.point.x, hit.point.z, creekDist);
-                        if(creekDist < 3.4f && hit.point.y < waterY + 0.08f) {
-                            material = 5; // Alpine stream water splash!
-                        } else if(hit.entity!=INVALID_ENTITY && scene.registry().has<MeshRenderer>(hit.entity)) {
-                            const auto mid=scene.registry().get<MeshRenderer>(hit.entity).materialId;
-                            if(mid<scene.materials().size()){
-                                const auto& surface=scene.materials()[mid].name;
-                                if(surface.find("Timber")!=std::string::npos || surface.find("Bark")!=std::string::npos || surface.find("Deadwood")!=std::string::npos) material=1; // Wood bridge/logs
-                                else if(surface.find("Granite")!=std::string::npos) material=7; // Granite boulders/gravel
-                                else material=4; // Soft Sierra pine-duff & forest earth
+            if (foot >= 0 && scene.worldProfile().hasOutdoorFootsteps) {
+                const int joint = foot == 0 ? m_lFootJoint : m_rFootJoint;
+                const auto at = joint >= 0 ? jointWorldPos(joint) : position;
+                const auto hit = physics.raycast(scene, at + glm::vec3(0, .15f, 0), glm::vec3(0, -1, 0), .54f, true);
+                if (hit.hit && hit.normal.y > .55f) {
+                    unsigned material = 0;
+                    f32 waterY = 0.0f, creekDist = 999.0f;
+                    const bool hasWorldWater = scene.activeWorldModule() &&
+                        scene.activeWorldModule()->sampleWaterHeight(hit.point.x, hit.point.z, waterY, creekDist);
+                    if (hasWorldWater) {
+                        if (creekDist < 3.4f && hit.point.y < waterY + 0.08f) {
+                            material = 5; // Stream water splash
+                        } else if (hit.entity != INVALID_ENTITY && scene.registry().has<MeshRenderer>(hit.entity)) {
+                            const auto mid = scene.registry().get<MeshRenderer>(hit.entity).materialId;
+                            if (mid < scene.materials().size()) {
+                                const auto& surface = scene.materials()[mid].name;
+                                if (surface.find("Timber") != std::string::npos || surface.find("Bark") != std::string::npos || surface.find("Deadwood") != std::string::npos) material = 1;
+                                else if (surface.find("Granite") != std::string::npos) material = 7;
+                                else material = 4;
                             }
                         } else {
                             material = 4;
                         }
-                    } else if(hit.entity!=INVALID_ENTITY && scene.registry().has<MeshRenderer>(hit.entity)){
+                    } else if (hit.entity != INVALID_ENTITY && scene.registry().has<MeshRenderer>(hit.entity)) {
                         const auto mid=scene.registry().get<MeshRenderer>(hit.entity).materialId;
                         if(mid<scene.materials().size()){
                             const auto& mat=scene.materials()[mid].gpu;
@@ -2565,8 +2566,8 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
             (tact == cybr::motion::TacticalAction::AcroFrontFlip) ||
             (tact == cybr::motion::TacticalAction::AcroSideCartwheel) ||
             (tact == cybr::motion::TacticalAction::RopeSwing);
-        const glm::vec3 oceanWindW = (scene.activeShowcase() == ShowcaseSceneId::IslaVista)
-            ? isla_vista::sampleWindVelocity(headWorldPos, m_ropeSimTime)
+        const glm::vec3 oceanWindW = scene.worldProfile().enableHairOceanWind
+            ? aether::wind::sampleWindVelocity(headWorldPos, m_ropeSimTime)
             : glm::vec3(0.0f);
         m_secondary.stepHairXPBD(scene, skel, charRootM, m_colDebug.rig, safeDt, oceanWindW, velocity, m_ropeSimTime, isInvertedStuntNow);
         scene.secondaryClothParams() = m_secondary.stepShirtCloth(position, velocity, charYawRad, tel.speed, safeDt, oceanWindW, m_ropeSimTime, isInvertedStuntNow, &m_colDebug.rig, &charRootM);

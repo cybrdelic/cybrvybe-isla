@@ -96,21 +96,21 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
         }
     } else {
         const fs::path repoRoot = fs::path(AETHER_SHADER_DIR).parent_path();
-        fs::path glbPath = repoRoot / prof.glbRelPath;
-        const char* lowPoly=aether::envCStr("IV_LOW_POLY_VEHICLES");
-        const char* legacyVeh=aether::envCStr("IV_LEGACY_VEHICLES");
-        if (lowPoly && std::string_view(lowPoly)=="1" && glbPath.parent_path().filename()=="vehicles") {
-            const auto lean=glbPath.parent_path().parent_path()/"vehicles_opt"/glbPath.filename();
-            if (fs::is_regular_file(lean)) glbPath=lean;
-            else AETHER_WARN("VehicleSim", "Budget asset missing, using full geometry for %s", prof.glbRelPath.c_str());
-        } else if ((!legacyVeh || std::string_view(legacyVeh)!="1") && glbPath.parent_path().filename()=="vehicles") {
-            const auto v6=glbPath.parent_path().parent_path()/"vehicles_v6"/glbPath.filename();
-            if (fs::is_regular_file(v6)) glbPath=v6;
+        const fs::path fileName = fs::path(prof.glbRelPath).filename();
+        fs::path glbPath;
+        if (const IWorldModule* wm = scene.activeWorldModule()) {
+            const fs::path worldResolved = wm->resolveWorldAsset(std::string("vehicles/") + fileName.string());
+            if (!worldResolved.empty() && fs::is_regular_file(worldResolved)) {
+                glbPath = worldResolved;
+            }
         }
-        if (!fs::is_regular_file(glbPath)) {
-            glbPath = fs::path(prof.glbRelPath);
+        if (glbPath.empty()) {
+            const fs::path cwdRel = fs::path(prof.glbRelPath);
+            const fs::path repoRel = repoRoot / prof.glbRelPath;
+            if (fs::is_regular_file(cwdRel)) glbPath = cwdRel;
+            else if (fs::is_regular_file(repoRel)) glbPath = repoRel;
         }
-        if (!fs::is_regular_file(glbPath)) {
+        if (glbPath.empty() || !fs::is_regular_file(glbPath)) {
             AETHER_WARN("VehicleSim", "Vehicle GLB missing: %s", prof.glbRelPath.c_str());
             return false;
         }
@@ -1269,7 +1269,7 @@ void VehicleManager::update(Scene& scene,
             }
             if (!nearDriven) {
                 if (sub != 0) continue;
-                const VehicleInput cmd = driveRoute(v, *this, playerPos, safeDt);
+                const VehicleInput cmd = driveRoute(v, *this, scene.activeRoadCorridor(), playerPos, safeDt);
                 const float accel = cmd.brake > 0.01f ? -9.5f * cmd.brake : (cmd.throttle * 7.2f - 0.35f * v.vz);
                 v.vz = std::clamp(v.vz + accel * safeDt, 0.0f, 8.2f);
                 if (cmd.handbrake && v.vz < 0.25f) v.vz = 0.0f;
@@ -1352,7 +1352,7 @@ void VehicleManager::update(Scene& scene,
                             w.offRoad=true; w.roadGrip=(name=="YosemiteForestFloor")?.78f:.72f; w.surfaceRoughness=(name=="YosemiteForestFloor")?.68f:.92f; w.rollingScale=(name=="YosemiteForestFloor")?1.55f:2.3f;
                         } else if(tag==1u) {
                             w.roadGrip=.94f; w.surfaceRoughness=.34f; w.rollingScale=1.08f;
-                        } else if(tag==4u && (name=="6570 repair" || name=="Cold patch" || name=="Chip seal")) {
+                        } else if(tag==4u && (name.find("repair")!=std::string::npos || name=="Cold patch" || name=="Chip seal")) {
                             w.roadGrip=.97f; w.surfaceRoughness=.42f; w.rollingScale=1.16f;
                         }
                     }
@@ -1360,7 +1360,7 @@ void VehicleManager::update(Scene& scene,
             }
         }
 
-        const VehicleInput effIn = v.trafficDir ? driveRoute(v,*this,playerPos,subDt) : (isActive && m_phase == SeatPhase::Driving) ? input : VehicleInput{0.0f, 0.6f, 0.0f, true, false, false};
+        const VehicleInput effIn = v.trafficDir ? driveRoute(v,*this,scene.activeRoadCorridor(),playerPos,subDt) : (isActive && m_phase == SeatPhase::Driving) ? input : VehicleInput{0.0f, 0.6f, 0.0f, true, false, false};
         const glm::vec3 beforeMove(v.x,v.baseY+v.h,v.z);
         stepVehicleSubstep(v,effIn,subDt,scene,physics,audio,destruction);
         v.stopLights=(driver || v.trafficDir) && v.brakeLineP>3.e5f;

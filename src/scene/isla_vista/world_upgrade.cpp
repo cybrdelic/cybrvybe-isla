@@ -1,7 +1,7 @@
 #include "core/engine_config.hpp"
 #include "scene/isla_vista/world_upgrade.hpp"
 #include "scene/isla_vista/surface_finish.hpp"
-#include "gameplay/del_playa_route.hpp"
+#include "scene/isla_vista/del_playa_route.hpp"
 
 #include "core/job_system.hpp"
 #include "core/log.hpp"

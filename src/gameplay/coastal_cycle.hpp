@@ -1,12 +1,14 @@
 #pragma once
 #include "core/engine_config.hpp"
-#include "scene/isla_vista/breeze.hpp"
+#include "scene/wind_breeze.hpp"
 #include "renderer/renderer.hpp"
 #include <array>
 #include "core/street_perf.hpp"
 #include <cstring>
 
-namespace aether::isla_vista {
+namespace aether {
+using wind::windSpeed;
+using wind::brush;
 struct Tide {
     float height,dx,dz;
 };

@@ -261,7 +261,6 @@ public:
     void startTraffic(Scene&,const PhysicsWorld&);
     void spawnVehicles(Scene& scene, const PhysicsWorld& physics, const std::vector<SceneVehicleSpawn>& specs);
     void spawnFromSceneManifest(Scene& scene, const PhysicsWorld& physics);
-    void spawnIslaVistaVehicles(Scene& scene, const PhysicsWorld& physics);
     void clear();
 
     bool hasVehicles() const { return !m_vehicles.empty(); }

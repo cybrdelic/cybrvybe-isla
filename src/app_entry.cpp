@@ -17,11 +17,8 @@
 #include "scene/scene.hpp"
 #include "scene/scene_pack.hpp"
 #include "scene/skeleton.hpp"
-#include "scene/isla_vista/handoff.hpp"
+#include "scene/world_module.hpp"
 #include "gameplay/coastal_cycle.hpp"
-#include "scene/isla_vista/navigation.hpp"
-#include "scene/isla_vista/agent_views.hpp"
-#include "scene/simulature_forest/module.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -49,56 +46,18 @@
 
 namespace aether {
 
-// Lives outside the renderer lifetime. Only a parked, clean desktop can
-// temporarily give its device and scene memory to a private job.
-struct StandbyTransfer {
-    isla_vista::Session session;
-    bool pending = false, play = false, restore = false;
-    PhysicalCamera camera{};
-    // Value state only. Never carry scene pointers, an old skeleton or a GPU
-    // handle across a device transfer. Revalidate against the street export.
-    std::optional<isla_vista::Revision> revision;
-    StreetWalk walk{};
-    StreetGame game{};
-    bool firstPerson{}, grounded{};
-    glm::vec3 velocity{};
-    float cameraYaw{}, cameraPitch{};
-    float strength{}, sensitivity{};
-    bool invert{};
-    std::chrono::steady_clock::time_point expires{};
-};
-
-static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
-    using LiveSession = isla_vista::Session;
-    const auto* agentSession=aether::envCStr("CYBRVYBE_AGENT_SESSION");
-    const bool privateSession=aether::envCStr("CYBRVYBE_LIVE_CHECK") && agentSession && *agentSession;
-    const bool agentShell=aether::envCStr("CODEX_THREAD_ID") && !aether::envCStr("CYBRVYBE_DESKTOP_REQUEST") && !privateSession;
-    auto privateRunRequired=[] {
-        std::fprintf(stderr,"Desktop reserved for user. Use python scripts/studio_agent.py --name check --walk for a private game.\n");
-        return 6;
-    };
-    if (argc == 2 && std::string_view(argv[1]) == "--isla-cook") {
-        auto pack = std::make_unique<Scene>();
-        pack->loadShowcase(ShowcaseSceneId::IslaVista);
-        return pack->environment().cameraPresets.empty() ? 1 : 0;
+static int runStudio(int argc, char** argv) {
+    ensureBuiltInWorldsRegistered();
+    const auto* agentSession = aether::envCStr("CYBRVYBE_AGENT_SESSION");
+    const bool privateSession = aether::envCStr("CYBRVYBE_LIVE_CHECK") && agentSession && *agentSession;
+    const bool agentShell = aether::envCStr("CODEX_THREAD_ID") && !aether::envCStr("CYBRVYBE_DESKTOP_REQUEST") && !privateSession;
+    for (const auto& wm : WorldRegistry::instance().modules()) {
+        if (IWorldLiveHost* host = wm->liveHost()) {
+            if (auto rc = host->handleSpecialCli(argc, argv, agentShell)) {
+                return *rc;
+            }
+        }
     }
-    if (argc == 2 && std::string_view(argv[1]) == "--isla-prime") {
-        Renderer warm;
-        if (!warm.init(nullptr, 64, 64, true, false)) return 1;
-        warm.shutdown();
-        return 0;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == "--isla-test-park" && aether::envCStr("CYBRVYBE_LIVE_CHECK"))
-        return LiveSession::send(LiveSession::TestClose) ? 0 : 3;
-    if (argc == 2 && std::string_view(argv[1]) == "--isla-status")
-        return LiveSession::send(LiveSession::Main, true) ? 0 : 3;
-    if (argc == 2 && std::string_view(argv[1]) == "--isla-capture")
-        return agentShell ? privateRunRequired() : (LiveSession::send(LiveSession::Capture) ? 0 : 3);
-    if (argc == 2 && std::string_view(argv[1]) == "--isla-reload")
-        return LiveSession::reload();
-
-    if (argc == 2 && std::string_view(argv[1]) == "--isla-upgrade")
-        return LiveSession::send(LiveSession::Upgrade) ? 0 : 3;
     bool resumeHost = false, showAvatar = false, preload = false;
     bool selfTest = false;
     bool verifyRtx = false;
@@ -307,11 +266,16 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     }
 
     const bool interactiveMode = (!benchmark && !headless && !headlessPhysics && !verifyRtx && !daemonMode && recordRawPath.empty() && recordBatchPath.empty());
-#ifdef _WIN32
-    std::jthread privateWatch;
-    if (privateSession || (agentShell && !interactiveMode && !headlessPhysics && !selfTest))
-        privateWatch = isla_vista::watchPrivateRender(isla_vista::project()/"build-fast");
-#endif
+    IWorldLiveHost* initialLiveHost = WorldRegistry::instance().findLiveHost(sceneId);
+    IWorldLiveHost* anyLiveHost = WorldRegistry::instance().anyLiveHost();
+    struct ScopedPrivateRenderWatch {
+        IWorldLiveHost* host = nullptr;
+        ~ScopedPrivateRenderWatch() { if (host) host->stopPrivateRenderWatch(); }
+    } privateWatchGuard;
+    if (anyLiveHost && (privateSession || (agentShell && !interactiveMode && !headlessPhysics && !selfTest))) {
+        anyLiveHost->startPrivateRenderWatch(true);
+        privateWatchGuard.host = anyLiveHost;
+    }
     if ((!authoredHdrPath.empty() || lensShiftY != 0.0f) && !neutralGltf) return 2;
     if (!std::isfinite(hdrRotate) || !std::isfinite(hdrStrength) || hdrStrength <= 0.0f ||
         !std::isfinite(lensShiftY) || std::abs(lensShiftY) > 2.0f) return 2;
@@ -819,7 +783,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             return allOk ? 0 : 1;
         }
 
-        if (daemonMode && !privateSession && !agentShell && sceneId==ShowcaseSceneId::IslaVista) LiveSession::beforeOfflineRender();
+        if (initialLiveHost) initialLiveHost->onBeforeOfflineRender(daemonMode, privateSession, agentShell);
         populateScene();
         VehicleManager manifestVehicles;
         if (!scene.environment().vehicleSpawns.empty()) {
@@ -890,31 +854,6 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                         std::printf("OK tod %d %s (headlights=%d)\n", env.timeOfDayPreset, label, int(lightsOn));
                     } else {
                         std::printf("ERR usage_tod_<0..3>\n");
-                    }
-                } else if (cmd == "xray") {
-                    int xon = 0;
-                    if (iss >> xon) {
-                        bool ok = simulature_forest::setMyceliumXRay(scene, xon != 0);
-                        if (ok) {
-                            renderer.syncSceneResources(scene);
-                            renderer.resetCacheAndExposure(camera.computeManualEV100());
-                        }
-                        std::printf("%s xray %d\n", ok ? "OK" : "ERR", xon != 0 ? 1 : 0);
-                    } else {
-                        std::printf("ERR usage_xray_<0|1>\n");
-                    }
-                } else if (cmd == "season") {
-                    int sidx = 0;
-                    if (iss >> sidx) {
-                        bool ok = simulature_forest::setSeason(scene, sidx);
-                        if (ok) {
-                            settings.applySceneEnvironmentFX(scene.environment());
-                            renderer.syncSceneResources(scene);
-                            renderer.resetCacheAndExposure(camera.computeManualEV100());
-                        }
-                        std::printf("%s season %d %s\n", ok ? "OK" : "ERR", simulature_forest::activeSeason(), simulature_forest::activeSeasonName());
-                    } else {
-                        std::printf("ERR usage_season_<0|1|2>\n");
                     }
                 } else if (cmd == "reload") {
                     bool ok = renderer.reloadShaders();
@@ -1038,7 +977,18 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                         std::printf("ERR usage_weather_<rain>_<wet>_<puddles>_[caustics]\n");
                     }
                 } else {
-                    std::printf("ERR unknown_cmd %s\n", cmd.c_str());
+                    std::string rest;
+                    std::getline(iss, rest);
+                    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.erase(rest.begin());
+                    std::string worldReply;
+                    if (IWorldModule* wm = scene.activeWorldModule(); wm && wm->onDaemonCommand(scene, cmd, rest, worldReply)) {
+                        settings.applySceneEnvironmentFX(scene.environment());
+                        renderer.syncSceneResources(scene);
+                        renderer.resetCacheAndExposure(camera.computeManualEV100());
+                        std::printf("%s\n", worldReply.c_str());
+                    } else {
+                        std::printf("ERR unknown_cmd %s\n", cmd.c_str());
+                    }
                 }
                 std::fflush(stdout);
             }
@@ -1122,48 +1072,19 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     }
 
     // Interactive Windowed Mode: open Vulkan window immediately with animated loading splash
-    auto& session = transfer.session;
-    isla_vista::Watch watch;
+    IWorldLiveHost* liveHost = initialLiveHost;
     const bool allowLive = tourStops.empty() && gltfPath.empty();
     const bool liveCheck = aether::envCStr("CYBRVYBE_LIVE_CHECK") != nullptr;
     // The test has a distinct session namespace, fake gate and hidden window.
     const bool priorityCheck = privateSession && aether::envCStr("CYBRVYBE_PRIORITY_CHECK");
     const bool fixedVisualStep = liveCheck && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
         aether::envCStr("CYBRVYBE_RENDER_CHECK") && !street_perf::enabled;
-    if (liveCheck && aether::envCStr("CYBRVYBE_CHECK_STUDY"))
-        isla_vista::selectRoot(isla_vista::directory(true));
-    if (allowLive && sceneId == ShowcaseSceneId::IslaVista) {
-        if (agentShell && !preload && !resumeHost) return privateRunRequired();
-        if (resumeHost) {
-            for (int tries=0; tries<1200 && !session.attach(); ++tries)
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (liveHost) {
+        int earlyRc = 0;
+        if (!liveHost->prepareInteractiveSession(argc, argv, allowLive, liveCheck, agentShell,
+                                                 resumeHost, preload, showAvatar, earlyRc)) {
+            return earlyRc;
         }
-        if (!session.attach()) {
-            if (preload) return 0; // Never raise an existing window from a build.
-            const int action = isla_vista::isStudy(isla_vista::assetRoot()) ? LiveSession::Study : LiveSession::Main;
-            return LiveSession::send(action) ? 0 : 3;
-        }
-#ifdef _WIN32
-        if (!liveCheck && !exitAfterFrames) {
-            auto& gate = isla_vista::agentControl;
-            gate.start(isla_vista::project()/"build-fast");
-            gate.setParked(false);
-            // Explicitly opted-in standby launch only. Never overwrite a later
-            // checkbox change when restoring the host after a private job.
-            if (preload && !transfer.restore && !resumeHost) {
-                for (int i = 1; i < argc; ++i)
-                    if (std::string_view(argv[i]) == "--allow-agent-rendering")
-                        gate.toggle(true);
-            }
-        }
-#endif
-        if (transfer.restore) {
-            resumeHost = false;
-            preload = true;
-            showAvatar = transfer.play;
-        }
-        session.preparing(true);
-        watch.begin();
     }
     setLogFile("cybrvybe_engine.log");
     if (!glfwInit()) {
@@ -1172,17 +1093,14 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         return 1;
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    if (preload && (!watch.enabled || aether::envCStr("CYBRVYBE_DISABLE_STANDBY"))) {
+    const bool watchActiveInit = liveHost && liveHost->isWatchEnabled();
+    if (preload && (!watchActiveInit || aether::envCStr("CYBRVYBE_DISABLE_STANDBY"))) {
         glfwTerminate();
         return 0;
     }
-    bool navigate=false;
-#ifdef _WIN32
-    isla_vista::navigation::View entryView;
-    navigate=aether::envCStr("CYBRVYBE_NAVIGATION_PREVIEW") && !preload && watch.enabled && !exitAfterFrames && !liveCheck && isla_vista::isStudy(watch.root) &&
-             (resumeHost || initialCamPreset==32) && !aether::envCStr("CYBRVYBE_DISABLE_NAVIGATION");
-#endif
-    if (liveCheck || preload || navigate) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    const bool startHiddenNav = liveHost && liveHost->shouldStartHiddenForNavigationPreview(
+        preload, exitAfterFrames != 0u, liveCheck, resumeHost, initialCamPreset);
+    if (liveCheck || preload || startHiddenNav) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     GLFWwindow* window = glfwCreateWindow(static_cast<int>(width), static_cast<int>(height),
                                           "CYBRVYBE Engine // Vulkan 1.3 Real-Time Path Tracing", nullptr, nullptr);
     if (!window) {
@@ -1206,26 +1124,14 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     }
 
     const auto startup = std::chrono::steady_clock::now();
-#ifdef _WIN32
-    if(navigate) {
-        PhysicalCamera entry;
-        entry.applyCameraPreset(isla_vista::afternoon());
-        float strength=0,sensitivity=0;bool invert=false;
-        if(resumeHost) isla_vista::restoreView(entry,strength,sensitivity,invert);
-        int x,y;
-        glfwGetWindowPos(window,&x,&y);
-        navigate=entryView.start(entry,width,height,x,y);
-        // Give the small, interactive upload priority over multi-GB import.
-        const auto deadline=startup+std::chrono::milliseconds(850);
-        while(navigate && !entryView.ready && !entryView.failed && std::chrono::steady_clock::now()<deadline)
-            glfwWaitEventsTimeout(.01);
-        if(!navigate||entryView.failed)glfwShowWindow(window);
+    if (liveHost && startHiddenNav) {
+        liveHost->prepareNavigationPreview(window, width, height, preload, exitAfterFrames != 0u,
+                                           liveCheck, resumeHost, initialCamPreset);
     }
-#endif
     // Scene import touches only CPU state. Start it while the driver prepares
     // pipelines, then join before any upload, camera setup or frame uses it.
     std::future<void> earlyLoad;
-    if (sceneId == ShowcaseSceneId::IslaVista && gltfPath.empty()) {
+    if (liveHost && liveHost->wantsEarlyAsyncLoad(gltfPath.empty())) {
         earlyLoad = std::async(std::launch::async, [&]() {
             populateScene();
             settleScenePhysicsIfDynamic(scene, physics, 64);
@@ -1233,7 +1139,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     }
     Renderer renderer;
     std::future<void> pendingNgx;
-    const bool fastStreet=watch.enabled && !street_perf::baseline;
+    const bool fastStreet = liveHost && liveHost->isFastStreetEnabled();
     // Avoid allocating a native set of images only to replace it on the first frame.
     float initialScale = 1.f;
     if (!forceReference && drsTargetFps <= 0) {
@@ -1343,31 +1249,12 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     camera.autoExposure = forceGameFx;
     renderer.resetCacheAndExposure(camera.computeManualEV100());
 
-    if (transfer.restore) {
-        camera = transfer.camera;
-        controller.gamepad.strength = transfer.strength;
-        controller.gamepad.sensitivity = transfer.sensitivity;
-        controller.gamepad.invertY = transfer.invert;
-        camera.updateBasis(width,height);
+    if (liveHost && liveHost->restoreInitialCameraView(camera, controller, width, height, resumeHost)) {
         renderer.resetCacheAndExposure(camera.computeManualEV100());
-    } else if (resumeHost && watch.enabled && isla_vista::restoreView(camera, controller.gamepad.strength,
-            controller.gamepad.sensitivity, controller.gamepad.invertY)) {
-        camera.updateBasis(width, height);
-        renderer.resetCacheAndExposure(camera.computeManualEV100());
-        AETHER_INFO("Live", "Restored editor view %.4f %.4f %.4f", camera.position.x, camera.position.y, camera.position.z);
     }
-#ifdef _WIN32
-    auto takeNavigation=[&](isla_vista::navigation::View& view) {
-        view.finish(camera,showAvatar);
-        if(view.closed) glfwSetWindowShouldClose(window,GLFW_TRUE);
-        else {
-            if(view.ready)glfwSetWindowPos(window,view.x(),view.y());
-            glfwShowWindow(window);
-            if(view.minimized) glfwIconifyWindow(window);
-        }
-    };
-    if(navigate)takeNavigation(entryView);
-#endif
+    if (liveHost && liveHost->isNavigationPreviewActive()) {
+        liveHost->finishNavigationPreview(window, camera, showAvatar);
+    }
     bool upgradePending = false;
     std::vector<float> streetFrameMs;
     std::chrono::steady_clock::time_point previousPlayFrame{};
@@ -1390,34 +1277,27 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     bool tourPendingSwitch = false;
     bool tourPendingPreset = false;
     int liveCapture = 0;
-    if (watch.enabled) AETHER_INFO("Live", "Watching %s", watch.root.string().c_str());
+    if (liveHost && liveHost->isWatchEnabled()) {
+        AETHER_INFO("Live", "Watching %s", liveHost->watchRootString().c_str());
+    }
 
     using StartupClock = std::chrono::steady_clock;
     std::optional<StartupClock::time_point> wake;
     bool parked = false;
-    const bool restorePlayer = transfer.restore && transfer.play && transfer.revision &&
-                               transfer.revision == isla_vista::inspect(watch.root);
     StartupClock::time_point expires{};
-#ifdef _WIN32
-    isla_vista::AgentViews agentViews;
-    const bool serveViews = liveCheck ? aether::envCStr("CYBRVYBE_SHARED_CHECK") != nullptr
-                                     : !exitAfterFrames && !aether::envCStr("CYBRVYBE_AGENT_SESSION");
-    bool sharedStudy = serveViews && watch.enabled && isla_vista::isStudy(watch.root);
-    if (priorityCheck && serveViews && watch.enabled) {
-        isla_vista::agentControl.start(std::filesystem::current_path()/"test-gate");
-        isla_vista::agentControl.toggle(true);
+    if (liveHost) {
+        liveHost->initLiveLoop(liveCheck, priorityCheck, exitAfterFrames, aether::envCStr("CYBRVYBE_AGENT_SESSION") != nullptr);
     }
-#endif
     auto parkGame = [&] {
         controller.gamepad.stop();
         if (controller.playMode) glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
         glfwHideWindow(window);
-        parked=true;
-        expires=transfer.restore ? transfer.expires : StartupClock::now()+std::chrono::minutes(30);
-        transfer.restore=false;
-        AETHER_INFO("Startup","Standby, rendering paused for up to 30 min (Play=%d)",int(controller.street.active()));
+        parked = true;
+        auto restoredExp = liveHost ? liveHost->consumeRestoredStandbyExpiry() : std::nullopt;
+        expires = restoredExp ? *restoredExp : (StartupClock::now() + std::chrono::minutes(30));
+        AETHER_INFO("Startup", "Standby, rendering paused for up to 30 min (Play=%d)", int(controller.street.active()));
     };
-    isla_vista::CoastalCycle coastalCycle;
+    CoastalCycle coastalCycle;
 #ifdef _WIN32
     // Give only the latency-critical simulation/present thread one priority
     // step while playing. Never pin cores or boost the compiler/worker pool.
@@ -1440,124 +1320,29 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
 #endif
         if (parked) glfwWaitEventsTimeout(.025);
         else glfwPollEvents();
-        const bool activeIV = allowLive && scene.activeShowcase() == ShowcaseSceneId::IslaVista;
-#ifdef _WIN32
-        // Only intercept a real close on a clean, interactive street. Scripted
-        // exits, session replacement and Shift+close use normal teardown.
-        const bool simulateClose = liveCheck && session.take(LiveSession::TestClose);
-        if ((glfwWindowShouldClose(window) || simulateClose) && activeIV && watch.enabled &&
-            firstPresented && !parked && (!liveCheck || simulateClose) && !upgradePending &&
-            (!exitAfterFrames || simulateClose) && (!controller.playMode || controller.street.active()) && !controller.droneCursorLocked &&
-            !scene.hasEditorPlacements() && !watch.changing && !liveCapture &&
-            !glfwGetKey(window,GLFW_KEY_LEFT_SHIFT) && !glfwGetKey(window,GLFW_KEY_RIGHT_SHIFT) &&
-            !aether::envCStr("CYBRVYBE_DISABLE_STANDBY")) {
-            glfwSetWindowShouldClose(window, GLFW_FALSE);
+        IWorldLiveHost* activeLiveHost = allowLive && scene.activeWorldModule() ? scene.activeWorldModule()->liveHost() : nullptr;
+        if (!liveHost && activeLiveHost) liveHost = activeLiveHost;
+        const bool activeLiveWorld = (liveHost != nullptr && activeLiveHost == liveHost);
+        if (liveHost && liveHost->shouldInterceptCloseForStandby(window, activeLiveWorld, firstPresented, parked,
+                                                                 liveCheck, upgradePending, exitAfterFrames,
+                                                                 scene, controller, liveCapture)) {
             parkGame();
         }
-#endif
         if (glfwWindowShouldClose(window)) break;
-        if (!activeIV && watch.enabled) {
-#ifdef _WIN32
-            agentViews.suspend();
-            if (!liveCheck) isla_vista::agentControl.shutdown();
-            sharedStudy=false;
-#endif
-            session.release();
-            watch.enabled = false;
-            liveCapture = 0;
-        }
-        if (activeIV && !watch.enabled && session.attach()) {
-            watch.begin();
-#ifdef _WIN32
-            sharedStudy = serveViews && isla_vista::isStudy(watch.root);
-            if (serveViews && !liveCheck)
-                isla_vista::agentControl.start(isla_vista::project()/"build-fast");
-#endif
-        }
-        if (watch.enabled) {
-            const bool mainRequested = session.take(LiveSession::Main);
-            const bool studyRequested = session.take(LiveSession::Study);
-            const bool yieldIdle = session.take(LiveSession::YieldIdle);
-            if (mainRequested || studyRequested) {
-                preload=false;
-                transfer.restore=false;
-                wake=StartupClock::now();
-                watch.request(studyRequested);
-                if (parked) {
-                    parked=false;
-                    clock.reset();
+        if (liveHost) {
+            liveHost->syncActiveWorldState(activeLiveWorld, liveCheck, liveCapture);
+            if (liveHost->isWatchEnabled()) {
+                const bool wasParked = parked;
+                const auto tickRes = liveHost->tickLiveSession(window, renderer, scene, camera, controller,
+                                                               parked, preload, liveCheck, priorityCheck,
+                                                               firstPresented, upgradePending, expires);
+                if (tickRes.wakeFromStandby) {
+                    wake = StartupClock::now();
+                    if (wasParked && !parked) clock.reset();
                 }
-                if (!liveCheck) {
-                    // A shortcut may arrive while --isla-ready is still loading
-                    // or restoring. The GLFW window is hidden before parked is set.
-                    if (!glfwGetWindowAttrib(window, GLFW_VISIBLE)) glfwShowWindow(window);
-                    if (glfwGetWindowAttrib(window, GLFW_ICONIFIED)) glfwRestoreWindow(window);
-                    glfwFocusWindow(window);
-                    if (controller.playMode) {
-                        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-                        if (glfwRawMouseMotionSupported())
-                            glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
-                    }
-                }
-                AETHER_INFO("Live", "Reused Studio window for %s", studyRequested ? "palm study" : "Del Playa");
-            }
-            if (session.take(LiveSession::Capture)) liveCapture = 12;
-            if (firstPresented && session.take(LiveSession::Reload)) {
-#ifdef _WIN32
-                agentViews.suspend();
-#endif
-                const bool ok = renderer.reloadShaders();
-                isla_vista::liveStatus = ok ? "Shaders updated" : "Shader reload failed";
-                AETHER_INFO("Live", "Shader reload %s", ok ? "complete" : "failed");
-                LiveSession::send(ok ? LiveSession::Loaded : LiveSession::Rejected);
-            }
-            if (session.take(LiveSession::Upgrade)) upgradePending = true;
-#ifdef _WIN32
-            if (serveViews && (!liveCheck || priorityCheck)) agentViews.serviceGate(renderer, parked);
-            if (sharedStudy && firstPresented && !watch.changing && !upgradePending && !yieldIdle)
-                agentViews.tick(renderer, scene, camera, parked, liveCheck);
-            else agentViews.suspend();
-#endif
-            if (parked) {
-#ifdef _WIN32
-                if (serveViews && (!liveCheck || priorityCheck) && !upgradePending && !yieldIdle &&
-                    !controller.vehicles.isInVehicle() && // Seat coordinates cannot be restored as an on-foot spawn.
-                    !watch.changing && !scene.hasEditorPlacements() &&
-                    isla_vista::agentControl.wantsPrivate()) {
-                    transfer.camera = camera;
-                    transfer.strength = controller.gamepad.strength;
-                    transfer.sensitivity = controller.gamepad.sensitivity;
-                    transfer.invert = controller.gamepad.invertY;
-                    transfer.pending = true;
-                    transfer.play = controller.street.active();
-                    transfer.revision = isla_vista::inspect(watch.root);
-                    if (transfer.play) {
-                        const auto& body=controller.character;
-                        transfer.walk=controller.street;
-                        transfer.walk.spawn=body.position;
-                        AETHER_INFO("Live","Parked player at %.4f %.4f %.4f",body.position.x,body.position.y,body.position.z);
-                        transfer.walk.yaw=body.charYawRad;
-                        transfer.firstPerson=body.firstPerson;
-                        transfer.grounded=body.grounded;
-                        transfer.velocity=body.velocity;
-                        transfer.cameraYaw=body.camYawRad;
-                        transfer.cameraPitch=body.camPitchRad;
-                        transfer.game=controller.game;
-                    }
-                    transfer.expires = expires;
-                    break;
-                }
-#endif
-                if (yieldIdle || upgradePending) {
-                    // Only a parked desktop can ask the queue to restore standby.
-                    // Never resurrect a normal quit, a private check or an expired session.
-                    if (!liveCheck && StartupClock::now()<expires && isla_vista::isStudy(watch.root)) {
-                        std::ofstream(isla_vista::project()/"build-fast"/"restore-standby.request") << "Play\n";
-                    }
-                    break;
-                }
-                if (StartupClock::now() >= expires) break;
-                continue;
+                if (tickRes.triggerCapture) liveCapture = 12;
+                if (tickRes.breakForStandbyTransfer || tickRes.breakAndExit) break;
+                if (tickRes.continueParked) continue;
             }
         }
         int fbW = 0, fbH = 0;
@@ -1566,65 +1351,13 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             glfwWaitEventsTimeout(0.05);
             continue;
         }
-        if (watch.enabled && watch.poll(controller.playMode || scene.hasEditorPlacements() ||
-                modifiers.materialStudy != MaterialStudyMode::AuthoredPBR ||
-                modifiers.lightStudy != LightStudyMode::Off || modifiers.mood != AtmosphereMood::SceneDefault)) {
-            const auto target = watch.target();
-            bool accepted = false;
-#ifdef _WIN32
-            // If Studio is behind another app, reload quietly in place.
-            isla_vista::navigation::View updating;
-            if (aether::envCStr("CYBRVYBE_NAVIGATION_PREVIEW") && !liveCheck && !exitAfterFrames && !controller.droneCursorLocked &&
-                glfwGetWindowAttrib(window,GLFW_FOCUSED) && isla_vista::isStudy(watch.root)) {
-                int x,y;glfwGetWindowPos(window,&x,&y);
-                if(updating.start(camera,fbW,fbH,x,y)) {
-                    const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(850);
-                    while(!updating.ready && !updating.failed && std::chrono::steady_clock::now()<end)
-                        glfwWaitEventsTimeout(.01);
-                    if(updating.ready)glfwHideWindow(window);
-                }
-            }
-#endif
-            loadSceneAsyncWithSplash(window, renderer, scene, "Updating Isla Vista", [&]() {
-                try {
-                    if (!isla_vista::complete(target, watch.revision)) return;
-                    isla_vista::selectRoot(target, watch.textures);
-                    Scene next;
-                    next.loadShowcase(ShowcaseSceneId::IslaVista);
-                    if (next.environment().cameraPresets.empty() ||
-                        isla_vista::inspect(target) != watch.revision) return;
-                    modifiers.rebaseLoadedMaterials(scene, next);
-                    scene.adoptReload(std::move(next));
-                    accepted = true;
-                    settleScenePhysicsIfDynamic(scene, physics, 64);
-                } catch (const std::exception& ex) {
-                    AETHER_ERROR("Live", "Reload exception: %s", ex.what());
-                }
-            });
-#ifdef _WIN32
-            if(updating.active()) takeNavigation(updating);
-#endif
+        if (liveHost && liveHost->pollAndReload(
+                window, renderer, scene, physics, camera, controller, modifiers,
+                liveCheck, exitAfterFrames, fbW, fbH,
+                [&](const std::string& title, std::function<void()> fn) {
+                    loadSceneAsyncWithSplash(window, renderer, scene, title, std::move(fn));
+                })) {
             if (glfwWindowShouldClose(window)) break;
-            watch.finish(accepted);
-#ifdef _WIN32
-            agentViews.suspend();
-            sharedStudy = serveViews && isla_vista::isStudy(watch.root);
-#endif
-            isla_vista::selectRoot(watch.root);
-            if (accepted) {
-                // Only the committed scene owns valid entity and skeleton IDs.
-                controller.onSceneReset();
-                controller.character.reset();
-                controller.game.propsLoaded = false;
-                physics.setDynamicVehicleOBBs({});
-                physics.setIgnoreVehicleIdx(-1);
-                if (watch.textures) renderer.invalidateEnvironmentMap();
-                renderer.resetCacheAndExposure(camera.computeManualEV100());
-                AETHER_INFO("Live", "Updated %s at camera %.4f %.4f %.4f", watch.root.string().c_str(),
-                    camera.position.x, camera.position.y, camera.position.z);
-            } else {
-                AETHER_WARN("Live", "Rejected incomplete revision, keeping the previous scene");
-            }
             clock.tick();
             continue;
         }
@@ -1652,22 +1385,13 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         if (!deferStreetHud)
             ui.draw(scene, camera, physics, renderer, settings, controller, modifiers, clock.fps(), actions);
 
-        if (showAvatar && (watch.enabled || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest)) {
-            // Enter with the saved spawn, not the offset third-person camera.
-            if (restorePlayer) controller.street=transfer.walk;
+        if (showAvatar && ((liveHost && liveHost->isWatchEnabled()) || scene.worldProfile().isOpenWorld)) {
+            if (liveHost && liveHost->hasPendingPlayerRestore()) {
+                liveHost->applyPendingPlayerRestorePreEnter(controller);
+            }
             controller.enterPlayMode(window, camera, scene, physics, actions);
-            if (restorePlayer && controller.street.active()) {
-                auto& body=controller.character;
-                body.firstPerson=transfer.firstPerson;
-                body.grounded=transfer.grounded;
-                body.velocity=transfer.velocity;
-                body.camYawRad=transfer.cameraYaw;
-                body.camPitchRad=transfer.cameraPitch;
-                const bool loaded=controller.game.propsLoaded;
-                controller.game=transfer.game;
-                controller.game.propsLoaded=loaded;
-                scene.setCharacterFirstPerson(body.skeletonId,body.firstPerson);
-                AETHER_INFO("Live","Resumed player at %.4f %.4f %.4f",body.position.x,body.position.y,body.position.z);
+            if (liveHost && liveHost->hasPendingPlayerRestore()) {
+                liveHost->applyPendingPlayerRestorePostEnter(scene, controller);
             }
             showAvatar = false;
         }
@@ -1703,38 +1427,41 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             camera.markMoved();
         }
         if(!deferStreetHud) {
-            if (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest)
-                simulature_forest::drawInspectorHud(camera.position, camera.forward());
+            if (IWorldModule* wm = scene.activeWorldModule())
+                wm->onHudDraw(camera.position, camera.forward());
             ImGui::Render();
         }
         street_perf::split("input");
         const bool menuPaused = controller.street.active() && controller.game.paused();
         const bool winFocused = (glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0);
-        // Live Subsurface Mycelium & Root X-Ray toggle (`M` key) & Season/Atmosphere cycle (`N` key) in Simulature Yosemite Forest!
-        {
-            static bool s_mycelKeyPrev = false;
-            static bool s_seasonKeyPrev = false;
-            const bool forestInput = winFocused && !ImGui::GetIO().WantTextInput
-                && scene.activeShowcase() == ShowcaseSceneId::SimulatureForest;
-            const bool mDown = forestInput && (glfwGetKey(window, GLFW_KEY_M) == GLFW_PRESS);
-            if (mDown && !s_mycelKeyPrev) {
-                simulature_forest::setMyceliumXRay(scene, !simulature_forest::isMyceliumXRayEnabled());
-                renderer.syncSceneResources(scene);
-                renderer.requestDlssReset();
-            }
-            s_mycelKeyPrev = mDown;
-
-            const bool nDown = forestInput && ((glfwGetKey(window, GLFW_KEY_F10) == GLFW_PRESS)
-                || (!controller.vehicles.isInVehicle() && glfwGetKey(window, GLFW_KEY_N) == GLFW_PRESS));
-            if (nDown && !s_seasonKeyPrev) {
-                simulature_forest::setSeason(scene, (simulature_forest::activeSeason() + 1) % 3);
-                settings.applySceneEnvironmentFX(scene.environment());
-                controller.todNoticeText = std::string("Season: ") + simulature_forest::activeSeasonName() + "   [F10 / N] Cycle";
-                controller.todNoticeTimer = 3.8f;
-                renderer.syncSceneResources(scene);
-                renderer.requestDlssReset();
-            }
-            s_seasonKeyPrev = nDown;
+        // Dispatch world-module hotkeys (e.g. Forest Mycelium X-Ray [M] & Season cycle [F10 / N]) generically
+        if (IWorldModule* wm = scene.activeWorldModule()) {
+            static bool s_worldKeyMPrev = false;
+            static bool s_worldKeyF10Prev = false;
+            static bool s_worldKeyNPrev = false;
+            const bool worldInput = winFocused && !ImGui::GetIO().WantTextInput;
+            auto handleWorldKey = [&](int key, bool& prevState) {
+                const bool down = worldInput && (glfwGetKey(window, key) == GLFW_PRESS);
+                if (down && !prevState) {
+                    std::string notice;
+                    bool reqSync = false;
+                    if (wm->onKeyToggle(scene, key, controller.vehicles.isInVehicle(), notice, reqSync)) {
+                        settings.applySceneEnvironmentFX(scene.environment());
+                        if (!notice.empty()) {
+                            controller.todNoticeText = std::move(notice);
+                            controller.todNoticeTimer = 3.8f;
+                        }
+                        if (reqSync) {
+                            renderer.syncSceneResources(scene);
+                            renderer.requestDlssReset();
+                        }
+                    }
+                }
+                prevState = down;
+            };
+            handleWorldKey(GLFW_KEY_M, s_worldKeyMPrev);
+            handleWorldKey(GLFW_KEY_F10, s_worldKeyF10Prev);
+            handleWorldKey(GLFW_KEY_N, s_worldKeyNPrev);
         }
         controller.character.weaponAudio().setMuted(menuPaused || !controller.playMode || !winFocused);
         if (!menuPaused) totalTime += dt;
@@ -1944,17 +1671,15 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             continue;
         }
         if (actions.reloadShaders) {
-#ifdef _WIN32
-            agentViews.suspend();
-#endif
+            if (liveHost) liveHost->onBeforeShaderReload();
             renderer.reloadShaders();
         }
         if (actions.sceneMutated) {
             renderer.resetAccumulation();
         }
 
-        const bool coastActive=controller.street.active() && controller.playMode &&
-            scene.activeShowcase()==ShowcaseSceneId::IslaVista && isla_vista::weatherEnabled();
+        const bool coastActive = controller.street.active() && controller.playMode &&
+            scene.worldProfile().hasCoastalAtmosphere && scene.isWorldWeatherEnabled();
         coastalCycle.tick(scene,settings,coastActive,menuPaused?0.f:dt,controller.character.position,controller.vehicles.isInVehicle());
         controller.vehicles.roadWetness=coastActive?settings.rainWetness:0.f;
         controller.people.hour=std::fmod(12.f+coastalCycle.time/50.f,24.f);
@@ -1967,13 +1692,15 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         }
         if (!menuPaused) {
             scene.stepDynamicEffects(totalTime, dt);
-            const f32 forestDt = (!settings.restirDIEnabled && !controller.playMode && !camera.movedSinceLastFrame()) ? 0.0f : dt;
-            simulature_forest::update(scene, camera.position, camera.forward(), forestDt, totalTime,
-                                      winFocused && !daemonMode && !headless);
+            const f32 worldDt = (!settings.restirDIEnabled && !controller.playMode && !camera.movedSinceLastFrame()) ? 0.0f : dt;
+            if (IWorldModule* wm = scene.activeWorldModule()) {
+                wm->onTick(scene, camera.position, camera.forward(), worldDt, totalTime,
+                           winFocused && !daemonMode && !headless);
+            }
             if (controller.vehicles.hasVehicles())
                 controller.vehicles.appendHeadlights(scene);
-        } else if (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest) {
-            simulature_forest::update(scene, camera.position, camera.forward(), 0.0f, totalTime, false);
+        } else if (IWorldModule* wm = scene.activeWorldModule()) {
+            wm->onTick(scene, camera.position, camera.forward(), 0.0f, totalTime, false);
         }
         bool anyDynamicMotion = physChanged || modifiersActive
                              || !scene.fireProjectiles().empty() || !scene.fireForces().empty() || !scene.heroDroplets().empty();
@@ -1986,7 +1713,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             if (controller.street.active()) {
                 const auto tel = controller.character.ragdollTelemetry();
                 const auto p=controller.character.position;
-                if (scene.activeShowcase() == ShowcaseSceneId::IslaVista) {
+                if (scene.worldProfile().hasStreetNpcsAndTraffic) {
                     if (tel.weaponShotsFired>controller.people.lastReport) controller.people.alert(p);
                     controller.people.lastReport=tel.weaponShotsFired;
                 }
@@ -2009,8 +1736,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         if(deferStreetHud){
             if(controller.playMode && controller.street.active())
                 ui.draw(scene,camera,physics,renderer,settings,controller,modifiers,clock.fps(),actions);
-            if (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest)
-                simulature_forest::drawInspectorHud(camera.position, camera.forward());
+            if (IWorldModule* wm = scene.activeWorldModule())
+                wm->onHudDraw(camera.position, camera.forward());
             ImGui::Render();
         }
         if(street_perf::enabled && aether::envCStr("IV_POSE_VIEW")){
@@ -2170,7 +1897,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         }
         if (!firstPresented) {
             firstPresented = true;
-            session.preparing(false);
+            if (liveHost) liveHost->onFirstFramePresented();
             AETHER_INFO("Startup", "First interactive frame returned in %.1f ms",
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-startup).count());
         }
@@ -2197,9 +1924,9 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             renderer.captureOutputPNG(path);
         }
         if (liveCapture && --liveCapture == 0) {
-            const auto path = (liveCheck && aether::envCStr("CYBRVYBE_AGENT_SESSION"))
-                ? std::filesystem::current_path() / "agent-capture.png"
-                : isla_vista::project() / (liveCheck ? "renders/6570/live-check.png" : "renders/6570/live-session.png");
+            const auto path = liveHost
+                ? liveHost->liveCaptureOutputPath(liveCheck, aether::envCStr("CYBRVYBE_AGENT_SESSION") != nullptr)
+                : (std::filesystem::current_path() / "live-session.png");
             renderer.captureOutputPNG(path.string());
             AETHER_INFO("Live", "Captured current view at %.4f %.4f %.4f", camera.position.x, camera.position.y, camera.position.z);
         }
@@ -2256,10 +1983,9 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                 }
             }
         }
-#ifdef _WIN32
-        // Only transition at a completed frame in an idle, clean street editor.
-        if (upgradePending && watch.enabled && !liveCapture && !controller.playMode &&
-            !controller.droneCursorLocked && !scene.hasEditorPlacements() && !watch.changing &&
+        // Only transition at a completed frame in an idle, clean live editor.
+        if (upgradePending && liveHost && liveHost->isWatchEnabled() && !liveCapture && !controller.playMode &&
+            !controller.droneCursorLocked && !scene.hasEditorPlacements() && !liveHost->isChanging() &&
             modifiers.materialStudy == MaterialStudyMode::AuthoredPBR &&
             modifiers.lightStudy == LightStudyMode::Off && modifiers.mood == AtmosphereMood::SceneDefault &&
             !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
@@ -2267,14 +1993,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
             glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) != GLFW_PRESS &&
             !glfwWindowShouldClose(window)) {
             upgradePending = false;
-            if (isla_vista::saveView(camera, controller.gamepad.strength, controller.gamepad.sensitivity,
-                    controller.gamepad.invertY) &&
-                isla_vista::startReplacement(isla_vista::isStudy(watch.root), fbW, fbH, settings.renderScale)) {
-                AETHER_INFO("Live", "Transferring editor to the published host");
-                glfwSetWindowShouldClose(window, GLFW_TRUE);
-            } else AETHER_WARN("Live", "Host transfer unavailable, staying in this session");
+            liveHost->tryUpgradeTransfer(window, camera, controller, settings, fbW, fbH);
         }
-#endif
         if (exitAfterFrames > 0u && interactiveFramesRendered >= exitAfterFrames) {
             if (!captureOnExitPath.empty()) {
                 std::error_code ec;
@@ -2292,7 +2012,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
 #ifdef _WIN32
     playThread.update(false);
 #endif
-    simulature_forest::shutdown();
+    WorldRegistry::instance().shutdownAll();
     renderer.shutdown();
     glfwDestroyWindow(window);
     glfwTerminate();
@@ -2300,31 +2020,20 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
 }
 
 int runAetherApp(int argc, char** argv) {
-    StandbyTransfer transfer;
+    ensureBuiltInWorldsRegistered();
     for (;;) {
-        transfer.pending=false;
-        const int rc=runStudio(argc, argv, transfer);
-        if (!transfer.pending || rc) return rc;
-#ifdef _WIN32
-        // runStudio has unwound. No Vulkan objects, window, scene or large
-        // CPU assets are alive. Keep only the shortcut and control events.
-        auto& gate=isla_vista::agentControl;
-        SetEvent(gate.released);
-        while (gate.wantsPrivate() && std::chrono::steady_clock::now()<transfer.expires) {
-            if (transfer.session.take(isla_vista::Session::Main)) {
-                isla_vista::Session::send(isla_vista::Session::Main);
-                break;
+        const int rc = runStudio(argc, argv);
+        if (rc) return rc;
+        bool shouldRestart = false;
+        for (const auto& wm : WorldRegistry::instance().modules()) {
+            if (IWorldLiveHost* host = wm->liveHost()) {
+                if (host->handlePostStudioStandbyLoop()) {
+                    shouldRestart = true;
+                    break;
+                }
             }
-            if (transfer.session.take(isla_vista::Session::Study)) {
-                isla_vista::Session::send(isla_vista::Session::Study);
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        gate.setParked(false);
-        if (std::chrono::steady_clock::now()>=transfer.expires) return 0;
-        transfer.restore=true;
-#endif
+        if (!shouldRestart) return 0;
     }
 }
 

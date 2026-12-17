@@ -3,6 +3,7 @@
 #include "physics/physics.hpp"
 #include "renderer/renderer.hpp"
 #include "scene/gltf_loader.hpp"
+#include "scene/world_module.hpp"
 
 #include <GLFW/glfw3.h>
 #include <imgui.h>
@@ -26,8 +27,10 @@
 namespace aether {
 
 ShowcaseSceneId parseSceneArg(const std::string& s) {
-    if (s == "isla-vista" || s == "isla_vista") return ShowcaseSceneId::IslaVista;
-    if (s == "simulature-forest" || s == "simulature_forest" || s == "simulature" || s == "yosemite" || s == "forest") return ShowcaseSceneId::SimulatureForest;
+    ensureBuiltInWorldsRegistered();
+    if (const IWorldModule* wm = WorldRegistry::instance().findByAlias(s)) {
+        return wm->id();
+    }
     if (s == "cornell") return ShowcaseSceneId::Cornell;
     if (s == "calibration") return ShowcaseSceneId::Calibration;
     if (s == "sponza_base" || s == "sponza-base") return ShowcaseSceneId::SponzaBase;
@@ -99,6 +102,10 @@ void showGuiError(const char* msg) {
 }
 
 const char* showcaseTitle(ShowcaseSceneId id) {
+    ensureBuiltInWorldsRegistered();
+    if (const IWorldModule* wm = WorldRegistry::instance().find(id)) {
+        return wm->profile().displayName.c_str();
+    }
     switch (id) {
     case ShowcaseSceneId::Courtyard:   return "Sunlit Courtyard";
     case ShowcaseSceneId::Cornell:     return "Cornell Box";
@@ -107,8 +114,6 @@ const char* showcaseTitle(ShowcaseSceneId id) {
     case ShowcaseSceneId::SponzaBase:  return "Intel Sponza Architecture (3.7M tris)";
     case ShowcaseSceneId::SponzaIvy:          return "Intel Sponza + Ivy Growth";
     case ShowcaseSceneId::JungleRuins:        return "Intel Jungle Ruins";
-    case ShowcaseSceneId::IslaVista:          return "Isla Vista - Del Playa";
-    case ShowcaseSceneId::SimulatureForest:   return "Simulature - Yosemite Forest";
     case ShowcaseSceneId::SpectrocityGems:    return "Spectrocity Gems Studio";
     case ShowcaseSceneId::FirearmsStudio:     return "CYBR-Geo Firearms Studio";
     case ShowcaseSceneId::AutomotiveShowroom: return "5-Car Automotive Showroom";

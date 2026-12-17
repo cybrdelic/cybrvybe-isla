@@ -518,8 +518,7 @@ void PlayableCharacterController::teleportTo(Scene& scene, glm::vec3 newPos, f32
         const glm::mat4 rootM = glm::translate(glm::mat4(1.0f), position)
                               * glm::rotate(glm::mat4(1.0f), charYawRad, glm::vec3(0.0f, 1.0f, 0.0f));
         scene.setCharacterRootTransform(skeletonId, rootM, false);
-        const bool isOpenWorld = (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
-        if(isOpenWorld) scene.setCharacterFirstPerson(skeletonId,firstPerson);
+        if (scene.worldProfile().fullBodyFirstPerson) scene.setCharacterFirstPerson(skeletonId, firstPerson);
         else scene.setCharacterVisible(skeletonId,!firstPerson);
         m_hasPistolSmooth=false;
     }
@@ -588,7 +587,7 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
         }
         // Full-body 1st-person: hide ONLY head/hair/face/eyes while keeping real arms, hands, shirt sleeves & legs visible!
         if (!headlessPhysics) {
-            if (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest)
+            if (scene.worldProfile().fullBodyFirstPerson)
                 scene.setCharacterFirstPerson(skeletonId, firstPerson);
             else
                 scene.setCharacterVisible(skeletonId, !firstPerson);
@@ -679,7 +678,7 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
         if (input.knockdownPressed) triggerKnockdown(940.0f);
 
         const bool useStrafe = strafeLock || input.strafeLock || firstPerson;
-        const bool street = (scene.activeShowcase()==ShowcaseSceneId::IslaVista || scene.activeShowcase()==ShowcaseSceneId::SimulatureForest);
+        const bool street = scene.worldProfile().isOpenWorld;
         const bool openWorld = street;
         const f32 walkSpd    = useZeroRootPolicy ? 1.55f : (openWorld && !street ? 2.10f : walkSpeed);
         const f32 jogSpd     = openWorld ? 3.85f : 2.65f;
@@ -886,7 +885,7 @@ void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsW
     bool updateCam = m_hasPendingStep;
     if (!updateCam) {
         m_cmdVTgt = m_cmdVyTgt = m_cmdWzTgt = 0.0f;
-        if (scene.activeShowcase()==ShowcaseSceneId::IslaVista || scene.activeShowcase()==ShowcaseSceneId::SimulatureForest) {
+        if (scene.worldProfile().isOpenWorld) {
             m_cmdWeapon = {}; m_cmdTactical = {}; m_cmdPistolMode = false;
         }
     }
@@ -1159,7 +1158,7 @@ void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsW
         m_reticleSpread     = std::max(moveBloom, m_reticleSpread * std::exp(-8.5f * safeDt));
     }
 
-    const bool street = (scene.activeShowcase() == ShowcaseSceneId::IslaVista || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
+    const bool street = scene.worldProfile().isOpenWorld;
     if (street) {
         if (updateCam) {
             updateCameraRig(scene, physics, camera, safeDt);

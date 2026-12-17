@@ -132,10 +132,16 @@ struct Canvas {
         arc(2.46f-.84f*std::clamp(hp*.01f,0.f,1.f),2.46f,hp<30?IM_COL32(255,87,64,255):sea,3.5f);
         arc(.68f,.68f+.84f*std::clamp(speed,0.f,1.f),sand,3.5f);
     }
-    void map(float cx,float cy,float w,float h,glm::vec3 pos,glm::vec3 f,int chosen,bool big){
-        const auto& target=G::places[chosen];
-        float mx=big?(pos.x+target.x)*.5f:pos.x, mz=big?(pos.z+target.z)*.5f:pos.z;
-        float k=big?std::min(w/(65+std::abs(pos.x-target.x)),h/(47+std::abs(pos.z-target.z))):1.95f;
+    void map(float cx,float cy,float w,float h,glm::vec3 pos,glm::vec3 f,int chosen,bool big,
+             const std::vector<WorldWaypoint>& waypoints,const std::vector<WorldMapLabel>& labels){
+        auto wpAt=[&](int idx)->std::pair<float,float>{
+            if(idx>=0 && static_cast<std::size_t>(idx)<waypoints.size()) return {waypoints[idx].x,waypoints[idx].z};
+            const int clamped=std::clamp(idx,0,2);
+            return {G::places[clamped].x,G::places[clamped].z};
+        };
+        const auto [tx,tz]=wpAt(chosen);
+        float mx=big?(pos.x+tx)*.5f:pos.x, mz=big?(pos.z+tz)*.5f:pos.z;
+        float k=big?std::min(w/(65+std::abs(pos.x-tx)),h/(47+std::abs(pos.z-tz))):1.95f;
         auto x=[&](float a){return cx+(a-mx)*k;};
         auto y=[&](float b){return cy+(b-mz)*k;};
         box(cx-w/2-3,cy-h/2-3,w+6,h+6,ink,6);
@@ -155,13 +161,16 @@ struct Canvas {
             line(x(340),y(74.65f),x(443),y(91.77f),c,t);
         }
         if(big){
-            text(x(89),y(6),14,fog,"6570",.5f);
-            text(x(112),y(7),14,fog,"6568",.5f);
-            text(x(67),y(-1),14,fog,"6574",.5f);
-            text(x(104),y(39),13,paper,"DEL PLAYA DR",.5f,true);
+            for(const auto& lbl:labels){
+                text(x(lbl.x),y(lbl.z),lbl.bold?13.f:14.f,lbl.bold?paper:fog,lbl.text.c_str(),.5f,lbl.bold);
+            }
         }
-        if(big) for(int i=0;i<3;++i) if(i!=chosen) pin(x(G::places[i].x),y(G::places[i].z),fog,5);
-        pin(std::clamp(x(target.x),cx-w/2+8,cx+w/2-8),std::clamp(y(target.z),cy-h/2+8,cy+h/2-8),sand);
+        const int wpCount = waypoints.empty() ? 3 : static_cast<int>(waypoints.size());
+        if(big) for(int i=0;i<wpCount;++i) if(i!=chosen) {
+            const auto [wx,wz]=wpAt(i);
+            pin(x(wx),y(wz),fog,5);
+        }
+        pin(std::clamp(x(tx),cx-w/2+8,cx+w/2-8),std::clamp(y(tz),cy-h/2+8,cy+h/2-8),sand);
         float px=x(pos.x),py=y(pos.z),a=std::atan2(f.z,f.x);
         for(float r:{11.f,8.f})
             d->AddTriangleFilled(at(px+r*std::cos(a),py+r*std::sin(a)),
@@ -217,17 +226,24 @@ inline void controls(Canvas& c, const GameplayController& ctl, float w, float bo
         c.text(x+cell-14,y,size,sea,e.keys,1.f);
     }
 }
-inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool visible,float realFps,bool generated,bool east=true,bool isIsla=true){
+inline void draw(const Scene& scene,const GameplayController& ctl,const PhysicalCamera& camera,bool visible,float realFps,bool generated){
+    const bool east = scene.eastInstalled;
+    const bool hasStreet = scene.worldProfile().hasStreetNpcsAndTraffic;
+    const IWorldModule* worldMod = scene.activeWorldModule();
+    const std::vector<WorldWaypoint> waypoints = worldMod ? worldMod->mapWaypoints() : std::vector<WorldWaypoint>{};
+    const std::vector<WorldMapLabel> mapLabels = worldMod ? worldMod->mapLabels() : std::vector<WorldMapLabel>{};
     const auto& g=ctl.game;
     auto* vp=ImGui::GetMainViewport();
     const float scale=std::max(.05f,std::min(vp->Size.x/760.f,vp->Size.y/560.f));
     Canvas c{ImGui::GetForegroundDrawList(),vp->Pos,scale,east};
     const float w=vp->Size.x/scale,h=vp->Size.y/scale,x=w/2,y=h/2;
     const auto pos=ctl.character.position, f=camera.forward();
-    auto p=G::places[g.objective];
+    G::Place p = (g.objective >= 0 && static_cast<std::size_t>(g.objective) < waypoints.size())
+        ? G::Place{waypoints[g.objective].label.c_str(), waypoints[g.objective].x, waypoints[g.objective].z}
+        : G::places[std::clamp(g.objective, 0, 2)];
     char buf[100];
     if(g.screen==G::Play){
-        controls(c,ctl,w,h-5,false,isIsla);
+        controls(c,ctl,w,h-5,false,hasStreet);
         if(!visible) return;
         const float hudBottom=h-101;
         const auto* activeVeh = ctl.vehicles.isInVehicle() ? ctl.vehicles.activeVehicle() : nullptr;
@@ -235,9 +251,9 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
         const auto& trial = activeVeh ? activeVeh->trial : ctl.footTrial;
         const auto& job=ctl.courier;
         const bool trialNav = trial.phase==Trial::Ready || trial.phase==Trial::Running;
-        const bool navigating=(isIsla && job.active()) || trialNav;
+        const bool navigating=(hasStreet && job.active()) || trialNav;
         float markerY=1.65f;
-        if(isIsla && job.active()){
+        if(hasStreet && job.active()){
             const auto goal=job.target();
             p={goal.label,goal.x,goal.z};
             if(job.phase==Courier::Board){
@@ -251,13 +267,13 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
                               job.phase==Courier::Transit && job.stop>0 ? "Hold still" : goal.label;
             std::snprintf(buf,sizeof buf,"%s   %.1fs   F7 Cancel",label,std::max(0.f,120.f-job.elapsed));
             c.title(x,56,14,sand,buf,.5f);
-        } else if(isIsla && job.notice>0){
+        } else if(hasStreet && job.notice>0){
             if(job.phase==Courier::Complete)
                 std::snprintf(buf,sizeof buf,"Delivered  %.0f   Best %.0f   Jobs %d%s",job.score,job.best,job.completed,job.saveFailed?"  Unsaved":"");
             else std::snprintf(buf,sizeof buf,"Delivery failed   F7 Retry");
             c.title(x,56,14,sand,buf,.5f);
         }
-        if(trialNav && !(isIsla && job.active())){
+        if(trialNav && !(hasStreet && job.active())){
             const auto& gate=trial.points[trial.next];
             p={"Time trial",gate.x,gate.z};
             markerY=gate.y+1.4f;
@@ -266,7 +282,7 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
         const float speed = activeVeh
             ? std::clamp(std::hypot(activeVeh->vx, activeVeh->vz) / 48.0f, 0.0f, 1.0f)
             : (std::hypot(vel.x,vel.z)/std::max(.1f,ctl.character.sprintSpeed));
-        if(isIsla) c.radar(84,hudBottom-86,pos,f,p,g.health,speed);
+        if(hasStreet) c.radar(84,hudBottom-86,pos,f,p,g.health,speed);
         const float heading=std::atan2(f.x,-f.z)*57.29578f;
         const char* dirs[]={"N","NE","E","SE","S","SW","W","NW"};
         for(int i=0;i<72;i++){
@@ -279,7 +295,7 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
         }
         const float dx=p.x-pos.x,dz=p.z-pos.z,dist=std::hypot(dx,dz);
         const float delta=std::remainder(std::atan2(dx,-dz)*57.29578f-heading,360.f);
-        if(navigating || (isIsla && !g.arrived)) {
+        if(navigating || (hasStreet && !g.arrived)) {
             float u=x+std::clamp(delta*2.74f,-157.f,157.f);
             c.pin(u,11,ink,6);c.pin(u,11,sand,4.8f);
         }
@@ -290,14 +306,14 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
             if(generated)c.title(w-16,29,11,sea,"2x FG",1);
         }
         auto clip=camera.projMatrix()*camera.viewMatrix()*glm::vec4(p.x,markerY,p.z,1);
-        if(!g.aiming && (navigating || (isIsla && !g.arrived)) && clip.w>.03f && std::abs(clip.x)<clip.w*.88f && std::abs(clip.y)<clip.w*.72f) {
+        if(!g.aiming && (navigating || (hasStreet && !g.arrived)) && clip.w>.03f && std::abs(clip.x)<clip.w*.88f && std::abs(clip.y)<clip.w*.72f) {
             const float u=x*(1+clip.x/clip.w),v=y*(1+clip.y/clip.w);
             if(std::hypot(u-x,v-y)>36){
                 std::snprintf(buf,sizeof buf,"%.0f m",dist);
                 c.pin(u,v,ink,7); c.pin(u,v,sand,5.5f); c.title(u,v+8,12,paper,buf,.5f);
             }
         }
-        if(isIsla && g.arrived && !navigating)c.title(21,hudBottom-172,13,sea,p.name);
+        if(hasStreet && g.arrived && !navigating)c.title(21,hudBottom-172,13,sea,p.name);
         if(!ctl.doorPromptText.empty()) {
             const float bw = std::max(150.f, float(ctl.doorPromptText.size()) * 7.6f + 26.f);
             c.box(x - bw * 0.5f, hudBottom- 76.f, bw, 25.f, IM_COL32(10, 21, 30, 206), 6.f);
@@ -466,23 +482,29 @@ inline void draw(const GameplayController& ctl,const PhysicalCamera& camera,bool
         c.text(x,y+198,16,paper,"Mouse / Right stick     Release Q / L1 to equip",.5f,true);
         return;
     }
-    bool map=isIsla && g.screen==G::Map,guide=g.screen==G::Guide;
+    bool map=hasStreet && g.screen==G::Map,guide=g.screen==G::Guide;
     float a=x-(map?321.f:guide?352.f:174.f), b=y-(guide?222.f:177.f);
     c.line(a+28,b+12,a+56,b+12,sea,3);
-    c.text(a+26,b+22,14,sea,isIsla?"ISLA VISTA     /     DEL PLAYA":"SIMULATURE     /     YOSEMITE FOREST");
+    const std::string worldBanner = scene.worldProfile().displayName.empty() ? std::string("CYBRVYBE WORLD") : scene.worldProfile().displayName;
+    c.text(a+26,b+22,14,sea,worldBanner.c_str());
     c.title(a+25,b+41,39,paper,map?"Waypoints":guide?"Controls":"Paused");
     if(guide){
-        controls(c,ctl,w,b+390,true,isIsla);
+        controls(c,ctl,w,b+390,true,hasStreet);
     }else{
-        const char* islaLabels[]={"Resume","Map","Controls","Return to Studio"};
-        const char* forestLabels[]={"Resume","Controls","Return to Studio"};
-        const char** labels = isIsla ? islaLabels : forestLabels;
-        const int rowCount = map ? 3 : (isIsla ? 4 : 3);
-        if(map)c.map(a+438,y+13,344,213,pos,f,g.row,true);
+        const char* streetLabels[]={"Resume","Map","Controls","Return to Studio"};
+        const char* openLabels[]={"Resume","Controls","Return to Studio"};
+        const char** labels = hasStreet ? streetLabels : openLabels;
+        const int wpCount = waypoints.empty() ? 3 : static_cast<int>(waypoints.size());
+        const int rowCount = map ? wpCount : (hasStreet ? 4 : 3);
+        if(map)c.map(a+438,y+13,344,213,pos,f,g.row,true,waypoints,mapLabels);
         for(int i=0;i<rowCount;i++){
             float v=b+102.f+float(i)*49.f;
             if(i==g.row)c.line(a+23,v+30,a+32,v+10,sea,3);
-            c.title(a+42,v+9,i==g.row?24.f:20.f,i==g.row?sea:paper,map?G::places[i].name:labels[i]);
+            const char* rowText = labels[i];
+            if (map) {
+                rowText = (static_cast<std::size_t>(i) < waypoints.size()) ? waypoints[i].label.c_str() : G::places[std::clamp(i,0,2)].name;
+            }
+            c.title(a+42,v+9,i==g.row?24.f:20.f,i==g.row?sea:paper,rowText);
         }
         if(map) c.text(a+25,b+264,16,sand,"Select to track on foot");
     }

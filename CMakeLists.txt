@@ -237,7 +237,12 @@ endif()
 set(CYBR_MOTION_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CYBR_MOTION_DIR}" "${CMAKE_BINARY_DIR}/_deps/cybr_motion-build")
 
-# Core static library shared between CLI (cybrvybe_engine) and GUI (cybrvybe_studio)
+# Optional pluggable world modules & standalone executable targets
+option(AETHER_WITH_ISLA_VISTA "Build built-in Isla Vista world module" ON)
+option(AETHER_WITH_YOSEMITE_FOREST "Build built-in Yosemite Forest world module" ON)
+option(AETHER_BUILD_APPS "Build cybrvybe_engine and cybrvybe_studio executables" ON)
+
+# Core static library shared between CLI (cybrvybe_engine), GUI (cybrvybe_studio), and thin world repos
 set(AETHER_CORE_SOURCES
     src/core/log.cpp
     src/core/engine_config.cpp
@@ -250,9 +255,7 @@ set(AETHER_CORE_SOURCES
     src/scene/scene_character.cpp
     src/scene/scene_weather_fx.cpp
     src/scene/showcases.cpp
-    src/scene/isla_vista/module.cpp
-    src/scene/isla_vista/world_upgrade.cpp
-    src/scene/simulature_forest/module.cpp
+    src/scene/world_registry.cpp
     src/scene/scene_pack.cpp
     src/scene/codex_kino_and_spawner.cpp
     src/physics/physics.cpp
@@ -295,8 +298,28 @@ set(AETHER_CORE_SOURCES
     src/app/self_tests.cpp
     src/app_entry.cpp
 )
+if (AETHER_WITH_ISLA_VISTA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/isla_vista/world_module.cpp")
+    list(APPEND AETHER_CORE_SOURCES
+        src/scene/isla_vista/module.cpp
+        src/scene/isla_vista/world_upgrade.cpp
+        src/scene/isla_vista/world_module.cpp
+        src/scene/isla_vista/live_host.cpp
+    )
+endif()
+if (AETHER_WITH_YOSEMITE_FOREST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/simulature_forest/world_module.cpp")
+    list(APPEND AETHER_CORE_SOURCES
+        src/scene/simulature_forest/module.cpp
+        src/scene/simulature_forest/world_module.cpp
+    )
+endif()
 
 add_library(aether_core OBJECT ${AETHER_CORE_SOURCES})
+if (AETHER_WITH_ISLA_VISTA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/isla_vista/world_module.cpp")
+    target_compile_definitions(aether_core PUBLIC AETHER_WITH_ISLA_VISTA=1)
+endif()
+if (AETHER_WITH_YOSEMITE_FOREST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/simulature_forest/world_module.cpp")
+    target_compile_definitions(aether_core PUBLIC AETHER_WITH_YOSEMITE_FOREST=1)
+endif()
 
 # Keep SDL private to the input backend. GLFW owns the window and event loop.
 add_library(aether_pad STATIC src/gameplay/gamepad.cpp)
@@ -391,36 +414,7 @@ else()
     target_compile_options(aether_core PRIVATE -Wall -Wextra -O3)
 endif()
 
-set(AETHER_WIN32_RC "")
-if (WIN32)
-    set(AETHER_WIN32_RC assets/aether.rc)
-endif()
-
-# Console executable (benchmarks, headless renders, --self-test)
-add_executable(cybrvybe_engine src/main.cpp ${AETHER_WIN32_RC})
-target_link_libraries(cybrvybe_engine PRIVATE aether_core)
-if (MSVC)
-    target_link_options(cybrvybe_engine PRIVATE /INCREMENTAL)
-endif()
-
-# Windows GUI executable (interactive desktop studio without console window)
-add_executable(cybrvybe_studio WIN32 src/main.cpp ${AETHER_WIN32_RC})
-target_link_libraries(cybrvybe_studio PRIVATE aether_core)
-if(AETHER_GAMEPAD AND SDL3_FOUND)
-    add_executable(check_walk EXCLUDE_FROM_ALL src/gameplay/check_walk.cpp)
-    target_link_libraries(check_walk PRIVATE aether_core SDL3::SDL3)
-    if(WIN32 AND TARGET SDL3::SDL3-shared)
-        foreach(app cybrvybe_engine cybrvybe_studio check_walk)
-            add_custom_command(TARGET ${app} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:SDL3::SDL3-shared>" "$<TARGET_FILE_DIR:${app}>")
-        endforeach()
-    endif()
-endif()
-if (MSVC)
-    set_target_properties(cybrvybe_studio PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
-endif()
-
-# Single race-free runtime asset sync target (eliminates parallel MSB3073 copy collisions between engine & studio!)
+# Single race-free runtime asset sync target (usable both standalone and when embedded by thin world repos!)
 if (CMAKE_CONFIGURATION_TYPES)
     set(_AETHER_OUT_DIR "${CMAKE_BINARY_DIR}/$<CONFIG>")
 else()
@@ -442,12 +436,10 @@ else()
         COMMENT "Syncing shaders (excluding .cache)"
     )
 endif()
-add_dependencies(cybrvybe_engine aether_runtime_assets)
-add_dependencies(cybrvybe_studio aether_runtime_assets)
 
-# Copy MuJoCo 3.3.7 runtime DLL next to executables when discovered on Windows for turnkey zero-config execution
-if (WIN32)
-    set(AETHER_MUJOCO_DLL "")
+# Discover MuJoCo 3.3.7 runtime DLL once so both engine executables and thin world repos can stage it
+set(AETHER_MUJOCO_DLL "" CACHE FILEPATH "Optional path to mujoco.dll for runtime staging")
+if (WIN32 AND NOT AETHER_MUJOCO_DLL)
     foreach(_mj_cand
         "${CYBR_MOTION_DIR}/assets/bin/mujoco.dll"
         "${CYBR_MOTION_DIR}/third_party/mujoco/bin/mujoco.dll"
@@ -456,20 +448,63 @@ if (WIN32)
         "${CMAKE_CURRENT_SOURCE_DIR}/../mujoco-anatomy-parkour/.venv_gpu/Lib/site-packages/mujoco/mujoco.dll"
     )
         if (EXISTS "${_mj_cand}" AND NOT AETHER_MUJOCO_DLL)
-            set(AETHER_MUJOCO_DLL "${_mj_cand}")
+            set(AETHER_MUJOCO_DLL "${_mj_cand}" CACHE FILEPATH "Optional path to mujoco.dll for runtime staging" FORCE)
         endif()
     endforeach()
-    if (AETHER_MUJOCO_DLL)
-        message(STATUS "CYBRVYBE: Staging MuJoCo runtime DLL from ${AETHER_MUJOCO_DLL}")
-        add_custom_command(TARGET cybrvybe_engine POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${AETHER_MUJOCO_DLL}"
-                "$<TARGET_FILE_DIR:cybrvybe_engine>/mujoco.dll"
-        )
-        add_custom_command(TARGET cybrvybe_studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${AETHER_MUJOCO_DLL}"
-                "$<TARGET_FILE_DIR:cybrvybe_studio>/mujoco.dll"
-        )
+endif()
+if (AETHER_MUJOCO_DLL)
+    message(STATUS "CYBRVYBE: MuJoCo runtime DLL available at ${AETHER_MUJOCO_DLL}")
+endif()
+
+# Helper function for thin world repos (e.g. cybrvybe-forest) to stage runtime DLLs + shaders next to their exe
+function(aether_stage_runtime_deps target_name)
+    add_dependencies(${target_name} aether_runtime_assets)
+    if (WIN32)
+        if (AETHER_DLSS_SDK_DIR)
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll" "$<TARGET_FILE_DIR:${target_name}>/nvngx_dlss.dll"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll" "$<TARGET_FILE_DIR:${target_name}>/nvngx_dlssd.dll"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssg.dll" "$<TARGET_FILE_DIR:${target_name}>/nvngx_dlssg.dll"
+            )
+        endif()
+        if (AETHER_MUJOCO_DLL AND EXISTS "${AETHER_MUJOCO_DLL}")
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_MUJOCO_DLL}" "$<TARGET_FILE_DIR:${target_name}>/mujoco.dll"
+            )
+        endif()
+        if (AETHER_GAMEPAD AND SDL3_FOUND AND TARGET SDL3::SDL3-shared)
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:SDL3::SDL3-shared>" "$<TARGET_FILE_DIR:${target_name}>"
+            )
+        endif()
+    endif()
+endfunction()
+
+if (AETHER_BUILD_APPS)
+    set(AETHER_WIN32_RC "")
+    if (WIN32)
+        set(AETHER_WIN32_RC assets/aether.rc)
+    endif()
+
+    # Console executable (benchmarks, headless renders, --self-test)
+    add_executable(cybrvybe_engine src/main.cpp ${AETHER_WIN32_RC})
+    target_link_libraries(cybrvybe_engine PRIVATE aether_core)
+    if (MSVC)
+        target_link_options(cybrvybe_engine PRIVATE /INCREMENTAL)
+    endif()
+    aether_stage_runtime_deps(cybrvybe_engine)
+
+    # Windows GUI executable (interactive desktop studio without console window)
+    add_executable(cybrvybe_studio WIN32 src/main.cpp ${AETHER_WIN32_RC})
+    target_link_libraries(cybrvybe_studio PRIVATE aether_core)
+    if (MSVC)
+        set_target_properties(cybrvybe_studio PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
+    endif()
+    aether_stage_runtime_deps(cybrvybe_studio)
+
+    if(AETHER_WITH_ISLA_VISTA AND AETHER_GAMEPAD AND SDL3_FOUND)
+        add_executable(check_walk EXCLUDE_FROM_ALL src/gameplay/check_walk.cpp)
+        target_link_libraries(check_walk PRIVATE aether_core SDL3::SDL3)
+        aether_stage_runtime_deps(check_walk)
     endif()
 endif()

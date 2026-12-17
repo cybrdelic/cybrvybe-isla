@@ -3,7 +3,7 @@
 #include "scene/isla_vista/breeze.hpp"
 #include "scene/isla_vista/destructible_chunker.hpp"
 #include "scene/isla_vista/world_upgrade.hpp"
-#include "gameplay/del_playa_route.hpp"
+#include "scene/isla_vista/del_playa_route.hpp"
 #include "scene/gltf_loader.hpp"
 #include "core/log.hpp"
 #include <algorithm>

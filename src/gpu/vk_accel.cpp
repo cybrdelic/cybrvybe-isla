@@ -4,8 +4,8 @@
 #include "renderer/frame_work.hpp"
 #include "gpu/vk_accel.hpp"
 #include "gpu/vk_deform.hpp"
-#include "gpu/street_clusters.hpp"
-#include "scene/isla_vista/breeze.hpp"
+#include "gpu/mesh_clusters.hpp"
+#include "scene/wind_breeze.hpp"
 #include "core/log.hpp"
 
 #include <algorithm>

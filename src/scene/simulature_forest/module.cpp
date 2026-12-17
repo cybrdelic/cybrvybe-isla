@@ -3,7 +3,7 @@
 
 #include "core/log.hpp"
 #include "scene/gltf_loader.hpp"
-#include "scene/isla_vista/breeze.hpp"
+#include "scene/wind_breeze.hpp"
 #include "scene/material.hpp"
 #include "scene/scene_pack.hpp"
 
@@ -399,10 +399,10 @@ bool update(Scene& scene, const glm::vec3& eyePos, const glm::vec3& eyeFwd, f32 
 
     // 2) Hardware-TLAS Wind Sway on foreground canopy clusters (reuses engine's Breeze fast-path!)
     {
-        const f32 savedWind = isla_vista::windSpeed;
-        isla_vista::windSpeed = 2.65f * seasonWind;
-        isla_vista::stepBreeze(scene, totalTime, safeDt, eyePos, &eyeFwd);
-        isla_vista::windSpeed = savedWind;
+        const f32 savedWind = aether::wind::windSpeed;
+        aether::wind::windSpeed = 2.65f * seasonWind;
+        aether::wind::stepBreeze(scene, totalTime, safeDt, eyePos, &eyeFwd);
+        aether::wind::windSpeed = savedWind;
         moved = true;
     }
 
@@ -743,13 +743,13 @@ void load(Scene& scene) {
             // Attach ultra-lightweight Breeze sway to foreground/midground canopies (<34m from valley focal corridor)!
             const glm::vec3 p = reg.get<Transform>(e).position;
             if (std::abs(p.x) < 24.0f && p.z > -18.0f && p.z < 36.0f) {
-                isla_vista::Breeze b{};
-                b.kind = isla_vista::Breeze::Palm;
+                aether::wind::Breeze b{};
+                b.kind = aether::wind::Breeze::Conifer;
                 b.pivot = p;
                 b.lever = glm::vec3(0.0f, 1.35f, 0.0f);
                 b.frequency = 2.6f + 0.5f * std::sin(p.x * 0.7f + p.z * 0.9f);
                 b.compliance = 0.0042f;
-                reg.emplace<isla_vista::Breeze>(e, b);
+                reg.emplace<aether::wind::Breeze>(e, b);
                 ++windAttached;
             }
         }

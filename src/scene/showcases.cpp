@@ -2763,7 +2763,7 @@ void Scene::ensureActionWeaponProps() {
         opt.yawRad = 0.0f;
         const auto firstTexture=textures().size();
         if (!loadGltfScene(glbPath.string(), *this, glm::vec3(0.0f), 1.0f, opt)) return;
-        if (activeShowcase()==ShowcaseSceneId::IslaVista)
+        if (worldProfile().hasStreetNpcsAndTraffic)
             for (size_t i=firstTexture;i<textures().size();++i) streetPropMip(mutableTextures()[i]);
         const auto& view = m_registry.view<MeshRenderer>();
         dst.entries.clear();
@@ -2832,7 +2832,7 @@ void Scene::ensureActionWeaponProps() {
     captureDynamicGltfProp(
         resolveActionFirearm("cybr_mk18_game_lod0.glb", "cybr_mk18_carbine/cybr_mk18_game_lod0.glb"),
         m_actionRifleProp, hideM, false);
-    if (activeShowcase()==ShowcaseSceneId::IslaVista || activeShowcase()==ShowcaseSceneId::SimulatureForest) {
+    if (worldProfile().useAlternateFirearms) {
         const auto slate=fs::path(AETHER_SHADER_DIR).parent_path()/"assets/firearms/Slate-Graphite.glb";
         if (fs::exists(slate)) captureDynamicGltfProp(slate,m_alternateArt[1][0],hideM,false);
         const auto vesper=slate.parent_path()/"Vesper.glb";
@@ -3020,7 +3020,7 @@ void Scene::ensureActionWeaponProps() {
         addProfileEffect(m_muzzleFlashProp, "MuzzleFinD",   muzzleWingMat, {0.028f, 0.0f, 0.0f}, { 90.0f, 0.0f, 0.0f}, {0.044f, 0.112f, 0.006f});
         addProfileEffect(m_muzzleFlashProp, "MuzzlePlume",  muzzleWingMat, {0.105f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.155f, 0.011f, 0.011f});
         const glm::mat4 vfxParkM = hideM * glm::scale(glm::mat4(1.0f), glm::vec3(0.001f));
-        const bool keepVfxResident = (activeShowcase() == ShowcaseSceneId::IslaVista || activeShowcase() == ShowcaseSceneId::SimulatureForest);
+        const bool keepVfxResident = worldProfile().keepVfxResident;
         setDynamicPropTransform(m_muzzleFlashProp, vfxParkM, keepVfxResident, false);
 
         // Razor-thin supersonic ballistic tracer streak

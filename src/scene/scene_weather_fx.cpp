@@ -2,8 +2,6 @@
 #include "core/street_perf.hpp"
 #include "scene/scene.hpp"
 #include "scene/door_clearance.hpp"
-#include "scene/isla_vista/module.hpp"
-#include "scene/simulature_forest/module.hpp"
 #include "scene/gltf_loader.hpp"
 #include "physics/physics.hpp"
 #include "core/job_system.hpp"
@@ -1204,7 +1202,7 @@ void Scene::triggerPhysicalWaterSplash(glm::vec3 hitPos, glm::vec3 hitNormal, gl
         sp.pendingImpulseCount = 0u;
         sp.flipSubAccum = 0.0f;
 
-        sp.rainField=!isHero && activeShowcase()==ShowcaseSceneId::IslaVista;
+        sp.rainField = !isHero && worldProfile().hasCoastalAtmosphere;
         if(sp.rainField)sp.updateRainPulse();
         if(!sp.rainField){
         // 1. Initialize Isotropic 24x20x24 Staggered MAC Grid & 3D FLIP Particles (Receiving Puddle Slab + Oblique Impacting Raindrop!)
@@ -2310,7 +2308,7 @@ void Scene::stepStormRain(const PhysicsWorld& physics, glm::vec3 camPos, glm::ve
     // Amortize cold shelter probes, rotate the starting slot so an
     // occluded district cannot starve high indices. Warm new slots in
     // midair rather than launching a synchronized sheet from the ceiling.
-    const bool streetRain=activeShowcase()==ShowcaseSceneId::IslaVista;
+    const bool streetRain = worldProfile().hasCoastalAtmosphere;
     // Reserve a bounded number of replacement probes. At the 50 ms
     // simulation cap a typical 0.75 s trajectory turns over ~75 drops.
     // Rotate dormant retries; never query a covered slot four times while

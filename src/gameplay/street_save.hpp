@@ -1,5 +1,6 @@
 #pragma once
 #include "core/engine_config.hpp"
+#include "scene/world_module.hpp"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -16,7 +17,7 @@ using Layout=std::map<std::string,State>;
 inline std::filesystem::path path() {
     const char* base=aether::envCStr("LOCALAPPDATA");
     if(!base || !*base || aether::envCStr("CYBRVYBE_LIVE_CHECK")) return {};
-    return std::filesystem::path(base)/"Cybrvybe"/"IslaVista"/"street-layout.txt";
+    return std::filesystem::path(base)/"Cybrvybe"/WorldRegistry::instance().activeSaveSubdir()/"street-layout.txt";
 }
 inline bool read(std::istream& input,Layout& result) {
     input.imbue(std::locale::classic());

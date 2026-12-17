@@ -443,7 +443,7 @@ public:
         // Its displacement field is just 60 vec4 values, independent of hair density.
         auto& stream = mesh.deform;
         stream.pending=false;
-        if (stream.ready && scene.activeShowcase()==ShowcaseSceneId::IslaVista) {
+        if (stream.ready && scene.worldProfile().enableHairOceanWind) {
             struct HairBind {
                 glm::vec4 restMobility;
                 u32 a, b;

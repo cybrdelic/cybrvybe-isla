@@ -2421,7 +2421,7 @@ void Renderer::syncSceneResources(Scene& scene) {
         (m_headless || (m_frameIndex % 600u) != 0u)) {
         return;
     }
-    if (!m_headless && scene.activeShowcase() == ShowcaseSceneId::IslaVista &&
+    if (!m_headless && scene.worldProfile().hasCoastalAtmosphere &&
         m_envMap.view && !envPathRaw.empty() && preserveRadiance == m_loadedEnvPreservesRadiance &&
         (m_frameIndex % 120u) != 0 && fs::path(envPathRaw) == fs::path(m_loadedEnvMapPath)) {
         m_lastEnvPathRaw = envPathRaw;

@@ -6,7 +6,7 @@ VehicleProfile makeSupraProfile() {
     VehicleProfile p{};
     p.id = "supra27_rt";
     p.displayName = "Toyota Supra (2JZ-GTE)";
-    p.glbRelPath = "assets/isla_vista/vehicles/supra27_rt.glb";
+    p.glbRelPath = "assets/vehicles/supra27_rt.glb";
     p.kind = 0;
     p.mass = 1510.0f;
     p.length = 4.521f;
@@ -56,7 +56,7 @@ VehicleProfile makeNovaProfile() {
     VehicleProfile p{};
     p.id = "nova80_rt";
     p.displayName = "NOVA 80-X V12";
-    p.glbRelPath = "assets/isla_vista/vehicles/nova80_rt.glb";
+    p.glbRelPath = "assets/vehicles/nova80_rt.glb";
     p.kind = 4;
     p.mass = 1240.f;
     p.length = 4.881f;
@@ -100,7 +100,7 @@ VehicleProfile makeRav4Profile() {
     VehicleProfile p{};
     p.id = "rav4_47_rt";
     p.displayName = "Toyota RAV4 4WD (2AZ-FE)";
-    p.glbRelPath = "assets/isla_vista/vehicles/rav4_47_rt.glb";
+    p.glbRelPath = "assets/vehicles/rav4_47_rt.glb";
     p.kind = 1;
     p.mass = 1562.0f;
     p.length = 4.650f;
@@ -150,7 +150,7 @@ VehicleProfile makeWillysProfile() {
     VehicleProfile p{};
     p.id = "willys_mb_rt";
     p.displayName = "1944 Willys MB 4x4";
-    p.glbRelPath = "assets/isla_vista/vehicles/willys_mb_rt.glb";
+    p.glbRelPath = "assets/vehicles/willys_mb_rt.glb";
     p.kind = 2;
     p.mass = 1060.0f;
     p.length = 3.370f;
@@ -205,8 +205,11 @@ VehicleProfile makeVehicleProfile(u8 kind) {
     }
 }
 
-VehicleInput driveRoute(DrivableVehicle& v,const VehicleManager& cars,glm::vec3 player,float dt){
+VehicleInput driveRoute(DrivableVehicle& v,const VehicleManager& cars,const RoadCorridor* road,glm::vec3 player,float dt){
     VehicleInput cmd{};
+    if(!road || !road->valid()) {
+        v.range='P'; cmd.handbrake=true; cmd.brake=1; return cmd;
+    }
     const int dir=v.trafficDir;
     static const bool eastEnabled = aether::envCStr("IV_ENABLE_EAST_BLOCK") != nullptr;
     static constexpr float stopsFull[2][7]={{393,350,298,217,128,85,49},{62,92,144,230,292,364,430}};
@@ -215,19 +218,19 @@ VehicleInput driveRoute(DrivableVehicle& v,const VehicleManager& cars,glm::vec3 
     constexpr int lastStop=sizeof(stopsFull[0])/sizeof(float)-1;
     float remaining=dir*(stops[dir>0][v.stopIndex]-v.x);
     const float speed=std::abs(v.vz);
-    const float offset=v.z-del_playa::center(v.x);
+    const float offset=v.z-road->centerZ(v.x);
     float lane=dir*(2.1f+(v.x>257.f?.52f:1.04f)*(1-glm::smoothstep(2.f,14.f,remaining)));
     float gap=std::max(0.f,remaining);
     auto yield=[&](float x,float z,float clearance,float nose){
         float ahead=(x-v.x)*dir;
         if(ahead<=0 || ahead>25) return;
-        float lateral=z-del_playa::center(x);
+        float lateral=z-road->centerZ(x);
         if(std::abs(lateral-lane)<clearance || (ahead<6 && std::abs(lateral-offset)<clearance))
             gap=std::min(gap,std::max(0.f,ahead-nose));
     };
     for(auto& car:cars.vehicles()){
         if(&car==&v) continue;
-        float side=(car.z-del_playa::center(car.x))*dir;
+        float side=(car.z-road->centerZ(car.x))*dir;
         float ahead=(car.x-v.x)*dir;
         if(ahead>-7 && ahead<20 && side>-.25f && side<1.04f) lane=dir*3.18f;
         yield(car.x,car.z,.5f*(v.profile.width+car.profile.width)+.12f,5.8f);
@@ -248,7 +251,7 @@ VehicleInput driveRoute(DrivableVehicle& v,const VehicleManager& cars,glm::vec3 
     }
     v.range='D'; v.reverseHoldTimer=0;
     float desired=std::min(7.7f-2.f*cars.roadWetness,std::sqrt(4.2f*gap));
-    float heading=std::atan2(float(dir),dir*del_playa::slope(v.x+dir*4.f))-std::atan2((lane-offset)*dir,5.f+.4f*speed);
+    float heading=std::atan2(float(dir),dir*road->slopeDZDX(v.x+dir*4.f))-std::atan2((lane-offset)*dir,5.f+.4f*speed);
     cmd.steer=std::clamp(2.45f*std::remainder(heading-v.yaw,6.2831853f)-.48f*v.dyaw,-.74f,.74f);
     cmd.throttle=std::clamp(.115f*(desired-v.vz)+.052f,0.f,.45f);
     cmd.brake=std::clamp(.42f*(speed-desired),0.f,1.f);
@@ -329,23 +332,15 @@ void VehicleManager::spawnFromSceneManifest(Scene& scene, const PhysicsWorld& ph
     spawnVehicles(scene, physics, scene.environment().vehicleSpawns);
 }
 
-void VehicleManager::spawnIslaVistaVehicles(Scene& scene, const PhysicsWorld& physics) {
-    // Park all 4 drivable hero vehicles cleanly curbside along Del Playa (never blocking traffic lanes!)
-    spawnVehicles(scene, physics, {
-        {0u, {103.8f, 0.0f, del_playa::center(103.8f) - 3.35f}, -1.7489f}, // Toyota Supra 27 curbside outside 6570 East!
-        {1u, {110.8f, 0.0f, del_playa::center(110.8f) - 3.35f}, -1.7489f}, // Toyota RAV4-47 curbside behind Supra!
-        {2u, { 72.0f, 0.0f, del_playa::center(72.0f)  + 3.45f},  1.3927f}, // 1944 Willys MB curbside facing East!
-        {4u, {117.8f, 0.0f, del_playa::center(117.8f) - 3.35f}, -1.7489f}, // NOVA 80-X V12 curbside!
-    });
-}
-
 void VehicleManager::startTraffic(Scene& scene,const PhysicsWorld& physics) {
+    const RoadCorridor* road = scene.activeRoadCorridor();
+    if (!road || !road->valid()) return;
     const bool eastEnabled = aether::envCStr("IV_ENABLE_EAST_BLOCK") != nullptr;
     for(int dir:{1,-1}){
         if(std::any_of(m_vehicles.begin(),m_vehicles.end(),[dir](const auto& v){return v.trafficDir==dir;})) continue;
         float x=dir>0?48.f:(eastEnabled?427.f:204.f);
         if(loadOneVehicle(scene,physics,dir>0?makeRav4Profile():makeSupraProfile(),
-            {x,0,del_playa::center(x)+dir*2.22f},dir>0?1.3927f:-1.7489f,true)){
+            {x,0,road->centerZ(x)+dir*road->laneHalfOffset},dir>0?1.3927f:-1.7489f,true)){
             auto& v=m_vehicles.back();
             v.trafficDir=dir; v.range='D'; v.engineRunning=true;
         }

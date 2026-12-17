@@ -108,9 +108,16 @@ struct BuildingStructuralBlueprint {
 // Pure-CPU blueprint registry (~2.5 MB RAM across all Isla Vista buildings; 0 B VRAM until breached!).
 class BlueprintRegistry {
 public:
-    void clear() { m_buildings.clear(); }
-    void buildForIslaVista();
+    void clear() { m_buildings.clear(); m_nextBayId = 1u; }
     void buildForScene(const Scene& scene);
+
+    u32 addBuilding(const std::string& name);
+    void addWallBays(BuildingStructuralBlueprint& bld, u32 bldIdx,
+                     glm::vec3 startBase, glm::vec3 endBase, f32 heightM, glm::vec3 outNormal,
+                     WallArchetype arch, f32 outerSkin, f32 cavityDepth, f32 innerSkin,
+                     const std::vector<WallOpening>& wallOpenings, bool wetWall = false);
+    void addSlabBay(BuildingStructuralBlueprint& bld, u32 bldIdx,
+                    glm::vec3 lo, glm::vec3 hi, WallArchetype arch);
 
     // Locate existing bay covering a world hit point & surface normal (returns nullptr if none).
     StructuralBay* findBay(glm::vec3 worldPos, glm::vec3 hitNormal, f32 searchPadM = 0.35f);
@@ -128,13 +135,6 @@ public:
 private:
     std::vector<BuildingStructuralBlueprint> m_buildings;
     u32 m_nextBayId = 1u;
-
-    void addWallBays(BuildingStructuralBlueprint& bld, u32 bldIdx,
-                     glm::vec3 startBase, glm::vec3 endBase, f32 heightM, glm::vec3 outNormal,
-                     WallArchetype arch, f32 outerSkin, f32 cavityDepth, f32 innerSkin,
-                     const std::vector<WallOpening>& wallOpenings, bool wetWall = false);
-    void addSlabBay(BuildingStructuralBlueprint& bld, u32 bldIdx,
-                    glm::vec3 lo, glm::vec3 hi, WallArchetype arch);
 };
 
 } // namespace aether

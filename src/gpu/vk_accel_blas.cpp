@@ -4,8 +4,8 @@
 #include "renderer/frame_work.hpp"
 #include "gpu/vk_accel.hpp"
 #include "gpu/vk_deform.hpp"
-#include "gpu/street_clusters.hpp"
-#include "scene/isla_vista/breeze.hpp"
+#include "gpu/mesh_clusters.hpp"
+#include "scene/wind_breeze.hpp"
 #include "core/log.hpp"
 
 #include <algorithm>
@@ -1047,7 +1047,7 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
                 // Cutting a textured pane or prop needs the original UVs and
                 // vertex colours even after the static BLAS has been uploaded.
                 const auto& cut=sceneMeshes[mr.meshId];
-                if(scene.activeShowcase()==ShowcaseSceneId::IslaVista && cut.indices.size()<=32768*3 &&
+                if(scene.worldProfile().hasStreetClusters && cut.indices.size()<=32768*3 &&
                    !cut.dynamic && !cut.name.starts_with("G | Formation"))
                     keepFullCpuVerts[mr.meshId]=1u;
             }
@@ -1058,11 +1058,9 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
     }
 
     const bool enableGpuDeform = !referenceFrameWork && !engineConfig().gpu.cpuDeform &&
-        (scene.activeShowcase() == ShowcaseSceneId::IslaVista ||
-         scene.activeShowcase() == ShowcaseSceneId::SimulatureForest ||
-         !scene.skeletons().empty());
-    const bool street = scene.activeShowcase() == ShowcaseSceneId::IslaVista &&
-        isla_vista::coastalStudy(scene) && !referenceFrameWork && !engineConfig().gpu.cpuDeform;
+        (scene.worldProfile().isOpenWorld || !scene.skeletons().empty());
+    const bool street = scene.worldProfile().hasStreetClusters &&
+        scene.isCoastalStudy() && !referenceFrameWork && !engineConfig().gpu.cpuDeform;
     if (enableGpuDeform && !m_deformTried) {
         m_deformTried = true;
         deformation::create(ctx, m_deformLayout, m_deformPipeline, m_deformPipelineCache);
@@ -1106,7 +1104,7 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
         std::vector<MeshData> pieces;
         if (street && meshSingleMat[i]>=0 && static_cast<size_t>(meshSingleMat[i])<scene.materials().size() &&
             scene.materials()[meshSingleMat[i]].gpu.transmission==0.f &&
-            isla_vista::streetClusters(sceneMeshes[i],pieces)) {
+            aether::mesh_clusters::splitWideStaticMesh(sceneMeshes[i],pieces)) {
             if(!shared[i] && owner[i]!=INVALID_ENTITY && !aether::envCStr("IV_FIXED_GEOMETRY") &&
                (aether::envCStr("IV_STREAM_GEOMETRY") || aether::envCStr("IV_EAGER_GEOMETRY"))){
                 auto& reg=scene.registry();
@@ -1204,7 +1202,7 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
                 gm.blasCategory = 1;
             else if (mnm.find("resident") != std::string_view::npos || mnm.find("Resident") != std::string_view::npos)
                 gm.blasCategory = 2;
-            else if (mnm.find("crown") != std::string_view::npos || mnm.find("6570 /") != std::string_view::npos || sceneMeshes[mi].deform.kind == 1)
+            else if (mnm.find("crown") != std::string_view::npos || hasRole(sceneMeshes[mi].roleFlags, MeshRoleFlags::Foliage) || sceneMeshes[mi].deform.kind == 1)
                 gm.blasCategory = 3;
             else if (mnm.starts_with("Chassis_") || mnm.starts_with("Door_"))
                 gm.blasCategory = 4;

@@ -102,7 +102,7 @@ CutPrism buildCutPrism(const CarveParams& params, f32 measuredPanelThickM = 0.0f
     cp.backSlab = params.punchThrough
         ? std::max(cp.skinThick + 0.025f, std::min(params.maxPenDepthM, cp.skinThick * 1.65f + 0.03f))
         : std::min(params.maxPenDepthM, cp.skinThick);
-    // If punching through a closed 2-sided drywall/partition box (e.g. 8-14cm 6570 interior wall), open BOTH skins cleanly!
+    // If punching through a closed 2-sided drywall/partition box (e.g. 8-14cm interior wall), open BOTH skins cleanly!
     if (params.punchThrough && measuredPanelThickM >= 0.022f && measuredPanelThickM <= 0.20f) {
         cp.backSlab = std::max(cp.backSlab, measuredPanelThickM + 0.030f);
     }
@@ -178,7 +178,7 @@ CarveResult carveWallLayer(const mesh_break::Soup& srcWorldSoup, const CarvePara
 
     const glm::vec3 hitN = glm::normalize(params.normal);
     // Exact Möller-Trumbore ray-triangle measurement of opposing back-face skin thickness
-    // (fixes centroid-distance miss on 6570's 8-13m low-poly interior drywall boxes!)
+    // (fixes centroid-distance miss on 8-13m low-poly interior drywall boxes!)
     f32 measuredPanelThick = 0.0f;
     if (params.punchThrough) {
         glm::vec3 probeU, probeV;

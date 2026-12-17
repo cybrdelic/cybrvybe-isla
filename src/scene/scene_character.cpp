@@ -2,8 +2,6 @@
 #include "core/street_perf.hpp"
 #include "scene/scene.hpp"
 #include "scene/door_clearance.hpp"
-#include "scene/isla_vista/module.hpp"
-#include "scene/simulature_forest/module.hpp"
 #include "scene/gltf_loader.hpp"
 #include "physics/physics.hpp"
 #include "core/job_system.hpp"

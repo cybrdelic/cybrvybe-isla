@@ -38,8 +38,8 @@ struct StreetGame {
 
     struct Place { const char* name; float x, z; };
     inline static constexpr Place places[] = {
-        {"6570  /  Front walk",91.52f,25.72f}, {"West palms",81.5f,25.6f},
-        {"East walk",112.f,30.f}
+        {"North Point",91.52f,25.72f}, {"West Point",81.5f,25.6f},
+        {"East Point",112.f,30.f}
     };
     inline static constexpr const char* gear[] = {"Hands", "MK18", "M4", "2011", "Slate", "Vesper"};
     static constexpr int slateChoice=4, vesperChoice=5, choices=6;

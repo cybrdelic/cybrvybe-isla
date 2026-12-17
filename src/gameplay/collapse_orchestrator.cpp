@@ -354,9 +354,8 @@ void CollapseOrchestrator::executeBayCollapse(Scene& scene, ActiveBuilding& ab, 
         }
     }
 
-    // 2. Spawn static-BLAS collapse proxy slab ONLY when real wall/panel geometry was hidden (or in non-IslaVista unit tests)
-    //    so untextured FB_CollapseSlab boxes NEVER overlap intact un-hidden house facades!
-    const bool allowProxySlab = (hiddenCount > 0u) || (scene.activeShowcase() != ShowcaseSceneId::IslaVista);
+    // 2. Spawn static-BLAS collapse proxy slab ONLY when real wall/panel geometry was hidden (or when profile enables proxy slabs)
+    const bool allowProxySlab = (hiddenCount > 0u) || scene.worldProfile().useProxyCollapseSlab;
     if (allowProxySlab && m_ready && jolt && jolt->isReady()) {
         const u32 slotIdx = allocProxySlot(jolt, focusPos, scene);
         auto& proxy = m_proxies[slotIdx];
@@ -462,7 +461,7 @@ void CollapseOrchestrator::spawnRoofCollapseProxy(Scene& scene, ActiveBuilding& 
     const glm::quat pitchRot = glm::angleAxis(0.32f, glm::vec3(0.0f, 0.0f, 1.0f));
 
     // Never drop a flat untextured proxy plank straight through an intact un-hidden pitched roof in live Isla Vista!
-    if (scene.activeShowcase() != ShowcaseSceneId::IslaVista && m_ready && jolt && jolt->isReady()) {
+    if (scene.worldProfile().useProxyCollapseSlab && m_ready && jolt && jolt->isReady()) {
         const u32 slotIdx = allocProxySlot(jolt, focusPos, scene);
         auto& proxy = m_proxies[slotIdx];
         const f32 massKg = 640.0f;

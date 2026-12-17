@@ -1,22 +1,25 @@
 #pragma once
+
 #include "scene/mesh.hpp"
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <utility>
-#include <cmath>
-#include <algorithm>
 
-namespace aether::isla_vista {
-// Split only static, opaque, widely scattered groups. Ownership is by the
-// centroid, bounds are the union of full triangles, including seam vertices.
-inline bool streetClusters(const MeshData& src, std::vector<MeshData>& parts) {
+namespace aether::mesh_clusters {
+
+// Split only static, opaque, widely scattered groups into tight 32m spatial BLAS clusters.
+// Ownership is by triangle centroid; bounds are the union of full triangles including seam vertices.
+inline bool splitWideStaticMesh(const MeshData& src, std::vector<MeshData>& parts) {
     if (!parts.empty()) return false;
-    const auto span=src.aabbMax-src.aabbMin;
+    const auto span = src.aabbMax - src.aabbMin;
     const float maxXZ = std::max(span.x, span.z);
     const float minXZ = std::min(span.x, span.z);
-    const bool wideStreet = (span.x>=160.f && span.z>=70.f) || (maxXZ>=160.f && minXZ>=40.f);
-    // Never shatter already-partitioned regional coast/horizon chunks, but ALWAYS spatially tile wide Del Playa street/roof/wire meshes!
-    if(src.dynamic || src.alphaTested || src.deform.kind || src.indices.size()>3*6000000 || src.indices.size()<3*64 ||
-       src.indices.size()%3 || !wideStreet || src.name.starts_with("Coast ") || src.name.starts_with("IVC/")) return false;
+    const bool wide = (span.x >= 160.f && span.z >= 70.f) || (maxXZ >= 160.f && minXZ >= 40.f);
+    if (src.dynamic || src.alphaTested || src.deform.kind || src.indices.size() > 3 * 6000000 || src.indices.size() < 3 * 64 ||
+        src.indices.size() % 3 || !wide || src.name.starts_with("Coast ") || src.name.starts_with("IVC/")) {
+        return false;
+    }
     constexpr double cellWidth = 32.0;
     constexpr double invThreeCell = 1.0 / (3.0 * cellWidth);
     const int minCx = static_cast<int>(std::floor(static_cast<double>(src.aabbMin.x) / cellWidth)) - 1;
@@ -66,20 +69,21 @@ inline bool streetClusters(const MeshData& src, std::vector<MeshData>& parts) {
     std::vector<u32> remap(src.vertices.size(), ~0u);
     parts.reserve(nonEmptyBuckets.size());
     for (const auto& indices : nonEmptyBuckets) {
-        auto& dst=parts.emplace_back();
-        dst.name=src.name;
+        auto& dst = parts.emplace_back();
+        dst.name = src.name;
         dst.indices.reserve(indices.size());
-        for(auto id:indices){
-            auto& slot=remap[id];
-            if(slot==~0u){
-                slot=static_cast<u32>(dst.vertices.size());
+        for (auto id : indices) {
+            auto& slot = remap[id];
+            if (slot == ~0u) {
+                slot = static_cast<u32>(dst.vertices.size());
                 dst.vertices.push_back(src.vertices[id]);
             }
             dst.indices.push_back(slot);
         }
-        for(auto id:indices) remap[id]=~0u;
+        for (auto id : indices) remap[id] = ~0u;
         computeBounds(dst);
     }
     return true;
 }
-}
+
+} // namespace aether::mesh_clusters

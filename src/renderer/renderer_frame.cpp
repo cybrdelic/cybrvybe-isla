@@ -1,7 +1,7 @@
 #include "core/engine_config.hpp"
 #include "core/street_perf.hpp"
 #include "renderer/renderer.hpp"
-#include "scene/isla_vista/breeze.hpp"
+#include "scene/wind_breeze.hpp"
 #include "gameplay/character_controller.hpp"
 #include "physics/physics.hpp"
 #include "core/log.hpp"
@@ -48,7 +48,7 @@ static glm::vec3 coastalTransmission(double mu) {
 static bool deviceRain(const Scene& scene, const RendererSettings& settings) {
     static const bool cpuRain=aether::envCStr("IV_CPU_RAIN")!=nullptr;
     return !cpuRain && !street_perf::baseline && !settings.offlineReference &&
-        settings.rainIntensity>.01f && isla_vista::coastalStudy(scene);
+        settings.rainIntensity>.01f && scene.isCoastalStudy();
 }
 
 void Renderer::stepFrameWeatherSim(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt) {
@@ -437,7 +437,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
         m_localPressure=room<(m_localPressure?512ull:192ull)*1024*1024;
     }
     const bool primeWater=!m_localPressure && (scene.stormPrepared() ||
-        (!settings.offlineReference && settings.restirDIEnabled && isla_vista::coastalStudy(scene)));
+        (!settings.offlineReference && settings.restirDIEnabled && scene.isCoastalStudy()));
     if (ensureEffectImages(m_hasBrazierFluidThisFrame, m_hasArenaFluidThisFrame,
                            m_hasWaterWaveThisFrame || primeWater, settings.restirDIEnabled && volumetricActive)) {
         updateStaticDescriptorBindings();
@@ -468,7 +468,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     const bool wetSkyReady = m_lastSunDir.y > -.02f && !m_sceneHasBlendMats && m_restirDIWetCoastalPipe && m_pathtraceSpecWetCoastalRt.pipe && m_pathtraceGiWetCoastalRt.pipe && m_useRtSpec && m_useRtGi && m_pathtraceSpecRt.pipe && m_pathtraceGiRt.pipe && m_ctx.supportsRayTracingPipeline();
     const bool useMarineLutsThisFrame = dlssRRMode && settings.restirDIEnabled
                                      && std::string_view(m_loadedEnvMapPath).ends_with("isla-air-v1.hdr")
-                                     && isla_vista::weatherEnabled()
+                                     && aether::wind::weatherEnabled()
                                      && (m_marineSkyPipe != VK_NULL_HANDLE)
                                      && (m_accumFrameCount <= 1u)
                                      && (m_emissiveCount == 0u)
@@ -542,11 +542,11 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
         sUbo.envMapParams.x *= (sunDirWorld.y >= 0.f ? env.sunIntensity : 0.f)/16000.f;
         sUbo.envMapParams.w = 1.f; // no HDRI mip-tree importance sampling
         sUbo.skyExposure = env.skyExposure;
-        if (isla_vista::weatherEnabled()) {
+        if (aether::wind::weatherEnabled()) {
             // Use the same incident flux for direct hits and indirect paths.
             // Transmission through the cloud deck is sampled at each shading point.
             sUbo.envMapParams.z = -2.f;
-            sUbo.envMapParams.y = isla_vista::windSpeed;
+            sUbo.envMapParams.y = aether::wind::windSpeed;
             sUbo.sunDirIntensity.w = env.sunIntensity;
         }
         sUbo.sunColorTurbidity = glm::vec4(env.sunColor*coastalTransmission(sunDirWorld.y),env.skyTurbidity);
@@ -980,7 +980,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     }
 
     const bool coastalMarineSky = std::string_view(m_loadedEnvMapPath).ends_with("isla-air-v1.hdr")
-                               && isla_vista::weatherEnabled()
+                               && aether::wind::weatherEnabled()
                                && (m_marineSkyPipe != VK_NULL_HANDLE);
     const bool envDomeRisActive = (m_envMap.view != VK_NULL_HANDLE) && (m_envMipLevels > 1u)
                                && (m_lastEnvIntensity > 0.0f) && (m_lastSunIntensity <= 0.01f);
@@ -2263,14 +2263,14 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     };
     emitReflexMarker(VK_LATENCY_MARKER_SIMULATION_END_NV);
 
-    const bool coastal=isla_vista::coastalStudy(scene) && settings.restirDIEnabled;
+    const bool coastal=scene.isCoastalStudy() && settings.restirDIEnabled;
     const bool overlap=coastal && !street_perf::baseline;
     auto& staged=m_accel.interactiveBatch();
     if(overlap) {
         // Scene state here is CPU-owned. All GPU writes and refits stay after the fence.
         stepFrameWeatherSim(scene,camera,settings,totalTime,dt);
         const glm::vec3 camFwd = camera.forward();
-        if(isla_vista::weatherEnabled()) isla_vista::stepBreeze(scene,totalTime,dt,camera.position,&camFwd);
+        if(aether::wind::weatherEnabled()) aether::wind::stepBreeze(scene,totalTime,dt,camera.position,&camFwd);
         street_perf::split("wind");
         m_accel.collectInstances(scene,staged);
         street_perf::split("collect");
@@ -2408,12 +2408,12 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
 
     auto& instances=m_accel.interactiveMetadata();
     street_perf::split("sync");
-    if (!overlap && coastal && isla_vista::weatherEnabled()) {
+    if (!overlap && coastal && aether::wind::weatherEnabled()) {
         const glm::vec3 camFwd = camera.forward();
-        isla_vista::stepBreeze(scene,totalTime,dt,camera.position,&camFwd);
+        aether::wind::stepBreeze(scene,totalTime,dt,camera.position,&camFwd);
     }
     if (!overlap) street_perf::split("wind");
-    const bool forestStaged = !overlap && !street_perf::baseline && scene.activeShowcase() == ShowcaseSceneId::SimulatureForest;
+    const bool forestStaged = !overlap && !street_perf::baseline && scene.worldProfile().useStagedBreezeFlush;
     if (forestStaged) {
         m_accel.setStreamEye(camera.position);
         m_accel.collectInstances(scene, staged);

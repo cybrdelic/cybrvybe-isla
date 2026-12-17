@@ -5,8 +5,7 @@
 #include "gameplay/destruction.hpp"
 #include "gameplay/vehicle_sim.hpp"
 #include "gameplay/street_life.hpp"
-#include "scene/isla_vista/breeze.hpp"
-#include "scene/simulature_forest/module.hpp"
+#include "scene/wind_breeze.hpp"
 #include "core/log.hpp"
 
 #include <algorithm>

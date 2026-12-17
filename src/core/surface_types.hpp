@@ -162,7 +162,7 @@ inline MeshRoleFlags classifyMeshRolesOnce(std::string_view name) {
         flags |= MeshRoleFlags::Backdrop | MeshRoleFlags::ExcludeJolt;
     }
     if (has("wall") || has("float coat") || has("stucco") || has("drywall") || has("roof") ||
-        has("dp_") || has("6570") || has("parapet") || has("ceiling") || has("stair")) {
+        has("dp_") || has("facade") || has("exterior") || has("parapet") || has("ceiling") || has("stair")) {
         flags |= MeshRoleFlags::Architectural;
     }
     if (has("raindrop") || has("splash") || has("ember") || has("muzzle") || has("tracer") || has("shell")) {

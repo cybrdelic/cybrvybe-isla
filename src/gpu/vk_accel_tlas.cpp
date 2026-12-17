@@ -4,8 +4,8 @@
 #include "renderer/frame_work.hpp"
 #include "gpu/vk_accel.hpp"
 #include "gpu/vk_deform.hpp"
-#include "gpu/street_clusters.hpp"
-#include "scene/isla_vista/breeze.hpp"
+#include "gpu/mesh_clusters.hpp"
+#include "scene/wind_breeze.hpp"
 #include "core/log.hpp"
 
 #include <algorithm>
@@ -53,7 +53,7 @@ void VkAccelManager::collectInstances(const Scene& scene, InstanceBatch& batch) 
     const auto* renderers=reg.components<MeshRenderer>();
     const auto* transforms=reg.components<Transform>();
     const auto* previous=reg.components<PrevTransform>();
-    const auto* winds=reg.components<isla_vista::Breeze>();
+    const auto* winds=reg.components<aether::wind::Breeze>();
     const auto* rigid=reg.components<RigidBody>();
     const auto* cloth=reg.components<ClothBody>();
     const auto* skin=reg.components<SkinnedMesh>();
@@ -138,11 +138,11 @@ void VkAccelManager::collectInstances(const Scene& scene, InstanceBatch& batch) 
             u8 mask=partitioned ? batch.masks[i] : maskFor(mr);
             const Transform* tf=nullptr;
             const PrevTransform* prev=nullptr;
-            const isla_vista::Breeze* wind=nullptr;
+            const aether::wind::Breeze* wind=nullptr;
             if(street_perf::baseline){
                 if(reg.has<Transform>(e)) tf=&reg.get<Transform>(e);
                 if(reg.has<PrevTransform>(e)) prev=&reg.get<PrevTransform>(e);
-                if(reg.has<isla_vista::Breeze>(e)) wind=&reg.get<isla_vista::Breeze>(e);
+                if(reg.has<aether::wind::Breeze>(e)) wind=&reg.get<aether::wind::Breeze>(e);
             }else{
                 if(transforms && transforms->has(e)) tf=&transforms->get(e);
                 if(previous && previous->has(e)) prev=&previous->get(e);
@@ -385,7 +385,7 @@ void VkAccelManager::collectInstances(const Scene& scene, InstanceBatch& batch) 
                     r.dynamic |= dynamic || hasCloth;
                     const Transform* tf = (transforms && transforms->has(e)) ? &transforms->get(e) : nullptr;
                     const PrevTransform* prev = (previous && previous->has(e)) ? &previous->get(e) : nullptr;
-                    const isla_vista::Breeze* wind = (winds && winds->has(e)) ? &winds->get(e) : nullptr;
+                    const aether::wind::Breeze* wind = (winds && winds->has(e)) ? &winds->get(e) : nullptr;
                     u8 mask = batch.masks[i];
                     if (maxD > 0.f && mask && m_hasStreamEye && tf) {
                         const glm::vec3 d = tf->position - m_streamEye;
@@ -860,8 +860,7 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     // With stable street topology amortize periodic rebuilds over ~4s at 60 Hz.
     // Count, layout and BLAS identity changes always force a rebuild.
     const bool shortRefits = engineConfig().gpu.shortRefits;
-    const u32 dryRefits=(scene.activeShowcase()==ShowcaseSceneId::IslaVista ||
-                         scene.activeShowcase()==ShowcaseSceneId::SimulatureForest) && !shortRefits?256u:128u;
+    const u32 dryRefits = shortRefits ? 128u : scene.worldProfile().dryRefitBudget;
     const bool canRefit = (m_tlas != VK_NULL_HANDLE)
                        && m_tlasAllowsUpdate
                        && (count == m_tlasBuiltCount)

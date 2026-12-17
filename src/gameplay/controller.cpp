@@ -15,8 +15,8 @@
 namespace aether {
 
 void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, PhysicsWorld& physics, EngineActions& actions) {
-    const bool isIsla = (scene.activeShowcase() == ShowcaseSceneId::IslaVista);
-    const bool isOpenWorld = isIsla || (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
+    const bool isIsla = scene.worldProfile().hasStreetNpcsAndTraffic;
+    const bool isOpenWorld = scene.worldProfile().isOpenWorld;
     if (isOpenWorld && !street.begin(scene, physics, cam)) {
         AETHER_WARN("Walk", "No clear floor at this camera or any street preset");
         return;
@@ -92,7 +92,7 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
         }
         if (street.active() && isIsla) {
             destruction.ensurePools(scene);
-            vehicles.spawnIslaVistaVehicles(scene, physics);
+            if (auto* wm = scene.activeWorldModule()) wm->populateVehicles(vehicles, scene, physics);
             vehicles.startTraffic(scene,physics);
             people.start(scene,physics,character.skeletonId);
             destruction.beginLayout(scene);
@@ -177,8 +177,8 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
     if (todNoticeTimer > 0.0f) todNoticeTimer = std::max(0.0f, todNoticeTimer - dt);
 
     static play::LivePlay live;
-    const bool isla = scene.activeShowcase() == ShowcaseSceneId::IslaVista;
-    const bool openWorld = isla || scene.activeShowcase() == ShowcaseSceneId::SimulatureForest;
+    const bool isla = scene.worldProfile().hasStreetNpcsAndTraffic;
+    const bool openWorld = scene.worldProfile().isOpenWorld;
     if (isla) {
         static const auto root = std::filesystem::path(AETHER_SHADER_DIR).parent_path();
         live.poll(root);

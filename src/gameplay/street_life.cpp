@@ -1,7 +1,6 @@
 #include "gameplay/street_life.hpp"
 
 #include "core/engine_config.hpp"
-#include "gameplay/del_playa_route.hpp"
 #include "gameplay/vehicle_sim.hpp"
 #include "physics/physics.hpp"
 #include "scene/gltf_loader.hpp"
@@ -80,11 +79,19 @@ void StreetLife::start(Scene& s, const PhysicsWorld& physics, u32 player) {
     if (player >= s.skeletons().size()) return;
     auto& r = s.registry();
     std::vector<Entity> sources, attachments;
-    // Load Astra 35k-tri 52-joint skinned civilian_hair_lod.glb ONCE so civilians get shoulder-conforming hair
+    // Load 35k-tri 52-joint skinned civilian_hair_lod.glb ONCE so civilians get shoulder-conforming hair
     Entity hairLodSrc = INVALID_ENTITY;
-    const auto hairLodPath = std::filesystem::path(AETHER_SHADER_DIR).parent_path()
-                           / "assets" / "isla_props" / "del_playa_kit" / "civilian_hair_lod.glb";
-    if (std::filesystem::is_regular_file(hairLodPath)) {
+    std::filesystem::path hairLodPath;
+    if (const IWorldModule* wm = s.activeWorldModule()) {
+        hairLodPath = wm->resolveWorldAsset("civilian_hair_lod.glb");
+    }
+    if (hairLodPath.empty() || !std::filesystem::is_regular_file(hairLodPath)) {
+        const auto repoRoot = std::filesystem::path(AETHER_SHADER_DIR).parent_path();
+        if (std::filesystem::is_regular_file(repoRoot / "assets" / "characters" / "civilian_hair_lod.glb")) {
+            hairLodPath = repoRoot / "assets" / "characters" / "civilian_hair_lod.glb";
+        }
+    }
+    if (!hairLodPath.empty() && std::filesystem::is_regular_file(hairLodPath)) {
         const auto prevSkels = s.skeletons().size();
         const auto prevMeshes = s.meshes().size();
         GltfImportOptions hOpt{};
@@ -139,9 +146,11 @@ void StreetLife::start(Scene& s, const PhysicsWorld& physics, u32 player) {
     constexpr float shirtPal[][3] = {{.56f, .24f, .18f}, {.26f, .38f, .25f}, {.68f, .63f, .54f}, {.58f, .44f, .18f}, {.48f, .24f, .30f}, {.22f, .24f, .28f}};
     constexpr float hairPal[][3]  = {{.68f, .50f, .34f}, {.76f, .44f, .28f}, {.88f, .72f, .46f}, {.56f, .45f, .35f}, {.72f, .56f, .40f}, {.62f, .48f, .36f}};
     constexpr float pantsPal[][3] = {{.24f, .22f, .19f}, {.16f, .19f, .26f}, {.34f, .30f, .24f}, {.18f, .20f, .18f}, {.22f, .18f, .17f}, {.15f, .16f, .20f}};
+    const RoadCorridor* road = s.activeRoadCorridor();
+    if (!road || !road->valid()) return;
     for (int i = 0; i < maxResidents; ++i) {
         float x = residences[i], side = (i % 2 ? 1.f : -1.f) * 5.15f;
-        auto ground = physics.raycast(s, {x, .48f, del_playa::center(x) + side}, {0, -1, 0}, 1.5f, true, nullptr, 0, false, false, false, true);
+        auto ground = physics.raycast(s, {x, .48f, road->centerZ(x) + side}, {0, -1, 0}, 1.5f, true, nullptr, 0, false, false, false, true);
         if (!ground.hit || ground.normal.y < .72f) continue;
         auto skeleton = s.skeletons()[player];
         skeleton.externalPoseMode = false;
@@ -278,8 +287,10 @@ void StreetLife::tick(Scene& s, const PhysicsWorld& physics, VehicleManager& car
         }
         bool greet = a.cooldown > 12.15f && a.alarm == 0;
         bool walk = a.alarm > 0 || (a.pause <= 0 && std::abs(goal - p.x) > .22f);
+        const RoadCorridor* road = s.activeRoadCorridor();
+        if (!road || !road->valid()) continue;
         glm::vec3 dir(goal > p.x ? 1.f : -1.f, 0, 0);
-        dir.z = del_playa::slope(p.x) * dir.x + glm::clamp(del_playa::center(p.x) + a.side - p.z, -.6f, .6f);
+        dir.z = road->slopeDZDX(p.x) * dir.x + glm::clamp(road->centerZ(p.x) + a.side - p.z, -.6f, .6f);
         if (a.alarm > 0) dir.z += a.side > 0 ? .42f : -.42f;
         dir = glm::normalize(dir);
         if (greet || walk) {

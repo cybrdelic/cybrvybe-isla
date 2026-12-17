@@ -2,8 +2,6 @@
 #include "core/street_perf.hpp"
 #include "scene/scene.hpp"
 #include "scene/door_clearance.hpp"
-#include "scene/isla_vista/module.hpp"
-#include "scene/simulature_forest/module.hpp"
 #include "scene/gltf_loader.hpp"
 #include "physics/physics.hpp"
 #include "core/job_system.hpp"
@@ -19,6 +17,8 @@ namespace aether {
 
 void Scene::clear() {
     m_registry.clear();
+    m_worldProfile = {};
+    m_activeWorldModule = nullptr;
     m_meshes.clear();
     m_materials.clear();
     m_textures.clear();
@@ -592,30 +592,37 @@ Entity Scene::createClothBanner(glm::vec3 origin, f32 width, f32 height, u32 seg
 
 void Scene::loadShowcase(ShowcaseSceneId id) {
     clear();
+    ensureBuiltInWorldsRegistered();
     m_activeShowcase = id;
     ensureProjectileAssets();
 
-    if (id == ShowcaseSceneId::Courtyard) buildCourtyard();
-    else if (id == ShowcaseSceneId::Cornell) buildCornell();
-    else if (id == ShowcaseSceneId::Calibration) buildCalibration();
-    else if (id == ShowcaseSceneId::SponzaBase) buildSponza(false, false, false);
-    else if (id == ShowcaseSceneId::SponzaIvy) buildSponza(false, true, true);
-    else if (id == ShowcaseSceneId::JungleRuins) buildJungleRuins();
-    else if (id == ShowcaseSceneId::IslaVista) isla_vista::load(*this);
-    else if (id == ShowcaseSceneId::SimulatureForest) simulature_forest::load(*this);
-    else if (id == ShowcaseSceneId::SpectrocityGems) buildSpectrocityGems();
-    else if (id == ShowcaseSceneId::FirearmsStudio) buildFirearmsStudio();
-    else if (id == ShowcaseSceneId::AutomotiveShowroom) buildAutomotiveShowroom();
-    else if (id == ShowcaseSceneId::MotionSandbox) buildMotionSandbox();
-    else if (id == ShowcaseSceneId::KinoDeakinsArchive) buildKinoDeakinsArchive();
-    else if (id == ShowcaseSceneId::KinoNoirRainAlley) buildKinoNoirRainAlley();
-    else if (id == ShowcaseSceneId::KinoVenetianNoir) buildKinoVenetianNoir();
-    else if (id == ShowcaseSceneId::KinoFireSanctuary) buildKinoFireSanctuary();
-    else if (id >= ShowcaseSceneId::KinoHumanBreach && id <= ShowcaseSceneId::KinoHumanFirstLight) {
-        buildKinoHumanPortrait(static_cast<u32>(id) - static_cast<u32>(ShowcaseSceneId::KinoHumanBreach));
-    } else if (id >= ShowcaseSceneId::KinoRav4Feature && id <= ShowcaseSceneId::KinoWillysRails) {
-        buildKinoCodexVehicleScene(id);
-    } else buildSponza(true, true, false);
+    if (auto* worldMod = WorldRegistry::instance().find(id)) {
+        m_activeWorldModule = worldMod;
+        m_worldProfile = worldMod->profile();
+        WorldRegistry::instance().setActiveSaveSubdir(m_worldProfile.saveSubdir);
+        worldMod->load(*this);
+    } else {
+        WorldRegistry::instance().setActiveSaveSubdir("OpenWorld");
+        if (id == ShowcaseSceneId::Courtyard) buildCourtyard();
+        else if (id == ShowcaseSceneId::Cornell) buildCornell();
+        else if (id == ShowcaseSceneId::Calibration) buildCalibration();
+        else if (id == ShowcaseSceneId::SponzaBase) buildSponza(false, false, false);
+        else if (id == ShowcaseSceneId::SponzaIvy) buildSponza(false, true, true);
+        else if (id == ShowcaseSceneId::JungleRuins) buildJungleRuins();
+        else if (id == ShowcaseSceneId::SpectrocityGems) buildSpectrocityGems();
+        else if (id == ShowcaseSceneId::FirearmsStudio) buildFirearmsStudio();
+        else if (id == ShowcaseSceneId::AutomotiveShowroom) buildAutomotiveShowroom();
+        else if (id == ShowcaseSceneId::MotionSandbox) buildMotionSandbox();
+        else if (id == ShowcaseSceneId::KinoDeakinsArchive) buildKinoDeakinsArchive();
+        else if (id == ShowcaseSceneId::KinoNoirRainAlley) buildKinoNoirRainAlley();
+        else if (id == ShowcaseSceneId::KinoVenetianNoir) buildKinoVenetianNoir();
+        else if (id == ShowcaseSceneId::KinoFireSanctuary) buildKinoFireSanctuary();
+        else if (id >= ShowcaseSceneId::KinoHumanBreach && id <= ShowcaseSceneId::KinoHumanFirstLight) {
+            buildKinoHumanPortrait(static_cast<u32>(id) - static_cast<u32>(ShowcaseSceneId::KinoHumanBreach));
+        } else if (id >= ShowcaseSceneId::KinoRav4Feature && id <= ShowcaseSceneId::KinoWillysRails) {
+            buildKinoCodexVehicleScene(id);
+        } else buildSponza(true, true, false);
+    }
 
     rebuildEmissiveLights();
     AETHER_INFO("Scene", "Loaded showcase %u (%zu entities, %zu meshes, %zu materials, %zu emissive tris)",

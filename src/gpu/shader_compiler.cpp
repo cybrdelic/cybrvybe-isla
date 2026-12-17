@@ -87,6 +87,7 @@ static std::shared_ptr<const CachedShaderSource> loadCachedShaderSource(
 }
 
 static void hashShaderRecursive(const std::filesystem::path& file, const std::filesystem::path& root,
+                                const std::vector<std::filesystem::path>& extraDirs,
                                 std::unordered_set<std::string>& visited, u64& hash) {
     auto entry = loadCachedShaderSource(file, root);
     if (!entry) return;
@@ -103,14 +104,25 @@ static void hashShaderRecursive(const std::filesystem::path& file, const std::fi
     for (const auto& incName : entry->includes) {
         std::filesystem::path incPath = file.parent_path() / incName;
         auto incEntry = loadCachedShaderSource(incPath, root);
+        if (!incEntry) {
+            for (const auto& extra : extraDirs) {
+                std::filesystem::path cand = extra / incName;
+                if (auto e = loadCachedShaderSource(cand, extra)) {
+                    incPath = cand;
+                    incEntry = std::move(e);
+                    break;
+                }
+            }
+        }
         if (!incEntry) incPath = root / incName;
-        hashShaderRecursive(incPath, root, visited, hash);
+        hashShaderRecursive(incPath, root, extraDirs, visited, hash);
     }
 }
 
 class ShaderIncluder : public glslang::TShader::Includer {
 public:
-    explicit ShaderIncluder(const std::filesystem::path& root) : m_root(root) {}
+    ShaderIncluder(const std::filesystem::path& root, const std::vector<std::filesystem::path>& extraDirs)
+        : m_root(root), m_extraDirs(extraDirs) {}
 
     IncludeResult* includeLocal(const char* headerName, const char* includerName, size_t) override {
         std::filesystem::path dir = m_root;
@@ -119,15 +131,28 @@ public:
             if (incP.has_parent_path()) dir = m_root / incP.parent_path();
         }
         std::filesystem::path full = dir / headerName;
+        std::filesystem::path baseRoot = m_root;
         auto entry = loadCachedShaderSource(full, m_root);
         if (!entry) {
+            for (const auto& extra : m_extraDirs) {
+                std::filesystem::path cand = extra / headerName;
+                if (auto e = loadCachedShaderSource(cand, extra)) {
+                    full = cand;
+                    baseRoot = extra;
+                    entry = std::move(e);
+                    break;
+                }
+            }
+        }
+        if (!entry) {
             full = m_root / headerName;
+            baseRoot = m_root;
             entry = loadCachedShaderSource(full, m_root);
         }
         if (!entry) return nullptr;
 
         auto* holder = new std::shared_ptr<const CachedShaderSource>(std::move(entry));
-        return new IncludeResult(full.lexically_relative(m_root).generic_string(), (*holder)->content.data(), (*holder)->content.size(), holder);
+        return new IncludeResult(full.lexically_relative(baseRoot).generic_string(), (*holder)->content.data(), (*holder)->content.size(), holder);
     }
 
     IncludeResult* includeSystem(const char* headerName, const char* includerName, size_t depth) override {
@@ -143,6 +168,7 @@ public:
 
 private:
     std::filesystem::path m_root;
+    std::vector<std::filesystem::path> m_extraDirs;
 };
 
 static std::atomic<int> g_glslangRefCount{0};
@@ -199,8 +225,28 @@ static EShLanguage toGlslangStage(VkShaderStageFlagBits stage) {
     }
 }
 
+void ShaderCompiler::addWorldShaderDir(const std::filesystem::path& dir) {
+    if (dir.empty()) return;
+    std::error_code ec;
+    const auto norm = std::filesystem::weakly_canonical(dir, ec);
+    const auto& key = ec ? dir : norm;
+    for (const auto& existing : m_worldShaderDirs) {
+        if (existing == key) return;
+    }
+    m_worldShaderDirs.push_back(key);
+}
+
+std::filesystem::path ShaderCompiler::resolveShaderPath(const std::string& filename) const {
+    std::error_code ec;
+    for (auto it = m_worldShaderDirs.rbegin(); it != m_worldShaderDirs.rend(); ++it) {
+        std::filesystem::path cand = *it / filename;
+        if (std::filesystem::is_regular_file(cand, ec)) return cand;
+    }
+    return m_shaderDir / filename;
+}
+
 u64 ShaderCompiler::computeShaderHash(const std::string& filename, VkShaderStageFlagBits stage, bool enableNvSer) const {
-    std::filesystem::path fullPath = m_shaderDir / filename;
+    std::filesystem::path fullPath = resolveShaderPath(filename);
     u64 contentHash = 14695981039346656037ull;
     const char* versionSalt = "AETHER_SPV_V3_VK13_SPV16_SER";
     contentHash = fnv1a64(contentHash, versionSalt, std::strlen(versionSalt));
@@ -209,13 +255,13 @@ u64 ShaderCompiler::computeShaderHash(const std::string& filename, VkShaderStage
     const u8 serByte = (enableNvSer && stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) ? 1u : 0u;
     contentHash = fnv1a64(contentHash, &serByte, sizeof(serByte));
     std::unordered_set<std::string> visited;
-    hashShaderRecursive(fullPath, m_shaderDir, visited, contentHash);
+    hashShaderRecursive(fullPath, m_shaderDir, m_worldShaderDirs, visited, contentHash);
     return contentHash;
 }
 
 bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFlagBits stage, std::vector<u32>& outSpirv, std::string& outError, bool enableNvSer) const {
     const EShLanguage lang = toGlslangStage(stage);
-    std::filesystem::path fullPath = m_shaderDir / filename;
+    std::filesystem::path fullPath = resolveShaderPath(filename);
     auto entry = loadCachedShaderSource(fullPath, m_shaderDir);
     if (!entry) {
         outError = "Cannot open shader file: " + fullPath.string();
@@ -276,7 +322,7 @@ bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFl
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_3);
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_6);
 
-    ShaderIncluder includer(m_shaderDir);
+    ShaderIncluder includer(m_shaderDir, m_worldShaderDirs);
     const TBuiltInResource* res = GetDefaultResources();
     EShMessages msgs = static_cast<EShMessages>(EShMsgSpvRules | EShMsgVulkanRules);
 

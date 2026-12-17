@@ -1,7 +1,6 @@
 #pragma once
 #include "editor/studio_theme.hpp"
 #include "editor/ui.hpp"
-#include "scene/isla_vista/module.hpp"
 #include <cstdio>
 #include <cctype>
 #include <cstring>

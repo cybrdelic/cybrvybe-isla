@@ -444,8 +444,8 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
         if (raw.empty()) return false;
         const std::string s = toLowerCopy(raw);
         // Only authored terrain surfaces override vegetation filtering.
-        for (const char* name : {"g | formation", "g | corner grade", "6570 / courtyard sod", "courtyard sod"}) {
-            if (s == name || s.starts_with(std::string(name) + ".")) return true;
+        for (const char* name : {"g | formation", "g | corner grade", "courtyard sod"}) {
+            if (s == name || s.starts_with(std::string(name) + ".") || s.ends_with("/ courtyard sod")) return true;
         }
         return false;
     };
@@ -483,8 +483,8 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
         }
     }
 
-    const bool isSimForest = (scene.activeShowcase() == ShowcaseSceneId::SimulatureForest);
-    const std::size_t reserveCap = isSimForest ? std::min<std::size_t>(mrCount, 2048u) : mrCount;
+    const bool skipPassThroughFoliage = scene.worldProfile().skipFoliagePhysicsBvh;
+    const std::size_t reserveCap = skipPassThroughFoliage ? std::min<std::size_t>(mrCount, 2048u) : mrCount;
     m_staticInstances.reserve(reserveCap);
     m_entityStaticSlots.clear();
     m_entityStaticSlots.reserve(reserveCap);
@@ -515,8 +515,8 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
             && (!meshSkip[mr.meshId] || allowGroundCollider)
             && (!mesh.alphaTested || allowGlassCollider || (allowGroundCollider && (mr.materialId >= mats.size() || mats[mr.materialId].gpu.gltfAlphaMode <= 1u)))
             && (mr.materialId >= mats.size() || !matSkip[mr.materialId] || allowGroundCollider);
-        // Performance fast-path for SimulatureForest: skip tens of thousands of pass-through canopy boughs & flora BEFORE 4x4 matrix inversion & viewport BVH insertion!
-        if (isSimForest && !solid) continue;
+        // Performance fast-path for dense forested biomes: skip pass-through canopy boughs & flora BEFORE matrix inversion & BVH insertion!
+        if (skipPassThroughFoliage && !solid) continue;
 
         glm::mat4 world = reg.has<Transform>(e) ? reg.get<Transform>(e).matrix() : glm::mat4(1.0f);
         f32 sx = glm::length(glm::vec3(world[0]));
@@ -775,7 +775,7 @@ void PhysicsWorld::ensureMeshBVH(const Scene& scene, u32 meshId, bool mappedOnly
     const bool useDiskCache = (nTris >= 2048u) && !mesh.dynamic;
     std::filesystem::path diskPath;
     if (useDiskCache) {
-        diskPath = bvhCachePathFor(bvhKey, scene.activeShowcase() == ShowcaseSceneId::IslaVista);
+        diskPath = bvhCachePathFor(bvhKey, scene.worldProfile().useDiskBvhCache);
         if (!street_perf::baseline) {
             if (auto tree=mapCollisionTree(diskPath,bvhKey,nTris)) {
                 // Keep file mappings scoped to this scene instead of pinning
@@ -2368,7 +2368,7 @@ void PhysicsWorld::moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm:
     const bool coast = pos.x >= -85.f && pos.x <= 450.f && pos.z >= 70.f && pos.z <= 225.f;
     const bool plaza = pos.x >= 714.f && pos.x <= 766.f && pos.z >= -19.f && pos.z <= 29.f;
     const float rescueLevel = coast ? -12.f : plaza ? -4.f : -.78f;
-    if (scene.activeShowcase() == ShowcaseSceneId::IslaVista && pos.y < rescueLevel) {
+    if (scene.worldProfile().enableFallRescue && pos.y < rescueLevel) {
         const PhysicsRayHit rescueHit = raycast(scene, {pos.x, pos.y + 4.5f, pos.z}, {0.0f, -1.0f, 0.0f}, 6.0f, true);
         if (rescueHit.hit && rescueHit.normal.y > 0.48f && rescueHit.point.y >= -0.65f) {
             pos.y = rescueHit.point.y + 0.01f;

@@ -41,7 +41,7 @@ inline Substance classify(std::string name,unsigned kind){
     if(has("stucco")||has("float coat")||has("render")||has("ochre")||has("parapet")||has("garden wall")||has("dp_")) return Substance::stucco;
     if(has("plaster")||has("paint")) return Substance::plaster;
     if(has("concrete")||has("foundation")||has("footing")||has("retaining")||has("curb")||has("kerb")||has("slab")||has("broom")||has("rolled")||has("walk")||has("paving")||has("rebar")) return Substance::concrete;
-    if(has("wall")||has("6570")) return Substance::stucco;
+    if(has("wall")||has("facade")||has("exterior")) return Substance::stucco;
     return Substance::plaster;
 }
 struct Cut {

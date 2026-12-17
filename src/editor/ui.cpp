@@ -1,11 +1,8 @@
 #include "editor/studio_shell.hpp"
 #include "editor/play_hints.hpp"
 #include "editor/street_hud.hpp"
+#include "scene/wind_breeze.hpp"
 #include <chrono>
-#include "scene/isla_vista/module.hpp"
-#include "scene/isla_vista/breeze.hpp"
-#include "scene/isla_vista/agent_control.hpp"
-#include "scene/isla_vista/agent_monitor.hpp"
 
 #include <imgui.h>
 #include <algorithm>
@@ -16,61 +13,6 @@
 #include <glm/gtx/quaternion.hpp>
 
 namespace aether {
-
-#ifdef _WIN32
-static void drawAgentControl(Renderer& renderer) {
-    using namespace isla_vista;
-    auto& gate = agentControl;
-    if (!gate.allow) return;
-    bool enabled=gate.enabled;
-    if (ImGui::Checkbox("Allow agent rendering", &enabled)) gate.toggle(enabled);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Only while Studio is in standby. Resuming takes priority over agent work.");
-    static AgentMonitor monitor;
-    static const auto adapter = [&] {
-        VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-        props.pNext=&ids;
-        vkGetPhysicalDeviceProperties2(renderer.context().physicalDevice(),&props);
-        LUID id{};
-        if (ids.deviceLUIDValid) std::memcpy(&id,ids.deviceLUID,sizeof(id));
-        return id;
-    }();
-    monitor.refresh(gate.build, adapter);
-    const auto& r=monitor.report;
-    const bool busy=r.occupied || !r.workers.empty() || !gate.current.empty() || gate.draining;
-    const char* summary=!monitor.sampled ? "Checking GPU" :
-        busy ? (enabled ? "GPU activity" : "Checking remaining work") :
-        r.incomplete ? "Status unavailable" : gate.targets ? "Camera buffers resident" : "No agent work detected";
-    const int queued=int(r.waiting.size()+gate.queued);
-    if (!ImGui::TreeNodeEx("##AgentGPU",ImGuiTreeNodeFlags_SpanAvailWidth|ImGuiTreeNodeFlags_NoTreePushOnOpen,
-                            "%s  /  %d queued",summary,queued)) return;
-    auto usage=[](std::optional<UINT64> bytes) -> std::string {
-        if (!bytes) return "VRAM unknown";
-        if (*bytes && *bytes < 1048576) return "<1 MiB";
-        return std::to_string(*bytes / 1048576)+" MiB";
-    };
-    ImGui::BeginChild("##AgentDetails",{0,143},ImGuiChildFlags_None);
-    ImGui::TextWrapped("Studio total   %s",usage(r.desktop).c_str());
-    ImGui::TextDisabled("Includes the resident scene");
-    if (gate.compiling) ImGui::TextWrapped("Compiling camera shader");
-    if (gate.targets) ImGui::TextWrapped("Camera targets   10.1 MiB in Studio");
-    if (gate.draining) ImGui::TextWrapped("Releasing camera resources");
-    if (!gate.current.empty()) ImGui::TextWrapped("Camera   %s",gate.current.c_str());
-    if (r.occupied && r.workers.empty() && gate.current.empty())
-        ImGui::TextWrapped("GPU reservation still held");
-    for (const auto& w : r.workers) {
-        ImGui::Separator();
-        ImGui::TextWrapped("%s",w.name.c_str());
-        ImGui::TextWrapped("%s   PID %lu   %s",
-            w.active ? (enabled ? "Running" : "Finishing") : (w.bytes ? "Resident" : "Checking"),
-            w.pid,usage(w.bytes).c_str());
-    }
-    if (r.incomplete) ImGui::TextWrapped("Some processes could not be checked.");
-    if (gate.queued) ImGui::TextWrapped("%u camera requests waiting",gate.queued);
-    for (const auto& name : r.waiting) ImGui::TextWrapped("Waiting   %s",name.c_str());
-    ImGui::EndChild();
-}
-#endif
 
 void SceneModifiers::drawLightingControls(Scene& scene, PhysicalCamera& camera,
                                            RendererSettings& settings, EngineActions& actions) {
@@ -89,7 +31,7 @@ void SceneModifiers::drawLightingControls(Scene& scene, PhysicalCamera& camera,
         restoreBaselineEnvironment(scene);
         restoreBaselineMaterials(scene);
         restoreCleanLookSettings(camera, settings);
-        if (isla_vista::coastalStudy(scene)) isla_vista::windSpeed=3.6f;
+        if (scene.isCoastalStudy()) aether::wind::windSpeed = 3.6f;
         actions.sceneMutated = true;
     }
     auto& env = scene.environment();
@@ -100,10 +42,10 @@ void SceneModifiers::drawLightingControls(Scene& scene, PhysicalCamera& camera,
     } else {
         bool change = false;
         ImGui::TextUnformatted("Sun and sky");
-        const bool coastal = std::string_view(env.envMapPath).ends_with("isla-air-v1.hdr");
+        const bool coastal = scene.isCoastalStudy();
         if (coastal) {
             ImGui::TextDisabled("Coastal air   /   14 scattering orders");
-            change |= slider("##wind",isla_vista::windSpeed,0.f,10.f,"Sea breeze  %.1f m/s");
+            change |= slider("##wind",aether::wind::windSpeed,0.f,10.f,"Sea breeze  %.1f m/s");
             float gain = env.envMapIntensity / 16000.f;
             if (slider("##skyGain",gain,0.f,2.f,"Diffuse sky  %.2fx")) {
                 env.envMapIntensity = gain*16000.f;
@@ -285,7 +227,8 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         selectedPlacedAsset = static_cast<int>(scene.placedAssets().size()) - 1;
     }
     using namespace studio;
-    const bool streetScene = scene.activeShowcase()==ShowcaseSceneId::IslaVista;
+    const bool streetScene = scene.worldProfile().hasStreetNpcsAndTraffic;
+    IWorldLiveHost* liveHost = scene.activeWorldModule() ? scene.activeWorldModule()->liveHost() : nullptr;
     const bool isRealtime = settings.restirDIEnabled;
     controller.blockViewportLmbOrbit = controller.blockViewportWheelZoom = false;
     if (ImGui::IsKeyPressed(ImGuiKey_F4,false) && !ImGui::GetIO().WantTextInput)
@@ -323,7 +266,7 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             realFps=float((renderer.completedFrames-firstFrame)/(now-sampleStart));
             sampleStart=now;firstFrame=renderer.completedFrames;
         }
-        street_hud::draw(controller,camera,visible,realFps,renderer.isDlssFGActive(),scene.eastInstalled,streetScene);
+        street_hud::draw(scene,controller,camera,visible,realFps,renderer.isDlssFGActive());
         return;
     }
     if (!visible) {
@@ -375,8 +318,9 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         return;
     }
 
-    struct SceneOpt { const char* group; const char* label; ShowcaseSceneId id; };
-    const SceneOpt sceneOpts[] = {
+    struct SceneOpt { const char* group; std::string label; ShowcaseSceneId id; };
+    ensureBuiltInWorldsRegistered();
+    std::vector<SceneOpt> sceneOpts = {
         // Original CYBRVYBE Kino Sets
         {"CYBRVYBE Kino Sets", "Kino: Blade Runner 2049 Archive",                ShowcaseSceneId::KinoDeakinsArchive},
         {"CYBRVYBE Kino Sets", "Kino: Midnight Neon Rain Alley (1969 Charger)",  ShowcaseSceneId::KinoNoirRainAlley},
@@ -416,15 +360,16 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         {"Engine Showcases", "Full-Fledged Sponza",     ShowcaseSceneId::Sponza},
         {"Engine Showcases", "Motion Sandbox",          ShowcaseSceneId::MotionSandbox},
         {"Engine Showcases", "Jungle Ruins",            ShowcaseSceneId::JungleRuins},
-        {"Engine Showcases", "Isla Vista - Del Playa",  ShowcaseSceneId::IslaVista},
-        {"Engine Showcases", "Simulature - Yosemite Forest", ShowcaseSceneId::SimulatureForest},
         {"Engine Showcases", "Spectrocity Gems",        ShowcaseSceneId::SpectrocityGems},
         {"Engine Showcases", "Firearms Studio",         ShowcaseSceneId::FirearmsStudio},
         {"Engine Showcases", "Automotive Showroom",     ShowcaseSceneId::AutomotiveShowroom},
         {"Engine Showcases", "Sunlit Courtyard",        ShowcaseSceneId::Courtyard},
         {"Engine Showcases", "Cornell Box",             ShowcaseSceneId::Cornell},
     };
-    const int numScenes = static_cast<int>(sizeof(sceneOpts) / sizeof(sceneOpts[0]));
+    for (const auto& wm : WorldRegistry::instance().modules()) {
+        sceneOpts.push_back({"CYBRVYBE Worlds", wm->profile().displayName, wm->id()});
+    }
+    const int numScenes = static_cast<int>(sceneOpts.size());
     int curSceneIdx = 0;
     for (int i = 0; i < numScenes; ++i) {
         if (sceneOpts[i].id == scene.activeShowcase()) { curSceneIdx = i; break; }
@@ -455,9 +400,9 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
     const float halfW=(fullW-ImGui::GetStyle().ItemSpacing.x)*.5f;
     const bool shortPanel=maxH<365.f;
     title(headings[tool]);
-    if (shortPanel && streetScene && tool==SceneTab) {
+    if (shortPanel && liveHost && scene.worldProfile().allowStudioAutoReload && tool==SceneTab) {
         ImGui::SameLine(fullW-152);
-        ImGui::Checkbox("Auto-reload",&isla_vista::liveEnabled);
+        liveHost->drawStudioSceneHeaderControls(true);
     }
     ImGui::SameLine(ImGui::GetStyle().WindowPadding.x+fullW-54);
     if (ImGui::InvisibleButton("##MoveSide",{24,24})) rightDock=!rightDock;
@@ -476,7 +421,7 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
     if (tool==SceneTab) {
         if (!shortPanel) label("Environment");
         ImGui::SetNextItemWidth(fullW);
-        if (ImGui::BeginCombo("##SceneSwitcher", sceneOpts[curSceneIdx].label)) {
+        if (ImGui::BeginCombo("##SceneSwitcher", sceneOpts[curSceneIdx].label.c_str())) {
             const char* lastGrp = nullptr;
             for (int i = 0; i < numScenes; ++i) {
                 if (!lastGrp || std::strcmp(lastGrp, sceneOpts[i].group) != 0) {
@@ -485,7 +430,7 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
                     lastGrp = sceneOpts[i].group;
                 }
                 bool sel = (i == curSceneIdx);
-                if (ImGui::Selectable(sceneOpts[i].label, sel)) {
+                if (ImGui::Selectable(sceneOpts[i].label.c_str(), sel)) {
                     actions.switchScene = true;
                     actions.targetScene = sceneOpts[i].id;
                     activeCameraPreset = 0;
@@ -497,15 +442,12 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             }
             ImGui::EndCombo();
         }
-        if (streetScene && !shortPanel) {
-            ImGui::Checkbox("Auto-reload",&isla_vista::liveEnabled);
-            tip("Reload the street after a complete asset export");
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s",isla_vista::liveEnabled?isla_vista::liveStatus:"Paused");
+        if (liveHost && scene.worldProfile().allowStudioAutoReload && !shortPanel) {
+            liveHost->drawStudioSceneHeaderControls(false);
         }
-#ifdef _WIN32
-        if (streetScene) drawAgentControl(renderer);
-#endif
+        if (liveHost) {
+            liveHost->drawStudioSceneStatusControls(renderer);
+        }
         if (previousViewHeight!=maxH) revealPreset=true;
         previousViewHeight=maxH;
         cameraViews(*this,scene,camera,actions,shortPanel);
