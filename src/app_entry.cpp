@@ -11,6 +11,7 @@
 #include "renderer/renderer.hpp"
 #include "scene/gltf_loader.hpp"
 #include "scene/scene.hpp"
+#include "scene/scene_pack.hpp"
 #include "scene/skeleton.hpp"
 #include "scene/isla_vista/handoff.hpp"
 #include "gameplay/coastal_cycle.hpp"
@@ -826,6 +827,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     int debugViewOverride = -1;
     bool forceFlashlight = false;
     std::string gltfPath;
+    std::string scenePackPath;
+    std::string scenePackTitle;
     std::string characterGltfPath;
     std::string characterClip;
     f32 characterScale = 1.0f;
@@ -907,6 +910,7 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         else if (arg == "--debug-view" && i + 1 < argc) debugViewOverride = std::clamp(std::stoi(argv[++i]), 0, 6);
         else if (arg == "--flashlight") forceFlashlight = true;
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
+        else if (arg == "--scene-pack" && i + 1 < argc) { scenePackPath = argv[++i]; sceneExplicit = true; }
         else if (arg == "--character-gltf" && i + 1 < argc) characterGltfPath = argv[++i];
         else if (arg == "--character-scale" && i + 1 < argc) characterScale = std::clamp(std::stof(argv[++i]), 0.0005f, 100.0f);
         else if (arg == "--character-clip" && i + 1 < argc) characterClip = argv[++i];
@@ -1254,7 +1258,11 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
     }
 
     auto populateScene = [&]() {
-        if (!gltfPath.empty() && !sceneExplicit) {
+        if (!scenePackPath.empty()) {
+            if (!loadScenePackFromJson(scenePackPath, scene, &scenePackTitle)) {
+                throw std::runtime_error("Scene pack failed to load: " + scenePackPath);
+            }
+        } else if (!gltfPath.empty() && !sceneExplicit) {
             scene.clear();
             scene.environment().sunDir = glm::normalize(glm::vec3(-0.34f, 0.80f, -0.48f));
             auto& env = scene.environment();
@@ -1488,8 +1496,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
 
         if (daemonMode && !privateSession && !agentShell && sceneId==ShowcaseSceneId::IslaVista) LiveSession::beforeOfflineRender();
         populateScene();
+        VehicleManager manifestVehicles;
         if (!scene.environment().vehicleSpawns.empty()) {
-            VehicleManager manifestVehicles;
             manifestVehicles.spawnFromSceneManifest(scene, physics);
         }
         finalizeSceneCameraAndScale();
@@ -1532,6 +1540,31 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                         std::printf("OK daylight %.1f %.1f %.3f\n", fill, sunlight, cover);
                     } else {
                         std::printf("ERR daylight requires HDR strength, sun lux and cloud cover (-1 for default)\n");
+                    }
+                } else if (cmd == "tod") {
+                    int tidx = 0;
+                    if (iss >> tidx) {
+                        auto& env = scene.environment();
+                        env.timeOfDayPreset = ((tidx % 4) + 4) % 4;
+                        const char* label = applyOutdoorTimeOfDayPreset(env, env.timeOfDayPreset);
+                        camera.exposureCompensation = env.defaultExpComp;
+                        settings.applySceneEnvironmentFX(env);
+                        const bool lightsOn = (env.sunDir.y < 0.16f);
+                        for (auto& v : manifestVehicles.vehicles()) {
+                            v.headlightsOn = lightsOn;
+                            v.stopLights = lightsOn;
+                        }
+                        scene.persistentVehicleLights.clear();
+                        scene.stepDynamicEffects(0.5f, 1.0f / 60.0f);
+                        const std::size_t baseDynLights = scene.dynamicLights().size();
+                        if (manifestVehicles.hasVehicles()) manifestVehicles.appendHeadlights(scene);
+                        for (std::size_t li = baseDynLights; li < scene.dynamicLights().size(); ++li) {
+                            scene.persistentVehicleLights.push_back(scene.dynamicLights()[li]);
+                        }
+                        renderer.resetCacheAndExposure(camera.computeManualEV100());
+                        std::printf("OK tod %d %s (headlights=%d)\n", env.timeOfDayPreset, label, int(lightsOn));
+                    } else {
+                        std::printf("ERR usage_tod_<0..3>\n");
                     }
                 } else if (cmd == "reload") {
                     bool ok = renderer.reloadShaders();
@@ -1597,6 +1630,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                     u32 nSpp = 1u;
                     if (iss >> outP) {
                         iss >> nSpp;
+                        scene.stepDynamicEffects(0.6f, 1.0f / 60.0f);
+                        if (manifestVehicles.hasVehicles()) manifestVehicles.appendHeadlights(scene);
                         bool ok = renderer.renderHeadlessToPNG(scene, camera, settings, std::max(1u, nSpp), outP);
                         std::printf("%s png %s\n", ok ? "OK" : "ERR", outP.c_str());
                     } else {
@@ -1606,6 +1641,8 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
                     std::string motion, outP;
                     u32 nFrames = 36u;
                     if (iss >> motion >> nFrames >> outP) {
+                        scene.stepDynamicEffects(0.6f, 1.0f / 60.0f);
+                        if (manifestVehicles.hasVehicles()) manifestVehicles.appendHeadlights(scene);
                         bool ok = renderer.recordRealtimeRaw(scene, camera, settings, std::max(1u, nFrames), outP, motion);
                         f64 wallMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
                         std::printf("%s shot %s frames=%u wall_ms=%.0f -> %s\n", ok ? "OK" : "ERR", motion.c_str(), nFrames, wallMs, outP.c_str());
@@ -1861,9 +1898,11 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         return 1;
     }
 
-    const std::string initialTitle = (!gltfPath.empty() && !sceneExplicit)
-        ? std::filesystem::path(gltfPath).filename().string()
-        : showcaseTitle(sceneId);
+    const std::string initialTitle = !scenePackTitle.empty()
+        ? scenePackTitle
+        : ((!gltfPath.empty() && !sceneExplicit)
+            ? std::filesystem::path(gltfPath).filename().string()
+            : showcaseTitle(sceneId));
     GameplayController controller;
     std::atomic<bool> uploadComplete{false};
     std::future<void> prepareCollisions;
@@ -2424,6 +2463,21 @@ static int runStudio(int argc, char** argv, StandbyTransfer& transfer) {
         if (actions.toggleFlashlight) {
             settings.flashlightEnabled = !settings.flashlightEnabled;
             renderer.resetAccumulation();
+        }
+        if (actions.cycleTimeOfDay && scene.environment().allowTimeOfDayCycle) {
+            auto& env = scene.environment();
+            env.timeOfDayPreset = (env.timeOfDayPreset + 1) % 4;
+            const char* label = applyOutdoorTimeOfDayPreset(env, env.timeOfDayPreset);
+            camera.exposureCompensation = env.defaultExpComp;
+            settings.applySceneEnvironmentFX(env);
+            const bool lightsOn = (env.sunDir.y < 0.16f);
+            for (auto& v : controller.vehicles.vehicles()) {
+                v.headlightsOn = lightsOn;
+                v.stopLights = lightsOn;
+            }
+            controller.todNoticeText = std::string("Atmosphere: ") + label + "   [F9] Cycle";
+            controller.todNoticeTimer = 3.8f;
+            renderer.resetCacheAndExposure(camera.computeManualEV100());
         }
         if (actions.sceneGeometryAdded) {
             renderer.syncSceneResources(scene);

@@ -41,6 +41,7 @@ struct EngineActions {
     int setMaxFps = -1;       // -1 = unchanged, >= 0 = FPS cap (0 = uncapped)
     f32 setRenderScale = -1.0f;
     bool autofocus = false;
+    bool cycleTimeOfDay = false;
 };
 
 class GameplayController {
@@ -72,6 +73,8 @@ public:
     bool blockViewportLmbOrbit = false;
     bool blockViewportWheelZoom = false;
     std::string doorPromptText;
+    std::string todNoticeText;
+    f32 todNoticeTimer = 0.0f;
 
     void enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, PhysicsWorld& physics, EngineActions& actions);
     void exitPlayMode(GLFWwindow* window, PhysicalCamera& cam, Scene* scene, const PhysicsWorld* physics);
@@ -111,6 +114,7 @@ private:
     bool m_bDown = false, m_lightsDown=false;
     bool m_xDown = false;
     bool m_f5Down = false;
+    bool m_f9Down = false;
     bool m_f12Down = false;
     bool m_lmbDown = false;
     bool m_rmbDown = false;

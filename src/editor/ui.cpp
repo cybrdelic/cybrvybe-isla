@@ -299,6 +299,18 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         isDraggingPlacedAsset=viewportDragMoveMode=placeOnViewportClick=false;
     };
     if (!visible || controller.playMode) cancelPlacement();
+    if (controller.todNoticeTimer > 0.0f && !controller.todNoticeText.empty()) {
+        auto* fg = ImGui::GetForegroundDrawList();
+        const float alpha = std::clamp(controller.todNoticeTimer / 0.65f, 0.0f, 1.0f);
+        const ImVec2 sz = ImGui::CalcTextSize(controller.todNoticeText.c_str());
+        const float px = vp->Pos.x + (vp->Size.x - sz.x) * 0.5f;
+        const float py = vp->Pos.y + 18.0f;
+        fg->AddRectFilled({px - 14.f, py - 6.f}, {px + sz.x + 14.f, py + sz.y + 6.f},
+                          IM_COL32(12, 16, 22, static_cast<int>(210.f * alpha)), 7.f);
+        fg->AddRect({px - 14.f, py - 6.f}, {px + sz.x + 14.f, py + sz.y + 6.f},
+                    IM_COL32(255, 206, 118, static_cast<int>(185.f * alpha)), 7.f, 0, 1.2f);
+        fg->AddText({px, py}, IM_COL32(255, 245, 222, static_cast<int>(255.f * alpha)), controller.todNoticeText.c_str());
+    }
     if (controller.playMode && controller.street.active()) {
         // Count real completed pairs once. No generated multiplier or simulation dt clamp.
         static double sampleStart=0;

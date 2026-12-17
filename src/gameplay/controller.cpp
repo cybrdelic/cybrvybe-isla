@@ -169,6 +169,7 @@ void GameplayController::launchProjectile(const PhysicalCamera& cam, Scene& scen
 void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, PhysicsWorld& physics,
                                 f32 dt, EngineActions& actions) {
     if (!window) return;
+    if (todNoticeTimer > 0.0f) todNoticeTimer = std::max(0.0f, todNoticeTimer - dt);
 
     static play::LivePlay live;
     const bool isla = scene.activeShowcase() == ShowcaseSceneId::IslaVista;
@@ -390,6 +391,10 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             if (character.firstPerson) scene.setCharacterVisible(character.skeletonId, true);
             return;
         }
+    }
+
+    if (scene.environment().allowTimeOfDayCycle && !io.WantTextInput && keyPressedOnce(GLFW_KEY_F9, m_f9Down)) {
+        actions.cycleTimeOfDay = true;
     }
 
     if (keyPressedOnce(GLFW_KEY_TAB, m_tabDown) && !io.WantTextInput) {

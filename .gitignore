@@ -16,7 +16,8 @@ assets/sponza/
 assets/codex_kino/
 assets/isla_vista/
 assets/isla_props/
-assets/simulature_forest/
+assets/simulature_forest/*
+!assets/simulature_forest/scene.json
 assets/firearms/
 output/
 docs/*-key.md

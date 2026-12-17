@@ -25,6 +25,7 @@ void Scene::clear() {
     m_staticEmissiveTris.clear();
     eastInstalled=false;
     roomLights.clear();
+    persistentVehicleLights.clear();
     fragmentPool.clear(); ++fragmentRevision; ++activeMaterialRevision;
     m_dynamicLights.clear();
     m_manualDynamicLights.clear();
@@ -1753,6 +1754,127 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
     bz.color = color;
     bz.basePower = m_brazierBaseLightPower;
     bz.seed = 0.7f + static_cast<f32>(m_fireBraziers.size()) * 1.9f;
+    bz.baseEmitterIdx = baseEmIdx;
+    m_fireBraziers.push_back(bz);
+    rebuildEmissiveLights();
+}
+
+void Scene::spawnCampfireRingFixture(glm::vec3 floorPos, f32 emissiveNits) {
+    // Authentic ground-level Yosemite river-stone campfire ring + crossed charred logs + glowing coals + 3D CFD fire!
+    MaterialEntry stoneMat{};
+    stoneMat.name = "CampfireRiverStone";
+    stoneMat.gpu.baseColor = glm::vec4(0.24f, 0.23f, 0.21f, 1.0f);
+    stoneMat.gpu.roughness = 0.86f;
+    stoneMat.gpu.metallic = 0.0f;
+    u32 stoneId = addMaterial(stoneMat);
+
+    MaterialEntry logCharMat{};
+    logCharMat.name = "CampfireCharredLogs";
+    logCharMat.gpu.baseColor = glm::vec4(0.012f, 0.009f, 0.008f, 1.0f);
+    logCharMat.gpu.emissive = glm::vec4(0.0f, 0.0f, 0.0f, emissiveNits * 0.85f);
+    logCharMat.gpu.roughness = 0.96f;
+    logCharMat.gpu.metallic = 0.0f;
+    logCharMat.gpu.ior = 1.08f;
+    logCharMat.gpu.proceduralType = static_cast<u32>(ProceduralMaterialType::CharredCoals);
+    logCharMat.gpu.proceduralScale = 3.2f;
+    logCharMat.gpu.normalStrength = 1.6f;
+    u32 logCharId = addMaterial(logCharMat);
+
+    glm::vec3 coalChrom;
+    glm::vec3 coalRadNits = evalPhysicalPlanckianNits(1260.0f, coalChrom);
+    f32 coalPeakNits = std::clamp(std::max({coalRadNits.x, coalRadNits.y, coalRadNits.z}), 380.0f, 1100.0f);
+    MaterialEntry coalCoreMat{};
+    coalCoreMat.name = "CampfireGlowingEmberBed";
+    coalCoreMat.gpu.baseColor = glm::vec4(0.012f, 0.008f, 0.006f, 1.0f);
+    coalCoreMat.gpu.emissive = glm::vec4(coalChrom, coalPeakNits);
+    coalCoreMat.gpu.roughness = 0.96f;
+    coalCoreMat.gpu.metallic = 0.0f;
+    coalCoreMat.gpu.ior = 1.08f;
+    coalCoreMat.gpu.proceduralType = static_cast<u32>(ProceduralMaterialType::CharredCoals);
+    coalCoreMat.gpu.proceduralScale = 4.2f;
+    coalCoreMat.gpu.normalStrength = 1.5f;
+    u32 coalCoreId = addMaterial(coalCoreMat);
+
+    // 1. Ring of 12 rounded river boulders resting cleanly on the Yosemite dirt clearing (radius = 0.56 m)
+    u32 stoneMeshA = addMesh(createCharcoalChunk(0.145f, 13u));
+    u32 stoneMeshB = addMesh(createCharcoalChunk(0.125f, 37u));
+    for (int si = 0; si < 12; ++si) {
+        const f32 ang = (static_cast<f32>(si) / 12.0f) * glm::two_pi<f32>() + 0.08f * std::sin(si * 2.1f);
+        const f32 rad = 0.54f + 0.035f * std::cos(si * 3.3f);
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos + glm::vec3(std::cos(ang) * rad, 0.075f, std::sin(ang) * rad);
+        tf.rotation = glm::quat(glm::radians(glm::vec3(si * 17.0f, glm::degrees(ang), si * 29.0f)));
+        tf.scale = glm::vec3(1.15f, 0.72f, 1.05f);
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{(si % 2 == 0) ? stoneMeshA : stoneMeshB, stoneId, true, true});
+        m_fixtureEntities.push_back(e);
+    }
+
+    // 2. Crossed teepee charred firewood logs + glowing charcoal bed right inside the stone ring
+    u32 logMeshA = addMesh(createCharredFirewoodLog(0.052f, 0.52f, 17u));
+    u32 logMeshB = addMesh(createCharredFirewoodLog(0.044f, 0.46f, 43u));
+    u32 coalMesh = addMesh(createCharcoalChunk(0.072f, 23u));
+    u32 glowMesh = addMesh(procedural::createUVSphere(0.082f, 8, 5));
+
+    const glm::vec3 logOff[6] = {
+        { 0.08f, 0.14f,  0.06f}, {-0.08f, 0.13f, -0.04f},
+        { 0.06f, 0.15f, -0.08f}, {-0.06f, 0.14f,  0.08f},
+        { 0.01f, 0.10f,  0.02f}, {-0.02f, 0.16f, -0.02f}
+    };
+    const glm::vec3 logRot[6] = {
+        { 58.0f,  24.0f,  16.0f}, {-54.0f, 116.0f, -20.0f},
+        { 62.0f, -52.0f,  22.0f}, {-60.0f, 162.0f, -14.0f},
+        { 82.0f,  74.0f,   6.0f}, { 46.0f, -125.0f, 18.0f}
+    };
+    for (int li = 0; li < 6; ++li) {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos + logOff[li];
+        tf.rotation = glm::quat(glm::radians(logRot[li]));
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{(li % 2 == 0) ? logMeshA : logMeshB, logCharId, true, true});
+        m_fixtureEntities.push_back(e);
+    }
+    for (int ci = 0; ci < 9; ++ci) {
+        const f32 ang = static_cast<f32>(ci) * 0.72f;
+        const f32 r = (ci == 0) ? 0.0f : 0.14f + 0.05f * (ci % 3);
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos + glm::vec3(std::cos(ang) * r, 0.06f, std::sin(ang) * r);
+        tf.rotation = glm::quat(glm::radians(glm::vec3(ci * 37.0f, ci * 71.0f, ci * 23.0f)));
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{coalMesh, logCharId, true, false});
+        m_fixtureEntities.push_back(e);
+    }
+    const glm::vec3 glowOff[5] = {
+        {0.0f, 0.055f, 0.0f}, {0.09f, 0.05f, 0.05f}, {-0.08f, 0.05f, 0.06f}, {0.03f, 0.05f, -0.09f}, {-0.07f, 0.05f, -0.06f}
+    };
+    for (int gi = 0; gi < 5; ++gi) {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos + glowOff[gi];
+        tf.scale = glm::vec3(0.88f, 0.36f, 0.85f);
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{glowMesh, coalCoreId, true, false});
+        m_fixtureEntities.push_back(e);
+    }
+
+    // 3. Natural wide crackling 3D Navier-Stokes wood campfire plume + warm campfire point light!
+    const glm::vec3 fireCol(1.0f, 0.36f, 0.055f);
+    const u32 baseEmIdx = static_cast<u32>(m_baseParticleEmitters.size());
+    addParticleEmitter(floorPos + glm::vec3(0.0f, 0.14f, 0.0f), 0.34f, fireCol,
+                       std::max(1800.0f, emissiveNits * 0.55f), 0.0f, 0.88f, 0.52f, 1.0f, 0.92f);
+    addPointLight(floorPos + glm::vec3(0.0f, 0.42f, 0.0f), glm::vec3(1.0f, 0.48f, 0.14f), emissiveNits * 0.72f, 0.20f, 20.0f);
+    FireBrazierSource bz{};
+    bz.floorPos = floorPos - glm::vec3(0.0f, 1.02f, 0.0f); // aligns +1.16m flame/ember height cleanly with ground campfire!
+    bz.color = fireCol;
+    bz.basePower = m_brazierBaseLightPower;
+    bz.seed = 1.3f + static_cast<f32>(m_fireBraziers.size()) * 2.1f;
     bz.baseEmitterIdx = baseEmIdx;
     m_fireBraziers.push_back(bz);
     rebuildEmissiveLights();
@@ -3774,6 +3896,9 @@ void Scene::stepDynamicEffects(f32 simTime, f32 dt) {
     if (safeDt > 0.0001f) m_lastDynamicStepDt = safeDt;
     updateInteractiveDoors(safeDt);
     m_dynamicLights = m_manualDynamicLights;
+    for (const auto& vl : persistentVehicleLights) {
+        if (m_dynamicLights.size() < MAX_DYNAMIC_LIGHTS) m_dynamicLights.push_back(vl);
+    }
     m_particleEmitters = m_baseParticleEmitters;
     m_rainFireQuenchLoad = std::max(0.0f, m_rainFireQuenchLoad * std::exp(-2.8f * safeDt));
 

@@ -337,13 +337,14 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
     std::vector<u8> matSolidGlass(mats.size(), 0u);
     for (std::size_t mati = 0; mati < mats.size(); ++mati) {
         const auto& g = mats[mati].gpu;
-        const bool isSolidGlass = (g.transmission > 0.35f && g.gltfAlphaMode <= 1u && g.baseColor.a >= -0.001f);
+        const bool isWater = (g.proceduralType == static_cast<u32>(ProceduralMaterialType::WaterRipples));
+        const bool isSolidGlass = (!isWater && g.transmission > 0.35f && g.gltfAlphaMode <= 1u && g.baseColor.a >= -0.001f);
         if (isSolidGlass && !isPassThroughName(mats[mati].name)) {
             matSolidGlass[mati] = 1u;
         }
         const bool passName = isPassThroughName(mats[mati].name);
         const bool windFlagSkip = g.flags > 0.10f;
-        if (windFlagSkip || g.gltfAlphaMode >= 2u ||
+        if (isWater || windFlagSkip || g.gltfAlphaMode >= 2u ||
             g.baseColor.a < -0.001f || (g.baseColor.a > 0.01f && g.baseColor.a < 0.99f && g.transmission < 0.10f) ||
             passName) {
             matSkip[mati] = 1u;

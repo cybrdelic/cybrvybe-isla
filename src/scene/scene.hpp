@@ -135,6 +135,11 @@ struct SceneVehicleSpawn {
     f32 yawRad = 0.0f;
 };
 
+struct SceneCampfireSpawn {
+    glm::vec3 pos{0.0f};
+    f32 powerNits = 7800.0f;
+};
+
 struct SceneEnvironment {
     glm::vec3 sunDir{0.52f, 0.42f, 0.74f};
     f32 sunIntensity = 85000.0f; // lux-scale solar intensity
@@ -198,6 +203,9 @@ struct SceneEnvironment {
     glm::vec3 playerSpawnPos{0.0f, 0.0f, 2.0f};
     f32 playerSpawnYawRad = 3.14159265f;
     std::vector<SceneVehicleSpawn> vehicleSpawns;
+    std::vector<SceneCampfireSpawn> campfireSpawns;
+    bool allowTimeOfDayCycle = false;
+    int timeOfDayPreset = 0;
 };
 
 class Scene {
@@ -259,6 +267,7 @@ public:
     LightFixture spawnSpotlightFixture(glm::vec3 pos, glm::vec3 aimDir, glm::vec3 color, f32 emissiveNits = 42000.0f);
     void aimSpotlightFixture(const LightFixture& fx, glm::vec3 aimDir);
     void spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emissiveNits = 32000.0f);
+    void spawnCampfireRingFixture(glm::vec3 floorPos, f32 emissiveNits = 7800.0f);
     LightFixture spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f32 emissiveNits = 28000.0f);
     void moveLanternFixture(const LightFixture& fx, glm::vec3 newPos);
     void clearLightFixtures();
@@ -278,6 +287,7 @@ public:
     f32 totalEmissivePower() const { return m_totalEmissivePower; }
 
     std::vector<DynamicLightGPU> roomLights;
+    std::vector<DynamicLightGPU> persistentVehicleLights;
     std::vector<Entity> fragmentPool;
     u32 fragmentRevision=0, activeMaterialRevision=0;
     std::vector<DynamicLightGPU>& dynamicLights() { return m_dynamicLights; }

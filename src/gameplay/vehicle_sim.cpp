@@ -348,7 +348,7 @@ void VehicleManager::appendHeadlights(Scene& scene) const {
             v.profile.kind==1 ? glm::vec3(.59f,.82f,2.16f) :
             v.profile.kind==4 ? glm::vec3(.67f,.53f,2.30f) : glm::vec3(.60f,.64f,2.18f);
         const int count=lights.size()+2<=MAX_DYNAMIC_LIGHTS ? 2 : 1;
-        const auto& frame=v.lightsHeadGroup.rootMatrix;
+        const auto& frame = v.lightsHeadGroup.entries.empty() ? v.currentWorldMatrix : v.lightsHeadGroup.rootMatrix;
         for(int k=0;k<count;++k) {
             const float side=count==1 ? 0.f : (k==0 ? 1.f : -1.f);
             DynamicLightGPU light{};

@@ -203,6 +203,7 @@ set(AETHER_CORE_SOURCES
     src/scene/isla_vista/module.cpp
     src/scene/isla_vista/world_upgrade.cpp
     src/scene/simulature_forest/module.cpp
+    src/scene/scene_pack.cpp
     src/scene/codex_kino_and_spawner.cpp
     src/physics/physics.cpp
     src/physics/active_ragdoll_bridge.cpp
