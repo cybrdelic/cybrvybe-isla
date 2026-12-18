@@ -20,6 +20,7 @@ assets/isla_props/
 assets/simulature_forest/*
 !assets/simulature_forest/scene.json
 assets/characters/
+assets/vehicles/
 assets/firearms/
 output/
 docs/*-key.md

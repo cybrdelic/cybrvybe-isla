@@ -1,0 +1,60 @@
+{
+  "world_id": "isla-vista",
+  "default_assets_root": "D:/cybr-assets",
+  "env_var": "CYBR_ASSETS_DIR",
+  "packs": [
+    {
+      "name": "isla_vista_world",
+      "source": "worlds/isla-vista/isla_vista",
+      "target": "assets/isla_vista",
+      "required_files": [
+        "block_opt.gltf",
+        "isla-air-v1.hdr",
+        "maps_v2/palm_bark_2k_albedo.png",
+        "maps_v2/stucco_2k_albedo.png"
+      ]
+    },
+    {
+      "name": "isla_props",
+      "source": "worlds/isla-vista/isla_props",
+      "target": "assets/isla_props",
+      "required_files": [
+        "isla_sofa.glb",
+        "isla_bicycles.glb",
+        "isla_surf.glb"
+      ]
+    },
+    {
+      "name": "shared_intel_sponza",
+      "source": "shared/intel_sponza",
+      "target": "assets/intel_sponza",
+      "required_files": [
+        "NewSponza_Main_glTF_003.gltf"
+      ]
+    },
+    {
+      "name": "shared_characters",
+      "source": "shared/characters",
+      "target": "assets/characters",
+      "required_files": [
+        "vitruvian_complete_pbr.gltf"
+      ]
+    },
+    {
+      "name": "shared_vehicles",
+      "source": "shared/vehicles",
+      "target": "assets/vehicles",
+      "required_files": [
+        "willys_mb_rt.glb",
+        "supra27_rt.glb",
+        "rav4_47_rt.glb"
+      ]
+    },
+    {
+      "name": "shared_firearms",
+      "source": "shared/firearms",
+      "target": "assets/firearms",
+      "required_files": []
+    }
+  ]
+}
