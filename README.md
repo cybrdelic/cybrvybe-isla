@@ -185,6 +185,22 @@ cmake --build build --config Release --target cybrvybe_engine cybrvybe_studio --
 python scripts/verify_rtx.py
 ```
 
+### Standalone Isla Vista World Examples (`examples/`)
+
+| # | Script | What It Demonstrates | Output / Mode |
+|---:|---|---|---|
+| 01 | `examples/01_coastal_salinity_swatches.py` | Non-destructive 512² `california_fan_palm` + Del Playa stucco salt-spray sweep (`0.0 / 0.5 / 0.9`) | 6-panel contact sheet PNG (`--show`) |
+| 02 | `examples/02_isla_plugin_and_assets_check.py` | `scripts/sync_assets.py --check` + `cybrvybe_isla.exe --self-test` | Asset junctions + 39-item catalog check |
+| 03 | `examples/03_del_playa_headless_preview.py` | Headless 960×540 Del Playa `cam-preset 0` RT capture | Preview PNG / `--interactive` live Studio |
+
+```powershell
+# Run all 3 Isla Vista examples headlessly (outputs written to gitignored examples/out/)
+python examples/run_all.py
+
+# Optional (Windows): install branded Desktop shortcuts under Desktop\CYBR Examples\05 Cybrvybe-Isla\
+pwsh -File examples/install_desktop_shortcuts.ps1
+```
+
 ### Studio Controls
 | Key / Action | Function |
 | --- | --- |
