@@ -124,6 +124,7 @@ def weather_existing_triplet(
 ) -> None:
     """Apply idempotent GPU coastal salt-spray/UV weathering to a maps_v2 triplet (backing up originals once)."""
     alb_p = maps_dir / f"{stem}_albedo.png"
+    nrm_p = maps_dir / f"{stem}_normal.png"
     mr_p = maps_dir / f"{stem}_mr.png"
     if not alb_p.is_file() or not mr_p.is_file():
         print(f"[Isla Coastal PBR] Skipping missing triplet: {stem}")
@@ -131,20 +132,24 @@ def weather_existing_triplet(
 
     backup_dir.mkdir(parents=True, exist_ok=True)
     src_alb = backup_dir / f"{stem}_albedo.png"
+    src_nrm = backup_dir / f"{stem}_normal.png"
     src_mr = backup_dir / f"{stem}_mr.png"
     if not src_alb.is_file():
         shutil.copy2(alb_p, src_alb)
+    if nrm_p.is_file() and not src_nrm.is_file():
+        shutil.copy2(nrm_p, src_nrm)
     if not src_mr.is_file():
         shutil.copy2(mr_p, src_mr)
 
     alb_srgb = np.asarray(Image.open(src_alb).convert("RGB"), dtype=np.float32) / 255.0
+    nrm_in = np.asarray(Image.open(src_nrm).convert("RGB"), dtype=np.float32) / 255.0 if src_nrm.is_file() else None
     mr_src = np.asarray(Image.open(src_mr).convert("RGB"), dtype=np.uint8)
     ao = mr_src[..., 0].astype(np.float32) / 255.0
     rgh = mr_src[..., 1].astype(np.float32) / 255.0
     met_u8 = mr_src[..., 2]
 
     alb_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
-    w = apply_climate_weathering(alb_lin, rgh, ao, climate_fields, strength=strength, porosity=porosity)
+    w = apply_climate_weathering(alb_lin, rgh, ao, climate_fields, strength=strength, porosity=porosity, normal_gl=nrm_in)
     out_alb_lin = np.clip(w["albedo_lin"].detach().cpu().numpy(), 0.004, 0.96)
     out_rgh = np.clip(w["roughness"].detach().cpu().numpy(), 0.35, 0.99)
     out_ao = np.clip(w["ao"].detach().cpu().numpy(), 0.08, 1.0)
@@ -159,6 +164,9 @@ def weather_existing_triplet(
         axis=-1,
     )
     Image.fromarray(out_alb_u8, mode="RGB").save(alb_p)
+    if nrm_in is not None and "normal_gl" in w:
+        out_nrm_u8 = (np.clip(w["normal_gl"].detach().cpu().numpy(), 0.0, 1.0) * 255.0).round().astype(np.uint8)
+        Image.fromarray(out_nrm_u8, mode="RGB").save(nrm_p)
     Image.fromarray(out_mr_u8, mode="RGB").save(mr_p)
     print(
         f"[Isla Coastal PBR] Weathered {stem} "
